@@ -1,0 +1,25 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# macOS / editors
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Never commit game content or generated artifacts from a user's install
+*.exe
+*.dll
+*.pdb
+*.lib
+*.bin
+*.pak
+*.dylib
+*.metallib
+*.air
+game-data/
+local/
+dumps/
+out/

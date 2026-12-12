@@ -1,0 +1,124 @@
+//! End-to-end tests for the er-pe-inspect binary using synthetic PE64 files.
+use std::path::PathBuf;
+use std::process::Command;
+
+fn put16(b: &mut [u8], off: usize, v: u16) {
+    b[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+fn put32(b: &mut [u8], off: usize, v: u32) {
+    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn put64(b: &mut [u8], off: usize, v: u64) {
+    b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Minimal synthetic PE32+ with .text (r-x) and .data (rw-) sections.
+fn synthetic_pe64() -> Vec<u8> {
+    let lfanew = 0x80usize;
+    let opt_size = 240usize;
+    let sec_off = lfanew + 4 + 20 + opt_size;
+    let mut b = vec![0u8; 0xC00];
+    put16(&mut b, 0, 0x5A4D);
+    put32(&mut b, 0x3C, lfanew as u32);
+    put32(&mut b, lfanew, 0x0000_4550);
+    let c = lfanew + 4;
+    put16(&mut b, c, 0x8664);
+    put16(&mut b, c + 2, 2);
+    put16(&mut b, c + 16, opt_size as u16);
+    put16(&mut b, c + 18, 0x0022);
+    let o = c + 20;
+    put16(&mut b, o, 0x20B);
+    put32(&mut b, o + 16, 0x1000);
+    put64(&mut b, o + 24, 0x1_4000_0000);
+    put32(&mut b, o + 32, 0x1000);
+    put32(&mut b, o + 36, 0x200);
+    put32(&mut b, o + 56, 0x4000);
+    put32(&mut b, o + 60, 0x400);
+    put16(&mut b, o + 68, 2);
+    put16(&mut b, o + 70, 0x8160);
+    put32(&mut b, o + 108, 16);
+    // Import directory and Exception (.pdata) directory
+    put32(&mut b, o + 112 + 8, 0x2010);
+    put32(&mut b, o + 112 + 12, 0x50);
+    put32(&mut b, o + 112 + 3 * 8, 0x3000);
+    put32(&mut b, o + 112 + 3 * 8 + 4, 0xC0);
+    let secs: [(&[u8], u32, u32, u32, u32, u32); 2] = [
+        (b".text", 0x300, 0x1000, 0x400, 0x400, 0x6000_0020),
+        (b".data", 0x200, 0x2000, 0x400, 0x800, 0xC000_0040),
+    ];
+    for (i, (n, vs, va, rs, rp, ch)) in secs.iter().enumerate() {
+        let p = sec_off + i * 40;
+        b[p..p + n.len()].copy_from_slice(n);
+        put32(&mut b, p + 8, *vs);
+        put32(&mut b, p + 12, *va);
+        put32(&mut b, p + 16, *rs);
+        put32(&mut b, p + 20, *rp);
+        put32(&mut b, p + 36, *ch);
+    }
+    b
+}
+
+fn temp(name: &str, bytes: &[u8]) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("er-pe-inspect-{}-{name}", std::process::id()));
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+fn run(args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_er-pe-inspect")).args(args).output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn prints_text_report() {
+    let p = temp("text.bin", &synthetic_pe64());
+    let (code, out, _) = run(&[p.to_str().unwrap()]);
+    std::fs::remove_file(&p).ok();
+    assert_eq!(code, 0);
+    assert!(out.contains("Optional header (PE32+)"), "{out}");
+    assert!(out.contains("AMD64 / x86-64"), "{out}");
+    assert!(out.contains(".text"), "{out}");
+    assert!(out.contains("r-x"), "{out}");
+    assert!(out.contains("rw-"), "{out}");
+    assert!(out.contains("Exception"), "{out}");
+}
+
+#[test]
+fn prints_json_report() {
+    let p = temp("json.bin", &synthetic_pe64());
+    let (code, out, _) = run(&[p.to_str().unwrap(), "--json"]);
+    std::fs::remove_file(&p).ok();
+    assert_eq!(code, 0);
+    assert!(out.starts_with('{'), "{out}");
+    assert!(out.contains("\"format\": \"PE32+\""));
+    assert!(out.contains("\"name\": \".data\""));
+}
+
+#[test]
+fn missing_file_fails_cleanly() {
+    let (code, _, err) = run(&["/nonexistent/er-pe-inspect-missing.exe"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("cannot read"), "{err}");
+}
+
+#[test]
+fn invalid_file_fails_cleanly() {
+    let p = temp("bad.bin", b"this is not a PE file at all, but it is long enough to hold a DOS header....");
+    let (code, _, err) = run(&[p.to_str().unwrap()]);
+    std::fs::remove_file(&p).ok();
+    assert_eq!(code, 1);
+    assert!(err.contains("bad DOS magic"), "{err}");
+}
+
+#[test]
+fn usage_errors_exit_2() {
+    assert_eq!(run(&[]).0, 2);
+    assert_eq!(run(&["--bogus"]).0, 2);
+    assert_eq!(run(&["a", "b"]).0, 2);
+    assert_eq!(run(&["--help"]).0, 0);
+    assert_eq!(run(&["--version"]).0, 0);
+}

@@ -1,0 +1,8 @@
+[package]
+name = "pe64"
+description = "Zero-dependency PE32+ (PE64) header, data directory and section table parser"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

@@ -1,0 +1,13 @@
+[package]
+name = "pe-inspect"
+description = "er-pe-inspect: PE64 header/section inspector CLI"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+pe64 = { path = "../pe64" }
+
+[[bin]]
+name = "er-pe-inspect"
+path = "src/main.rs"
