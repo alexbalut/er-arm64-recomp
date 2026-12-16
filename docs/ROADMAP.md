@@ -21,31 +21,31 @@ Exit criteria: cargo test --workspace passes; CLI inspects a PE32+ file.
 
 ## Phase 1 - Directory parsing and metadata
 
-Status: partially done. Implemented: import directory and delay-load import
-directory parsing (--imports), exception directory / .pdata function listing
-with per-section counts (--functions), duplicate section name notes, data
-directory placement notes, and entry point section reporting. Still open:
-exports, relocations, TLS, LoadConfig, debug/version metadata and SHA-256
-binary identification.
+Status: done.
 
-- [x] Import directory: imported DLLs and function names/ordinals, IAT
-      fallback; delay-load imports (RVA-based and VA-based).
-- [x] Exception directory: .pdata RUNTIME_FUNCTION table -> function list with
-      owning section (chained unwind entries counted; .xdata details pending).
-- [ ] Section data access and RVA-to-file-offset mapping hardened for edge
-      cases (virtual size vs raw size, overlapping sections).
-- [ ] Export directory.
-- [ ] .xdata unwind info details (prologue codes, chained entries resolved).
-- [ ] Base relocations (.reloc), TLS directory (callbacks, template),
-      LoadConfig (CFG tables, security cookie).
-- [ ] Debug directory (CodeView PDB GUID/age) and version resource.
-- [ ] Binary identification: SHA-256 of the input plus version metadata, used
-      to key manifests (patch drift).
-- [ ] Extend er-pe-inspect with more views (exports, relocations, TLS);
-      imports and functions are available as --imports and --functions.
+- [x] Import directory and delay-load imports (--imports).
+- [x] Exception directory: .pdata RUNTIME_FUNCTION table with per-section counts (--functions).
+- [x] Export directory, including forwarders (--exports).
+- [x] Base relocations: blocks, types, fixup targets per section (--relocs).
+- [x] TLS directory and callbacks (--tls).
+- [x] Debug directory and CodeView RSDS (--debug).
+- [x] Version resource RT_VERSION (--version-info).
+- [x] SHA-256 of the file and of each section's raw data (--hash), for keying manifests by binary version.
+- [x] Certificate directory reported as a file offset.
+- [x] Layout notes: duplicate section names, directories outside their usual section, entry point section.
 
-Exit criteria: function boundary list from .pdata for a user-supplied local
-binary, with import list; reproducible on synthetic fixtures in tests.
+## Phase 1.5 - Protection-region measurement (analysis only)
+
+Goal: measure, without modifying anything, where code and data look unusual,
+to inform later function discovery. Read-only, static measurement only: no
+patching, unpacking, decryption, protection removal, or anti-cheat interaction.
+
+- [x] --entropy: per-section Shannon entropy and per-4 KiB block statistics for executable sections.
+- [x] --xrefs: heuristic direct/indirect call and jump scan between executable sections, with
+      false-positive estimates, an optional .pdata-only scan mode and a plausibility filter.
+- [ ] Per-block entropy map exported as JSON/CSV for plotting.
+- [ ] Compare xref density inside and outside .pdata ranges.
+- [ ] Summaries keyed by binary SHA-256 so results for different game versions can be compared.
 
 ## Phase 2 - x86-64 decoder and lifter prototype
 

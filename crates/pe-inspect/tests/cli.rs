@@ -209,3 +209,46 @@ fn functions_option_usage_errors() {
     let (_, out, _) = run(&["--help"]);
     assert!(out.contains("--imports") && out.contains("--functions") && out.contains("--summary-only"));
 }
+
+#[path = "../../pe64/tests/common/rich.rs"]
+mod rich;
+
+#[test]
+fn round3_flags_text_and_json() {
+    let p = temp("rich3.bin", &rich::build());
+    let path = p.to_str().unwrap().to_string();
+    let (code, out, _) = run(&[&path]);
+    assert_eq!(code, 0);
+    assert!(out.contains("(file offset, ends at EOF)"), "{out}");
+
+    let checks: [(&str, &str); 7] = [
+        ("--exports", "fixture.dll"),
+        ("--relocs", "DIR64 (10)"),
+        ("--tls", "Callbacks (2)"),
+        ("--debug", "RSDS GUID 12345678-9ABC-DEF0-1122-334455667788"),
+        ("--version-info", "Example Corp"),
+        ("--hash", "SHA-256"),
+        ("--entropy", "Section entropy"),
+    ];
+    for (flag, needle) in checks {
+        let (code, out, _) = run(&[&path, flag]);
+        assert_eq!(code, 0, "{flag}");
+        assert!(out.contains(needle), "{flag}: missing {needle}\n{out}");
+        let (jc, jout, _) = run(&[&path, flag, "--json"]);
+        assert_eq!(jc, 0);
+        assert!(jout.trim_start().starts_with('{') && jout.trim_end().ends_with('}'), "{jout}");
+        assert_eq!(jout.matches('{').count(), jout.matches('}').count(), "{flag}");
+    }
+    let (_, out, _) = run(&[&path, "--xrefs", "--xrefs-plausible"]);
+    assert!(out.contains("HEURISTIC"), "{out}");
+    assert!(out.contains("Detail: #0 .text -> #3 .text"), "{out}");
+    let (_, out, _) = run(&[&path, "--all-analysis"]);
+    assert!(out.contains("Exports (directory 0)") && out.contains("Cross-references"), "{out}");
+    let (_, jout, _) = run(&[&path, "--all-analysis", "--json"]);
+    for k in ["\"imports\"", "\"functions\"", "\"exports\"", "\"relocations\"", "\"tls\"", "\"debug\"", "\"version_info\"", "\"sha256\"", "\"entropy\"", "\"xrefs\""] {
+        assert!(jout.contains(k), "missing {k}");
+    }
+    assert_eq!(run(&[&path, "--xrefs-from", "1"]).0, 2);
+    assert_eq!(run(&[&path, "--top", "3"]).0, 2);
+    std::fs::remove_file(&p).ok();
+}

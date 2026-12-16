@@ -61,50 +61,49 @@ cargo build --release
 ./target/release/er-pe-inspect --help
 ~~~
 
-~~~text
-USAGE:
-    er-pe-inspect <path> [OPTIONS]
-    er-pe-inspect --help | --version
+The tool opens the input file read-only and never modifies it.
 
-OPTIONS:
-    --imports        List imported DLLs and functions (import directory and
-                     delay-load import directory), with totals
-    --functions      Summarize RUNTIME_FUNCTION entries from the exception
-                     directory (.pdata): total count and count per section.
-                     Text output lists entries only with --limit N or --all
-    --summary-only   With --functions: omit the entry listing (also in JSON)
-    --limit N        With --functions: list at most N entries
-    --all            With --functions: list every entry in text output
-    --json           Print the result as JSON
-    -h, --help       Show this help
-    -V, --version    Show version
-~~~
+| Option | Description |
+| --- | --- |
+| --imports | Imported DLLs and functions (import and delay-load directories), with totals |
+| --functions | .pdata RUNTIME_FUNCTION summary and per-section counts |
+| --summary-only | With --functions: omit the entry listing (also in JSON) |
+| --limit N | With --functions: list at most N entries |
+| --all | With --functions: list every entry in text output |
+| --exports | Export directory: DLL name, ordinal base, names, ordinals, RVAs, forwarders |
+| --relocs | Base relocations: blocks, counts by type, fixup targets per section, directory location |
+| --tls | TLS directory (IMAGE_TLS_DIRECTORY64) and callback list |
+| --debug | Debug directory entries; CodeView RSDS GUID, age and PDB path |
+| --version-info | RT_VERSION resource: fixed versions and StringFileInfo strings |
+| --hash | SHA-256 of the whole file and of each section's raw data |
+| --entropy | Shannon entropy per section; 4 KiB block statistics for executable sections (heuristic) |
+| --xrefs | Heuristic scan for E8/E9 direct calls/jumps and FF 15/FF 25 indirect calls/jumps |
+| --xrefs-pdata-only | With --xrefs: scan only bytes inside .pdata function ranges (default: all bytes) |
+| --xrefs-plausible | With --xrefs: also count direct targets that are .pdata function starts |
+| --xrefs-from N | With --xrefs: source section index for the detail view (default: largest executable section) |
+| --xrefs-to M | With --xrefs: target section index for the detail view (default: every other executable section) |
+| --top N | With --xrefs: number of top source functions in the detail view (default 20) |
+| --all-analysis | Run every analysis; full listings of functions and exports are omitted unless --functions/--exports is also given |
+| --json | Print the result as JSON |
+| -h, --help | Show help |
+| -V, --version | Show version |
 
-**Default report** (no --imports/--functions): DOS, COFF and PE32+ optional
-headers (including SizeOfCode, SizeOfInitializedData and
-SizeOfUninitializedData), all 16 data directories with the section each one
-lands in, and the section table with index, permissions and flags. It ends
-with informational notes: duplicate section names, data directories outside
-their conventional section (Import -> .idata/.rdata, Exception -> .pdata,
-BaseReloc -> .reloc, Resource -> .rsrc, TLS -> .tls/.rdata/.data, and similar),
-and the entry point section with its index.
+Without any analysis option, the header, data directory and section report is
+printed, including informational notes (duplicate section names, data
+directories outside their usual section, entry point section). This default
+report stays cheap. The Certificate directory (index 4) holds a **file
+offset**, not an RVA; it is shown as a file offset with a check that
+offset + size is within the file (and whether it ends at EOF).
 
-**--imports**: walks IMAGE_IMPORT_DESCRIPTORs (directory 1), using
-OriginalFirstThunk and falling back to FirstThunk (the IAT) when it is zero.
-Thunks are 64-bit: the high bit means import by ordinal, otherwise the value is
-a hint/name RVA. Delay-load imports (directory 13) are handled too, both
-RVA-based (attributes bit 0 set) and old VA-based descriptors (converted by
-subtracting ImageBase). Per-directory and grand totals are printed. Malformed
-entries become warnings, never panics; at most 65,536 thunks are read per DLL.
+--xrefs is a byte-pattern heuristic, not a disassembly. It reports the scan
+mode, a matrix of direct call/jmp sites by (source section index, target
+section index), separate counts for targets outside the image or in
+non-executable sections, indirect-slot statistics, and a false-positive
+estimate (number of E8/E9 bytes, in-range rate, expected rate for random
+rel32 values, and a control measurement on non-executable sections).
 
-**--functions**: reads the exception directory (directory 3) as 12-byte
-RUNTIME_FUNCTION entries (BeginAddress, EndAddress, UnwindInfoAddress) and
-reports the owning section of each entry. Output is a count summary plus a
-per-section summary keyed by section index and name (names can repeat, e.g.
-two .text sections). Text output omits the entry list unless --limit N or
---all is given; JSON includes all entries unless --summary-only is given.
-Warnings flag unsorted entries, begin >= end, entries outside any section,
-and the number of chained unwind entries is counted.
+--entropy interpretation hint (heuristic): typical x86-64 code is around
+5.5-6.5 bits/byte; compressed or encrypted data is usually above 7.5.
 
 Exit codes: 0 success, 1 unreadable or invalid/non-PE32+ file, 2 usage error.
 PE32 (32-bit) images are rejected with a clear message.

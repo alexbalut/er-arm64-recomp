@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use pe64::functions::{parse_functions, FunctionReport};
-use pe64::imports::{parse_import_report, ImportReport, ImportSymbol, ImportTable};
+use pe64::imports::{parse_import_report, ImportSymbol, ImportTable};
 use pe64::notes::{collect_notes, has_duplicate_section_names, section_label};
 use pe64::{PeImage, DATA_DIRECTORY_NAMES};
 
@@ -209,18 +209,6 @@ fn print_import_table(title: &str, t: &ImportTable) {
     println!();
 }
 
-#[allow(dead_code)]
-fn print_imports(path: &str, r: &ImportReport) {
-    println!("File: {path}");
-    println!();
-    print_import_table("Imports (directory 1)", &r.imports);
-    print_import_table("Delay-load imports (directory 13)", &r.delay_imports);
-    println!(
-        "Grand total: {} DLLs, {} functions",
-        r.imports.dlls.len() + r.delay_imports.dlls.len(),
-        r.imports.function_count() + r.delay_imports.function_count()
-    );
-}
 
 fn sec_name(img: &PeImage, idx: Option<usize>) -> String {
     match idx {
@@ -779,7 +767,7 @@ fn main() -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        let mut take_num = |i: &mut usize, what: &str| -> Result<usize, String> {
+        let take_num = |i: &mut usize, what: &str| -> Result<usize, String> {
             *i += 1;
             match args.get(*i) {
                 Some(v) => parse_num(v, what),
@@ -833,9 +821,9 @@ fn main() -> ExitCode {
     if o.summary_only && (o.all || o.limit.is_some()) {
         return usage_error("--summary-only cannot be combined with --limit or --all");
     }
-    let xref_mods = o.pdata_only || o.plausible || o.xfrom.is_some() || o.xto.is_some();
+    let xref_mods = o.pdata_only || o.plausible || o.xfrom.is_some() || o.xto.is_some() || o.top != 20;
     if xref_mods && !o.xrefs && !o.all_analysis {
-        return usage_error("--xrefs-pdata-only, --xrefs-plausible, --xrefs-from and --xrefs-to require --xrefs");
+        return usage_error("--xrefs-pdata-only, --xrefs-plausible, --xrefs-from, --xrefs-to and --top require --xrefs");
     }
 
     // Read-only access to the input file.
@@ -885,19 +873,16 @@ fn main() -> ExitCode {
 
     // Collect (key, json, text-printer) in a stable order.
     let mut json_parts: Vec<String> = Vec::new();
-    let mut text_done = false;
     macro_rules! sep {
         () => {
             if !o.json {
-                if text_done { println!(); }
-                text_done = true;
+                println!();
             }
         };
     }
     if !o.json {
         println!("File: {path}");
         println!();
-        text_done = true;
     }
 
     if want_imports {
