@@ -22,7 +22,8 @@ OPTIONS:
     --functions        Summarize RUNTIME_FUNCTION entries from the exception
                        directory (.pdata): total count and count per section.
                        Text output lists entries only with --limit N or --all
-    --summary-only     With --functions: omit the entry listing (also in JSON)
+    --summary-only     With --functions: omit the entry listing (also in JSON);
+                       with --detours: omit the patched-function list
     --limit N          With --functions: list at most N entries
     --all              With --functions: list every entry in text output
     --exports          Export directory: DLL name, ordinal base, names,
@@ -40,9 +41,27 @@ OPTIONS:
     --xrefs-pdata-only With --xrefs: scan only bytes inside .pdata ranges
     --xrefs-plausible  With --xrefs: also count direct targets that are .pdata
                        function starts
-    --xrefs-from N     With --xrefs: source section index for the detail view
-    --xrefs-to M       With --xrefs: target section index for the detail view
-    --top N            With --xrefs: number of top source functions (default 20)
+    --xrefs-from N     Source section index for --xrefs detail, --detours,
+                       --stubs and --pairing
+    --xrefs-to M       Target section index for --xrefs detail, --detours,
+                       --stubs and --pairing
+    --top N            With --xrefs: number of top source functions or source
+                       buckets; with --stubs: number of clusters (default 20)
+    --detours          Heuristic: per .pdata function in the source section,
+                       count direct E8/E9 sites that target the target section
+                       (clean = 0, patched = 1+). Source defaults to the
+                       largest .pdata-covered code section, target to the
+                       largest other executable section without .pdata
+    --list-patched     With --detours: list every patched function (begin, end,
+                       site count, site offsets); JSON always includes it
+    --stubs            Heuristic: cluster distinct source->target site targets
+                       by a normalized N-byte window (length-decoder masking)
+    --stub-window N    With --stubs: window size in bytes (default 32, max 256)
+    --pairing          Heuristic: how many reverse (target->source) direct
+                       jumps land exactly after a forward site (site + 5)
+    --bucket N         Source bucket size for the --xrefs detail view when the
+                       source section has no .pdata (default 65536; power of
+                       two, at least 4096)
     --all-analysis     Run every analysis; full listings are omitted for
                        functions and exports unless --functions/--exports given
     --json             Print the result as JSON
@@ -492,7 +511,12 @@ fn section_label_raw(i: usize, n: &str) -> String {
     format!("#{i} {n}")
 }
 
-fn print_xrefs(img: &PeImage, r: &pe64::xrefs::XrefReport, top: usize) {
+fn print_xrefs_ext(
+    img: &PeImage,
+    r: &pe64::xrefs::XrefReport,
+    top: usize,
+    extras: &[(usize, Option<pe64::flow::BucketReport>, Option<pe64::flow::PairingReport>)],
+) {
     println!("Cross-references (HEURISTIC byte-pattern scan; not a disassembly)");
     println!("  Scan mode: {}", r.mode);
     println!("  Executable sections: {}", r.exec_sections.iter().map(|&i| section_label(img, i)).collect::<Vec<_>>().join(", "));
@@ -549,7 +573,7 @@ fn print_xrefs(img: &PeImage, r: &pe64::xrefs::XrefReport, top: usize) {
     if r.plausible_enabled {
         println!("    Plausible = direct target is a .pdata function start (only meaningful where .pdata covers the target section).");
     }
-    for d in &r.details {
+    for (di, d) in r.details.iter().enumerate() {
         println!();
         println!("  Detail: {} -> {}", section_label(img, d.from), section_label(img, d.to));
         println!("    sites {}   distinct target addresses {}", d.sites, d.distinct_targets);
@@ -560,17 +584,196 @@ fn print_xrefs(img: &PeImage, r: &pe64::xrefs::XrefReport, top: usize) {
             "    sites inside a .pdata function {}   outside any .pdata function {}   target section covered by .pdata: {}",
             d.sites_in_known_function, d.sites_outside_functions, if d.target_section_has_pdata { "yes" } else { "no" }
         );
-        println!("    Top {} source functions by site count", top);
-        println!("    {:>10}  {:>10}  {:>8}{}", "Begin", "End", "Sites", if r.plausible_enabled { "  Plausible" } else { "" });
-        for s in &d.top_sources {
-            let pl = if r.plausible_enabled { format!("  {:>9}", s.plausible_sites) } else { String::new() };
-            println!("    {:>10}  {:>10}  {:>8}{}", hex(s.begin as u64, 8), hex(s.end as u64, 8), s.sites, pl);
+        let ex = extras.get(di);
+        match ex.and_then(|e| e.1.as_ref()) {
+            Some(b) => print_buckets(img, b, top),
+            None => {
+                println!("    Top {} source functions by site count", top);
+                println!("    {:>10}  {:>10}  {:>8}{}", "Begin", "End", "Sites", if r.plausible_enabled { "  Plausible" } else { "" });
+                for s in &d.top_sources {
+                    let pl = if r.plausible_enabled { format!("  {:>9}", s.plausible_sites) } else { String::new() };
+                    println!("    {:>10}  {:>10}  {:>8}{}", hex(s.begin as u64, 8), hex(s.end as u64, 8), s.sites, pl);
+                }
+            }
+        }
+        if let Some(p) = ex.and_then(|e| e.2.as_ref()) {
+            println!();
+            for line in pairing_lines(img, p) {
+                println!("    {line}");
+            }
         }
     }
     if !r.warnings.is_empty() {
         println!();
         warn_list(&r.warnings);
     }
+}
+
+fn pct(a: usize, b: usize) -> f64 {
+    if b == 0 { 0.0 } else { 100.0 * a as f64 / b as f64 }
+}
+
+fn print_detours(img: &PeImage, r: &pe64::flow::DetourReport, list: bool) {
+    println!("Detours (HEURISTIC: direct E8/E9 byte-pattern sites per .pdata function; not a disassembly)");
+    println!("  Source: {}   target: {}", label(img, r.from), label(img, r.to));
+    println!("  Counting unit: primary functions (chained .pdata fragments merged into the entry they chain to)");
+    println!(
+        "  .pdata entries in source: {} ({} chained, {} unresolved chains)   primary functions: {}",
+        r.raw_pdata_entries, r.chained_entries, r.unresolved_chains, r.functions
+    );
+    println!("  Clean functions (0 sites):   {:>8} ({:.2}%)", r.clean, pct(r.clean, r.functions));
+    println!("  Patched functions (1+ site): {:>8} ({:.2}%)", r.patched, pct(r.patched, r.functions));
+    let tb = r.clean_bytes + r.patched_bytes;
+    println!("  Code bytes in clean functions:   {:>10} ({:.2}%)", r.clean_bytes, pct(r.clean_bytes as usize, tb as usize));
+    println!("  Code bytes in patched functions: {:>10} ({:.2}%)", r.patched_bytes, pct(r.patched_bytes as usize, tb as usize));
+    println!("  Sites per patched function:");
+    for (i, l) in pe64::flow::HIST_LABELS.iter().enumerate() {
+        println!("    {:<6} {:>8} ({:.2}%)", l, r.histogram[i], pct(r.histogram[i], r.patched));
+    }
+    let inside = r.sites_total - r.sites_outside_functions;
+    println!("  Direct sites {} -> {}: {}   inside a function {}   outside any .pdata function {}",
+        label(img, r.from), label(img, r.to), r.sites_total, inside, r.sites_outside_functions);
+    println!("  Site position within its primary function (offsets from the primary begin):");
+    println!("    at entry (offset 0):   {:>8} ({:.2}%)", r.sites_at_entry, pct(r.sites_at_entry, inside));
+    println!("    near entry (1-15):     {:>8} ({:.2}%)", r.sites_near_entry, pct(r.sites_near_entry, inside));
+    println!("    mid-function (16+):    {:>8} ({:.2}%)", r.sites_mid, pct(r.sites_mid, inside));
+    println!(
+        "  Double counting: {} sites lie in more than one raw .pdata entry ({:.2}% of sites); {} lie in more than one primary function",
+        r.sites_in_multiple_raw_entries, pct(r.sites_in_multiple_raw_entries, r.sites_total), r.sites_in_multiple_primaries
+    );
+    if list {
+        println!("  Patched functions: {}", r.patched_functions.len());
+        println!("  {:>10}  {:>10}  {:>6}  Offsets", "Begin", "End", "Sites");
+        for f in &r.patched_functions {
+            let offs: Vec<String> = f.offsets.iter().map(|o| o.to_string()).collect();
+            println!("  {:>10}  {:>10}  {:>6}  {}", hex(f.begin as u64, 8), hex(f.end as u64, 8), f.site_count, offs.join(","));
+        }
+    } else if !r.patched_functions.is_empty() {
+        println!("  (patched-function list omitted; use --list-patched or --json)");
+    }
+    warn_list(&r.warnings);
+}
+
+fn detours_json(r: &pe64::flow::DetourReport, list: bool) -> String {
+    let mut s = String::from("{\n");
+    s.push_str("    \"heuristic\": true,\n    \"counting_unit\": \"primary_functions\",\n");
+    s.push_str(&format!("    \"from_index\": {},\n    \"to_index\": {},\n",
+        r.from.map(|v| v.to_string()).unwrap_or("null".into()), r.to.map(|v| v.to_string()).unwrap_or("null".into())));
+    s.push_str(&format!("    \"raw_pdata_entries\": {},\n    \"chained_entries\": {},\n    \"unresolved_chains\": {},\n",
+        r.raw_pdata_entries, r.chained_entries, r.unresolved_chains));
+    s.push_str(&format!("    \"functions\": {},\n    \"clean\": {},\n    \"patched\": {},\n",
+        r.functions, r.clean, r.patched));
+    s.push_str(&format!("    \"clean_bytes\": {},\n    \"patched_bytes\": {},\n", r.clean_bytes, r.patched_bytes));
+    let h: Vec<String> = pe64::flow::HIST_LABELS.iter().enumerate()
+        .map(|(i, l)| format!("{{ \"sites\": {}, \"functions\": {} }}", jstr(l), r.histogram[i])).collect();
+    s.push_str(&format!("    \"sites_per_patched_function\": [{}],\n", h.join(", ")));
+    s.push_str(&format!("    \"sites_total\": {},\n    \"sites_at_entry\": {},\n    \"sites_near_entry\": {},\n    \"sites_mid_function\": {},\n    \"sites_outside_functions\": {},\n",
+        r.sites_total, r.sites_at_entry, r.sites_near_entry, r.sites_mid, r.sites_outside_functions));
+    s.push_str(&format!("    \"sites_in_multiple_raw_entries\": {},\n    \"sites_in_multiple_primaries\": {},\n",
+        r.sites_in_multiple_raw_entries, r.sites_in_multiple_primaries));
+    if list {
+        let fs: Vec<String> = r.patched_functions.iter().map(|f| format!(
+            "{{ \"begin\": {}, \"end\": {}, \"site_count\": {}, \"offsets\": [{}] }}",
+            f.begin, f.end, f.site_count, f.offsets.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(", "))).collect();
+        s.push_str(&format!("    \"patched_functions\": [{}],\n", fs.join(", ")));
+    }
+    s.push_str(&format!("    \"warnings\": {}\n  }}", json_warns(&r.warnings)));
+    s
+}
+
+fn print_stubs(img: &PeImage, r: &pe64::flow::StubReport) {
+    println!("Stub shapes (HEURISTIC: normalized windows from a small length decoder; not a disassembly)");
+    println!("  Source: {}   target: {}   window: {} bytes", label(img, r.from), label(img, r.to), r.window);
+    println!("  Distinct targets: {}   readable windows: {}", r.distinct_targets, r.readable_targets);
+    println!("  Windows decoded fully: {:>8} ({:.2}%)   partially (unknown/truncated opcode, rest masked): {:>8} ({:.2}%)",
+        r.fully_decoded, pct(r.fully_decoded, r.readable_targets), r.partially_decoded, pct(r.partially_decoded, r.readable_targets));
+    println!("  Clusters by {}: {}", r.approach, r.pattern_clusters);
+    println!("  Clusters by opcode/ModRM skeleton (comparison only): {}", r.skeleton_clusters);
+    println!("  Share of targets in top 10 clusters: {:.2}%   top 50: {:.2}%", r.top10_share * 100.0, r.top50_share * 100.0);
+    println!("  Targets in high-entropy (>7.2) 4 KiB blocks: {}   in normal blocks: {}",
+        r.targets_high_entropy_blocks, r.targets_normal_blocks);
+    println!("  Top {} clusters:", r.clusters.len());
+    for (i, c) in r.clusters.iter().enumerate() {
+        println!("  #{:<3} {:>8} ({:.2}%){}  {}", i + 1, c.count, pct(c.count, r.readable_targets),
+            if c.fully_decoded { "      " } else { " part " }, c.pattern);
+        if !c.mnemonics.is_empty() {
+            println!("            {}", c.mnemonics.join("; "));
+        }
+    }
+    println!("  (masked samples are read from the local input file at runtime)");
+    warn_list(&r.warnings);
+}
+
+fn stubs_json(r: &pe64::flow::StubReport) -> String {
+    let mut s = String::from("{\n");
+    s.push_str("    \"heuristic\": true,\n");
+    s.push_str(&format!("    \"from_index\": {},\n    \"to_index\": {},\n    \"window\": {},\n",
+        r.from.map(|v| v.to_string()).unwrap_or("null".into()), r.to.map(|v| v.to_string()).unwrap_or("null".into()), r.window));
+    s.push_str(&format!("    \"distinct_targets\": {},\n    \"readable_targets\": {},\n    \"fully_decoded\": {},\n    \"partially_decoded\": {},\n",
+        r.distinct_targets, r.readable_targets, r.fully_decoded, r.partially_decoded));
+    s.push_str(&format!("    \"cluster_approach\": {},\n    \"pattern_clusters\": {},\n    \"skeleton_clusters\": {},\n",
+        jstr(r.approach), r.pattern_clusters, r.skeleton_clusters));
+    s.push_str(&format!("    \"top10_share\": {:.4},\n    \"top50_share\": {:.4},\n", r.top10_share, r.top50_share));
+    s.push_str(&format!("    \"targets_high_entropy_blocks\": {},\n    \"targets_normal_blocks\": {},\n",
+        r.targets_high_entropy_blocks, r.targets_normal_blocks));
+    let cs: Vec<String> = r.clusters.iter().map(|c| format!(
+        "{{ \"count\": {}, \"pattern\": {}, \"mnemonics\": [{}], \"fully_decoded\": {} }}",
+        c.count, jstr(&c.pattern), c.mnemonics.iter().map(|m| jstr(m)).collect::<Vec<_>>().join(", "), c.fully_decoded)).collect();
+    s.push_str(&format!("    \"clusters\": [{}],\n", cs.join(", ")));
+    s.push_str(&format!("    \"warnings\": {}\n  }}", json_warns(&r.warnings)));
+    s
+}
+
+fn print_buckets(img: &PeImage, b: &pe64::flow::BucketReport, top: usize) {
+    println!("    Source section has no .pdata: grouping sources into {}-byte address buckets", b.bucket);
+    println!("    Buckets with sites: {}   sites {}   distinct targets {}", b.buckets_with_sites, b.sites, b.distinct_targets);
+    println!("    Top {} buckets by site count", top.min(b.top.len()).max(b.top.len()));
+    println!("    {:>10}  {:>8}  {:>8}", "Bucket", "Sites", "Targets");
+    for (start, sites, tg) in &b.top {
+        println!("    {:>10}  {:>8}  {:>8}", hex(*start as u64, 8), sites, tg);
+    }
+    let _ = img;
+}
+
+fn pairing_lines(img: &PeImage, p: &pe64::flow::PairingReport) -> Vec<String> {
+    let mut v = Vec::new();
+    v.push("Return pairing (HEURISTIC: reverse direct targets compared with forward site + 5)".to_string());
+    v.push(format!(
+        "  Forward {} -> {}: {} sites   reverse {} -> {}: {} sites",
+        label(img, p.a), label(img, p.b), p.forward_sites, label(img, p.b), label(img, p.a), p.reverse_sites
+    ));
+    v.push(format!("  Reverse sites paired (T == S + 5):     {:>8} ({:.2}%)", p.reverse_sites_paired, pct(p.reverse_sites_paired, p.reverse_sites)));
+    v.push(format!(
+        "  Reverse distinct targets: {}   paired: {} ({:.2}%)",
+        p.reverse_distinct_targets, p.reverse_distinct_paired, pct(p.reverse_distinct_paired, p.reverse_distinct_targets)
+    ));
+    v.push(format!("  Forward sites with a matching return:  {:>8} ({:.2}%)", p.forward_sites_with_return, pct(p.forward_sites_with_return, p.forward_sites)));
+    v.push(format!(
+        "  Near-misses (T in S+5+1 ..= S+5+16), unpaired: sites {} ({:.2}%)   distinct targets {}",
+        p.reverse_sites_near_miss, pct(p.reverse_sites_near_miss, p.reverse_sites), p.reverse_distinct_near_miss
+    ));
+    v
+}
+
+fn print_pairing(img: &PeImage, p: &pe64::flow::PairingReport) {
+    for line in pairing_lines(img, p) {
+        println!("{line}");
+    }
+    warn_list(&p.warnings);
+}
+
+fn pairing_json(p: &pe64::flow::PairingReport) -> String {
+    let mut s = String::from("{\n    \"heuristic\": true,\n");
+    s.push_str(&format!("    \"forward_from_index\": {},\n    \"forward_to_index\": {},\n",
+        p.a.map(|v| v.to_string()).unwrap_or("null".into()), p.b.map(|v| v.to_string()).unwrap_or("null".into())));
+    s.push_str(&format!("    \"forward_sites\": {},\n    \"reverse_sites\": {},\n    \"reverse_sites_paired\": {},\n",
+        p.forward_sites, p.reverse_sites, p.reverse_sites_paired));
+    s.push_str(&format!("    \"reverse_distinct_targets\": {},\n    \"reverse_distinct_paired\": {},\n    \"forward_sites_with_return\": {},\n",
+        p.reverse_distinct_targets, p.reverse_distinct_paired, p.forward_sites_with_return));
+    s.push_str(&format!("    \"reverse_sites_near_miss\": {},\n    \"reverse_distinct_near_miss\": {},\n",
+        p.reverse_sites_near_miss, p.reverse_distinct_near_miss));
+    s.push_str(&format!("    \"warnings\": {}\n  }}", json_warns(&p.warnings)));
+    s
 }
 
 // ------------------------------------------------------------ JSON builders
@@ -693,7 +896,11 @@ fn entropy_json(rows: &[pe64::entropy::SectionEntropy]) -> String {
     format!("{{\n    \"sections\": [{}]\n  }}", items.join(", "))
 }
 
-fn xrefs_json(img: &PeImage, r: &pe64::xrefs::XrefReport) -> String {
+fn xrefs_json_ext(
+    img: &PeImage,
+    r: &pe64::xrefs::XrefReport,
+    extras: &[(usize, Option<pe64::flow::BucketReport>, Option<pe64::flow::PairingReport>)],
+) -> String {
     let mut s = String::from("{\n");
     s.push_str("    \"heuristic\": true,\n");
     s.push_str(&format!("    \"scan_mode\": {},\n", jstr(r.mode)));
@@ -719,10 +926,23 @@ fn xrefs_json(img: &PeImage, r: &pe64::xrefs::XrefReport) -> String {
     let mut ds = Vec::new();
     for d in &r.details {
         let tops: Vec<String> = d.top_sources.iter().map(|t| format!("{{ \"begin\": {}, \"end\": {}, \"sites\": {}, \"plausible_sites\": {} }}", t.begin, t.end, t.sites, t.plausible_sites)).collect();
-        ds.push(format!(
-            "{{ \"from_index\": {}, \"to_index\": {}, \"sites\": {}, \"plausible_sites\": {}, \"distinct_targets\": {}, \"sites_in_known_function\": {}, \"sites_outside_functions\": {}, \"top_sources\": [{}] }}",
+        let mut item = format!(
+            "{{ \"from_index\": {}, \"to_index\": {}, \"sites\": {}, \"plausible_sites\": {}, \"distinct_targets\": {}, \"sites_in_known_function\": {}, \"sites_outside_functions\": {}, \"top_sources\": [{}]",
             d.from, d.to, d.sites, d.plausible_sites, d.distinct_targets, d.sites_in_known_function, d.sites_outside_functions, tops.join(", ")
-        ));
+        );
+        if let Some((_, b, pr)) = extras.get(ds.len()) {
+            if let Some(b) = b {
+                let bs: Vec<String> = b.top.iter().map(|(st, c, t)| format!("{{ \"start\": {st}, \"sites\": {c}, \"distinct_targets\": {t} }}")).collect();
+                item.push_str(&format!(", \"source_buckets\": {{ \"bucket_size\": {}, \"buckets_with_sites\": {}, \"sites\": {}, \"distinct_targets\": {}, \"top\": [{}] }}",
+                    b.bucket, b.buckets_with_sites, b.sites, b.distinct_targets, bs.join(", ")));
+            }
+            if let Some(p) = pr {
+                let pj = pairing_json(p).replace('\n', " ");
+                item.push_str(&format!(", \"pairing\": {pj}"));
+            }
+        }
+        item.push_str(" }");
+        ds.push(item);
     }
     s.push_str(&format!("    \"plausible_enabled\": {},\n", r.plausible_enabled));
     s.push_str(&format!("    \"details\": [{}],\n", ds.join(", ")));
@@ -754,6 +974,12 @@ struct Opts {
     xfrom: Option<usize>,
     xto: Option<usize>,
     top: usize,
+    detours: bool,
+    list_patched: bool,
+    stubs: bool,
+    stub_window: usize,
+    pairing: bool,
+    bucket: u32,
 }
 
 fn parse_num(v: &str, what: &str) -> Result<usize, String> {
@@ -762,7 +988,7 @@ fn parse_num(v: &str, what: &str) -> Result<usize, String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut o = Opts { top: 20, ..Default::default() };
+    let mut o = Opts { top: 20, stub_window: 32, bucket: 65536, ..Default::default() };
     let mut path: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -797,6 +1023,12 @@ fn main() -> ExitCode {
             "--entropy" => o.entropy = true,
             "--xrefs" => o.xrefs = true,
             "--all-analysis" => o.all_analysis = true,
+            "--detours" => o.detours = true,
+            "--list-patched" => o.list_patched = true,
+            "--stubs" => o.stubs = true,
+            "--pairing" => o.pairing = true,
+            "--stub-window" => match take_num(&mut i, "--stub-window") { Ok(n) => o.stub_window = n, Err(e) => return usage_error(&e) },
+            "--bucket" => match take_num(&mut i, "--bucket") { Ok(n) => o.bucket = n as u32, Err(e) => return usage_error(&e) },
             "--xrefs-pdata-only" => o.pdata_only = true,
             "--xrefs-plausible" => o.plausible = true,
             "--limit" => match take_num(&mut i, "--limit") { Ok(n) => o.limit = Some(n), Err(e) => return usage_error(&e) },
@@ -815,14 +1047,38 @@ fn main() -> ExitCode {
         i += 1;
     }
     let Some(path) = path else { return usage_error("missing <path>") };
-    if (o.summary_only || o.all || o.limit.is_some()) && !o.functions {
+    if o.list_patched && !o.detours {
+        return usage_error("--list-patched requires --detours");
+    }
+    if o.stub_window != 32 && !o.stubs {
+        return usage_error("--stub-window requires --stubs");
+    }
+    if o.stubs && (o.stub_window == 0 || o.stub_window > 256) {
+        return usage_error("--stub-window must be between 1 and 256");
+    }
+    if o.bucket != 65536 {
+        if !o.xrefs && !o.all_analysis {
+            return usage_error("--bucket requires --xrefs");
+        }
+        if o.bucket < 4096 || !o.bucket.is_power_of_two() {
+            return usage_error("--bucket must be a power of two and at least 4096");
+        }
+    }
+    if (o.summary_only || o.all || o.limit.is_some()) && !o.functions && !(o.summary_only && o.detours && !o.all && o.limit.is_none()) {
         return usage_error("--summary-only, --limit and --all require --functions");
     }
     if o.summary_only && (o.all || o.limit.is_some()) {
         return usage_error("--summary-only cannot be combined with --limit or --all");
     }
-    let xref_mods = o.pdata_only || o.plausible || o.xfrom.is_some() || o.xto.is_some() || o.top != 20;
-    if xref_mods && !o.xrefs && !o.all_analysis {
+    let newflow = o.detours || o.stubs || o.pairing;
+    if (o.pdata_only || o.plausible) && !o.xrefs && !o.all_analysis {
+        return usage_error("--xrefs-pdata-only and --xrefs-plausible require --xrefs");
+    }
+    if o.top != 20 && !o.xrefs && !o.all_analysis && !o.stubs {
+        return usage_error("--top requires --xrefs or --stubs");
+    }
+    let xref_mods = o.xfrom.is_some() || o.xto.is_some();
+    if xref_mods && !o.xrefs && !o.all_analysis && !newflow {
         return usage_error("--xrefs-pdata-only, --xrefs-plausible, --xrefs-from, --xrefs-to and --top require --xrefs");
     }
 
@@ -846,7 +1102,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let any_new = o.exports || o.relocs || o.tls || o.debug || o.version || o.hash || o.entropy || o.xrefs || o.all_analysis;
+    let any_new = newflow || o.exports || o.relocs || o.tls || o.debug || o.version || o.hash || o.entropy || o.xrefs || o.all_analysis;
     if !o.imports && !o.functions && !any_new {
         if o.json {
             let base = img.to_json();
@@ -955,7 +1211,35 @@ fn main() -> ExitCode {
             plausible: o.plausible,
         };
         let r = pe64::xrefs::scan_xrefs(&img, &data, &xo);
-        if o.json { json_parts.push(format!("  \"xrefs\": {}", xrefs_json(&img, &r))); } else { print_xrefs(&img, &r, o.top); }
+        let mut extras: Vec<(usize, Option<pe64::flow::BucketReport>, Option<pe64::flow::PairingReport>)> = Vec::new();
+        for d in &r.details {
+            let src_pd = pe64::flow::section_has_pdata(&img, &data, d.from);
+            let dst_pd = pe64::flow::section_has_pdata(&img, &data, d.to);
+            let buckets = if !src_pd { Some(pe64::flow::analyze_buckets(&img, &data, d.from, d.to, o.bucket, o.top)) } else { None };
+            let pairing = if !src_pd && dst_pd { Some(pe64::flow::analyze_pairing(&img, &data, Some(d.to), Some(d.from))) } else { None };
+            extras.push((0, buckets, pairing));
+        }
+        if o.json {
+            json_parts.push(format!("  \"xrefs\": {}", xrefs_json_ext(&img, &r, &extras)));
+        } else {
+            print_xrefs_ext(&img, &r, o.top, &extras);
+        }
+    }
+    if o.detours {
+        sep!();
+        let r = pe64::flow::analyze_detours(&img, &data, o.xfrom, o.xto);
+        let list = !o.summary_only;
+        if o.json { json_parts.push(format!("  \"detours\": {}", detours_json(&r, list))); } else { print_detours(&img, &r, o.list_patched && !o.summary_only); }
+    }
+    if o.stubs {
+        sep!();
+        let r = pe64::flow::analyze_stubs(&img, &data, o.xfrom, o.xto, o.stub_window, o.top);
+        if o.json { json_parts.push(format!("  \"stubs\": {}", stubs_json(&r))); } else { print_stubs(&img, &r); }
+    }
+    if o.pairing {
+        sep!();
+        let r = pe64::flow::analyze_pairing(&img, &data, o.xfrom, o.xto);
+        if o.json { json_parts.push(format!("  \"pairing\": {}", pairing_json(&r))); } else { print_pairing(&img, &r); }
     }
     if o.json {
         println!("{{\n{}\n}}", json_parts.join(",\n"));

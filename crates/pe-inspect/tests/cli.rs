@@ -252,3 +252,107 @@ fn round3_flags_text_and_json() {
     assert_eq!(run(&[&path, "--top", "3"]).0, 2);
     std::fs::remove_file(&p).ok();
 }
+
+#[path = "../../pe64/tests/common/round4.rs"]
+mod fx4;
+
+fn r4(name: &str) -> std::path::PathBuf {
+    temp(name, &fx4::build())
+}
+
+#[test]
+fn round4_detours_text_and_json() {
+    let p = r4("r4-detours.exe");
+    let path = p.to_str().unwrap().to_string();
+    let (c, out, err) = run(&[&path, "--detours"]);
+    assert_eq!(c, 0, "{err}");
+    assert!(out.contains("Detours (HEURISTIC"), "{out}");
+    assert!(out.contains("Source: #0 .text   target: #2 .text"), "{out}");
+    assert!(out.contains("primary functions: 7"), "{out}");
+    assert!(out.contains("Clean functions (0 sites):          1 (14.29%)"), "{out}");
+    assert!(out.contains("Patched functions (1+ site):        6 (85.71%)"), "{out}");
+    assert!(out.contains("outside any .pdata function 1"), "{out}");
+    assert!(out.contains("patched-function list omitted"), "{out}");
+    assert!(!out.contains("Offsets"), "{out}");
+    let (_, out, _) = run(&[&path, "--detours", "--list-patched"]);
+    assert!(out.contains("Patched functions: 6"), "{out}");
+    assert!(out.contains("0x00001140  0x000011c0       1  80"), "{out}");
+    let (_, out, _) = run(&[&path, "--detours", "--summary-only"]);
+    assert!(!out.contains("Patched functions: 6"), "{out}");
+    let (c, out, err) = run(&[&path, "--detours", "--json"]);
+    assert_eq!(c, 0, "{err}");
+    assert!(out.contains("\"counting_unit\": \"primary_functions\""), "{out}");
+    assert!(out.contains("\"patched_functions\": [{ \"begin\": 4160"), "{out}");
+    let (_, out, _) = run(&[&path, "--detours", "--json", "--summary-only"]);
+    assert!(!out.contains("\"patched_functions\""), "{out}");
+    std::fs::remove_file(&p).ok();
+}
+
+#[test]
+fn round4_stubs_text_and_json() {
+    let p = r4("r4-stubs.exe");
+    let path = p.to_str().unwrap().to_string();
+    let (c, out, err) = run(&[&path, "--stubs", "--top", "5", "--stub-window", "32"]);
+    assert_eq!(c, 0, "{err}");
+    assert!(out.contains("Stub shapes (HEURISTIC"), "{out}");
+    assert!(out.contains("Distinct targets: 7"), "{out}");
+    assert!(out.contains("partially (unknown/truncated opcode, rest masked):        1"), "{out}");
+    assert!(out.contains("#1          4"), "{out}");
+    assert!(out.contains("48 8D 64 24 F8 9C 50 E9 ?? ?? ?? ??"), "{out}");
+    let (c, out, err) = run(&[&path, "--stubs", "--json"]);
+    assert_eq!(c, 0, "{err}");
+    assert!(out.contains("\"pattern_clusters\""), "{out}");
+    assert!(out.contains("\"skeleton_clusters\""), "{out}");
+    std::fs::remove_file(&p).ok();
+}
+
+#[test]
+fn round4_buckets_and_pairing() {
+    let p = r4("r4-pair.exe");
+    let path = p.to_str().unwrap().to_string();
+    let (c, out, err) = run(&[&path, "--xrefs", "--xrefs-from", "2", "--xrefs-to", "0", "--bucket", "4096"]);
+    assert_eq!(c, 0, "{err}");
+    assert!(out.contains("Detail: #2 .text -> #0 .text"), "{out}");
+    assert!(out.contains("grouping sources into 4096-byte address buckets"), "{out}");
+    assert!(out.contains("Buckets with sites: 2   sites 5   distinct targets 5"), "{out}");
+    assert!(!out.contains("Top 20 source functions"), "{out}");
+    assert!(out.contains("Reverse sites paired (T == S + 5):            2 (40.00%)"), "{out}");
+    assert!(out.contains("Near-misses"), "{out}");
+    let (_, out, _) = run(&[&path, "--xrefs", "--xrefs-from", "0", "--xrefs-to", "2"]);
+    assert!(out.contains("Top 20 source functions by site count"), "{out}");
+    assert!(!out.contains("Return pairing"), "{out}");
+    let (c, out, err) = run(&[&path, "--pairing"]);
+    assert_eq!(c, 0, "{err}");
+    assert!(out.contains("Forward #0 .text -> #2 .text: 11 sites   reverse #2 .text -> #0 .text: 5 sites"), "{out}");
+    assert!(out.contains("Forward sites with a matching return:         2 (18.18%)"), "{out}");
+    let (c, out, err) = run(&[&path, "--xrefs", "--xrefs-from", "2", "--xrefs-to", "0", "--json"]);
+    assert_eq!(c, 0, "{err}");
+    assert!(out.contains("\"source_buckets\""), "{out}");
+    assert!(out.contains("\"pairing\""), "{out}");
+    let (_, out, _) = run(&[&path, "--pairing", "--json"]);
+    assert!(out.contains("\"reverse_sites_paired\": 2"), "{out}");
+    std::fs::remove_file(&p).ok();
+}
+
+#[test]
+fn round4_usage_errors() {
+    let p = r4("r4-usage.exe");
+    let path = p.to_str().unwrap().to_string();
+    assert_eq!(run(&[&path, "--list-patched"]).0, 2);
+    assert_eq!(run(&[&path, "--stub-window", "16"]).0, 2);
+    assert_eq!(run(&[&path, "--stubs", "--stub-window", "0"]).0, 2);
+    assert_eq!(run(&[&path, "--stubs", "--stub-window", "300"]).0, 2);
+    assert_eq!(run(&[&path, "--bucket", "4096"]).0, 2);
+    assert_eq!(run(&[&path, "--xrefs", "--bucket", "5000"]).0, 2);
+    assert_eq!(run(&[&path, "--xrefs", "--bucket", "2048"]).0, 2);
+    assert_eq!(run(&[&path, "--xrefs", "--bucket", "8192"]).0, 0);
+    assert_eq!(run(&[&path, "--summary-only"]).0, 2);
+    assert_eq!(run(&[&path, "--top", "3"]).0, 2);
+    assert_eq!(run(&[&path, "--stubs", "--top", "3"]).0, 0);
+    assert_eq!(run(&[&path, "--detours", "--xrefs-from", "0", "--xrefs-to", "2"]).0, 0);
+    let (_, out, _) = run(&["--help"]);
+    for f in ["--detours", "--list-patched", "--stubs", "--stub-window", "--pairing", "--bucket N"] {
+        assert!(out.contains(f), "help missing {f}");
+    }
+    std::fs::remove_file(&p).ok();
+}
