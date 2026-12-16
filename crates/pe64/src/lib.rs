@@ -11,7 +11,11 @@ use std::fmt;
 
 pub mod functions;
 pub mod imports;
+pub mod entropy;
+pub mod meta;
 pub mod notes;
+pub mod sha256;
+pub mod xrefs;
 
 
 /// Size of the DOS header (IMAGE_DOS_HEADER), in bytes.
