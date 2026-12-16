@@ -43,6 +43,14 @@ patching, unpacking, decryption, protection removal, or anti-cheat interaction.
 - [x] --entropy: per-section Shannon entropy and per-4 KiB block statistics for executable sections.
 - [x] --xrefs: heuristic direct/indirect call and jump scan between executable sections, with
       false-positive estimates, an optional .pdata-only scan mode and a plausibility filter.
+- [x] --detours: per primary .pdata function, count of direct E8/E9 sites into the target section
+      (clean vs patched, histogram, code bytes, entry/near-entry/mid positions, sites outside
+      functions, chained/overlapping double-count measurement), with JSON and --list-patched.
+- [x] --stubs: heuristic clustering of distinct target windows using a small x86-64 length decoder
+      with masking of relative, displacement and immediate fields; decoded vs partial share,
+      top clusters, top-10/top-50 coverage, high-entropy vs normal target blocks; JSON.
+- [x] --xrefs detail view: address buckets when the source section has no .pdata (--bucket),
+      and reverse-direction return pairing (also --pairing).
 - [ ] Per-block entropy map exported as JSON/CSV for plotting.
 - [ ] Compare xref density inside and outside .pdata ranges.
 - [ ] Summaries keyed by binary SHA-256 so results for different game versions can be compared.

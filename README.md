@@ -67,7 +67,7 @@ The tool opens the input file read-only and never modifies it.
 | --- | --- |
 | --imports | Imported DLLs and functions (import and delay-load directories), with totals |
 | --functions | .pdata RUNTIME_FUNCTION summary and per-section counts |
-| --summary-only | With --functions: omit the entry listing (also in JSON) |
+| --summary-only | With --functions: omit the entry listing (also in JSON); with --detours: omit the patched-function list |
 | --limit N | With --functions: list at most N entries |
 | --all | With --functions: list every entry in text output |
 | --exports | Export directory: DLL name, ordinal base, names, ordinals, RVAs, forwarders |
@@ -80,9 +80,15 @@ The tool opens the input file read-only and never modifies it.
 | --xrefs | Heuristic scan for E8/E9 direct calls/jumps and FF 15/FF 25 indirect calls/jumps |
 | --xrefs-pdata-only | With --xrefs: scan only bytes inside .pdata function ranges (default: all bytes) |
 | --xrefs-plausible | With --xrefs: also count direct targets that are .pdata function starts |
-| --xrefs-from N | With --xrefs: source section index for the detail view (default: largest executable section) |
-| --xrefs-to M | With --xrefs: target section index for the detail view (default: every other executable section) |
-| --top N | With --xrefs: number of top source functions in the detail view (default 20) |
+| --xrefs-from N | Source section index for the --xrefs detail view (default: largest executable section), and for --detours, --stubs and --pairing |
+| --xrefs-to M | Target section index for the --xrefs detail view (default: every other executable section), and for --detours, --stubs and --pairing |
+| --top N | With --xrefs: number of top source functions or source buckets in the detail view; with --stubs: number of clusters (default 20) |
+| --detours | Heuristic: for each primary .pdata function in the source section, count direct E8/E9 sites targeting the target section (clean = 0, patched = 1+); histogram, code bytes, site position classes, double-count measurement |
+| --list-patched | With --detours: list every patched function (begin, end, site count, site offsets) |
+| --stubs | Heuristic: cluster the distinct targets of source-to-target direct sites by a normalized window decoded with a small length decoder |
+| --stub-window N | With --stubs: window size in bytes (default 32, 1 to 256) |
+| --pairing | Heuristic: reverse-direction return pairing (reverse targets equal to a forward site + 5), with near-misses |
+| --bucket N | With --xrefs: bucket size for the detail view when the source section has no .pdata (default 65536; power of two, at least 4096) |
 | --all-analysis | Run every analysis; full listings of functions and exports are omitted unless --functions/--exports is also given |
 | --json | Print the result as JSON |
 | -h, --help | Show help |
@@ -101,6 +107,28 @@ section index), separate counts for targets outside the image or in
 non-executable sections, indirect-slot statistics, and a false-positive
 estimate (number of E8/E9 bytes, in-range rate, expected rate for random
 rel32 values, and a control measurement on non-executable sections).
+
+For --detours, --stubs and --pairing the default source is the largest
+executable section covered by .pdata and the default target is the largest
+other executable section without .pdata (override with --xrefs-from/--xrefs-to).
+--detours counts by primary function: chained .pdata fragments are merged into
+the entry they chain to, and each site is attributed once. It also reports how
+many sites lie in more than one raw .pdata entry. By default the text output
+omits the patched-function list; --list-patched prints it and --json includes
+it unless --summary-only is given.
+
+--stubs normalizes each target window: rel8/rel32, disp32 and imm32/imm64
+fields are masked. When the length decoder meets an unknown or truncated
+opcode it stops and masks the rest of the window (heuristic), so partially
+decoded windows cluster by their decoded prefix only. Clusters use the
+normalized masked bytes; the opcode/ModRM skeleton cluster count is printed
+for comparison. Masked hex samples are read from the local input file at run
+time and are never stored in the repository; all fixtures are synthetic.
+
+In the --xrefs detail view, when the source section has no .pdata, sources are
+grouped into address buckets instead of an empty function table. When the
+source has no .pdata and the target has .pdata (reverse direction), the return
+pairing is printed as well; --pairing prints it on its own.
 
 --entropy interpretation hint (heuristic): typical x86-64 code is around
 5.5-6.5 bits/byte; compressed or encrypted data is usually above 7.5.
