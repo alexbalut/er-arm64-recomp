@@ -699,10 +699,21 @@ impl PeImage {
         for (i, d) in o.data_directories.iter().enumerate() {
             let name = DATA_DIRECTORY_NAMES.get(i).copied().unwrap_or("Unknown");
             let comma = if i + 1 < o.data_directories.len() { "," } else { "" };
-            s.push_str(&format!(
-                "    {{ \"index\": {i}, \"name\": \"{name}\", \"virtual_address\": {}, \"size\": {} }}{comma}\n",
-                d.virtual_address, d.size
-            ));
+            if i == DIR_CERTIFICATE {
+                // The Certificate directory holds a file offset, not an RVA.
+                let end = d.virtual_address as u64 + d.size as u64;
+                let within = d.is_present() && end <= self.file_size as u64;
+                let ends = d.is_present() && end == self.file_size as u64;
+                s.push_str(&format!(
+                    "    {{ \"index\": {i}, \"name\": \"{name}\", \"file_offset\": {}, \"size\": {}, \"within_file\": {within}, \"ends_at_eof\": {ends} }}{comma}\n",
+                    d.virtual_address, d.size
+                ));
+            } else {
+                s.push_str(&format!(
+                    "    {{ \"index\": {i}, \"name\": \"{name}\", \"virtual_address\": {}, \"size\": {} }}{comma}\n",
+                    d.virtual_address, d.size
+                ));
+            }
         }
         s.push_str("  ],\n");
         s.push_str("  \"sections\": [\n");

@@ -213,7 +213,9 @@ pub fn scan_xrefs(img: &PeImage, data: &[u8], opts: &XrefOptions) -> XrefReport 
         .exec_sections
         .iter()
         .cloned()
-        .max_by_key(|&i| img.sections[i].virtual_size.max(img.sections[i].size_of_raw_data));
+        .map(|i| (img.sections[i].virtual_size.max(img.sections[i].size_of_raw_data), std::cmp::Reverse(i)))
+        .max()
+        .map(|(_, std::cmp::Reverse(i))| i);
     let detail_from = opts.detail_from.or(largest);
     let mut detail_targets: Vec<usize> = Vec::new();
     if let Some(f) = detail_from {
