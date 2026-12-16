@@ -9,9 +9,10 @@ native ARM64 code, linked against runtime shims (Win32/CRT/Steam stubs and a
 DX12-to-Metal translation layer), to avoid Wine/CrossOver/GPTK runtime
 translation overhead.
 
-**Status: v0 scaffold.** A working PE32+ header/section inspector
-(er-pe-inspect), library and tests, plus architecture and roadmap docs. No
-lifting, runtime or graphics code exists yet.
+**Status: Phase 1 in progress.** The PE32+ inspector (er-pe-inspect) reports
+headers, sections, imports (including delay-load imports) and exception
+directory functions, plus architecture and roadmap docs. No lifting, runtime
+or graphics code exists yet.
 
 ## Clean-room and anti-cheat policy
 
@@ -55,33 +56,60 @@ cargo build --release
 ## CLI usage
 
 ~~~sh
-cargo run -p pe-inspect -- <path-to-pe64-file> [--json]
-cargo run -p pe-inspect -- --help
+cargo build --release
+./target/release/er-pe-inspect <path-to-pe64-file> [OPTIONS]
+./target/release/er-pe-inspect --help
 ~~~
 
-or, after a release build:
+~~~text
+USAGE:
+    er-pe-inspect <path> [OPTIONS]
+    er-pe-inspect --help | --version
 
-~~~sh
-./target/release/er-pe-inspect <path-to-pe64-file> [--json]
+OPTIONS:
+    --imports        List imported DLLs and functions (import directory and
+                     delay-load import directory), with totals
+    --functions      Summarize RUNTIME_FUNCTION entries from the exception
+                     directory (.pdata): total count and count per section.
+                     Text output lists entries only with --limit N or --all
+    --summary-only   With --functions: omit the entry listing (also in JSON)
+    --limit N        With --functions: list at most N entries
+    --all            With --functions: list every entry in text output
+    --json           Print the result as JSON
+    -h, --help       Show this help
+    -V, --version    Show version
 ~~~
 
-er-pe-inspect prints:
+**Default report** (no --imports/--functions): DOS, COFF and PE32+ optional
+headers (including SizeOfCode, SizeOfInitializedData and
+SizeOfUninitializedData), all 16 data directories with the section each one
+lands in, and the section table with index, permissions and flags. It ends
+with informational notes: duplicate section names, data directories outside
+their conventional section (Import -> .idata/.rdata, Exception -> .pdata,
+BaseReloc -> .reloc, Resource -> .rsrc, TLS -> .tls/.rdata/.data, and similar),
+and the entry point section with its index.
 
-- DOS header: e_lfanew.
-- COFF file header: machine, section count, timestamp, optional header size,
-  characteristics (decoded).
-- PE32+ optional header: linker version, entry point RVA and its section,
-  image base, alignments, sizes, checksum, subsystem, DLL characteristics
-  (decoded), stack/heap sizes, number of data directories.
-- Data directories: all 16 standard entries (Export, Import, Resource,
-  Exception/.pdata, Certificate, BaseReloc, Debug, Architecture, GlobalPtr,
-  TLS, LoadConfig, BoundImport, IAT, DelayImport, CLR Runtime, Reserved).
-- Section table: name, virtual size/address, raw size/pointer, permissions
-  (r/w/x) and decoded characteristics.
-- Warnings for anomalies (non-AMD64 machine, raw data past end of file, etc).
+**--imports**: walks IMAGE_IMPORT_DESCRIPTORs (directory 1), using
+OriginalFirstThunk and falling back to FirstThunk (the IAT) when it is zero.
+Thunks are 64-bit: the high bit means import by ordinal, otherwise the value is
+a hint/name RVA. Delay-load imports (directory 13) are handled too, both
+RVA-based (attributes bit 0 set) and old VA-based descriptors (converted by
+subtracting ImageBase). Per-directory and grand totals are printed. Malformed
+entries become warnings, never panics; at most 65,536 thunks are read per DLL.
+
+**--functions**: reads the exception directory (directory 3) as 12-byte
+RUNTIME_FUNCTION entries (BeginAddress, EndAddress, UnwindInfoAddress) and
+reports the owning section of each entry. Output is a count summary plus a
+per-section summary keyed by section index and name (names can repeat, e.g.
+two .text sections). Text output omits the entry list unless --limit N or
+--all is given; JSON includes all entries unless --summary-only is given.
+Warnings flag unsorted entries, begin >= end, entries outside any section,
+and the number of chained unwind entries is counted.
 
 Exit codes: 0 success, 1 unreadable or invalid/non-PE32+ file, 2 usage error.
 PE32 (32-bit) images are rejected with a clear message.
+
+All fixtures used by the tests are synthetic and built inside the tests.
 
 ## Documentation
 

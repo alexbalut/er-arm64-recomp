@@ -122,3 +122,90 @@ fn usage_errors_exit_2() {
     assert_eq!(run(&["--help"]).0, 0);
     assert_eq!(run(&["--version"]).0, 0);
 }
+
+
+#[path = "../../pe64/tests/common/mod.rs"]
+mod common;
+
+fn rich(name: &str) -> std::path::PathBuf {
+    temp(name, &common::build())
+}
+
+#[test]
+fn default_report_has_sizes_notes_and_entry_section() {
+    let p = rich("rich.bin");
+    let (code, out, _) = run(&[p.to_str().unwrap()]);
+    let (jcode, jout, _) = run(&[p.to_str().unwrap(), "--json"]);
+    std::fs::remove_file(&p).ok();
+    assert_eq!(code, 0);
+    assert!(out.contains("SizeOfInitData"), "{out}");
+    assert!(out.contains("SizeOfUninitData"), "{out}");
+    assert!(out.contains("EntryPointSection  #0 .text"), "{out}");
+    assert!(out.contains("duplicate section name '.text'"), "{out}");
+    assert!(out.contains("BaseReloc directory"), "{out}");
+    assert_eq!(jcode, 0);
+    assert!(jout.contains("\"entry_point_section\""), "{jout}");
+    assert!(jout.trim_end().ends_with('}'));
+    assert_eq!(jout.matches('{').count(), jout.matches('}').count());
+}
+
+#[test]
+fn imports_text_and_json() {
+    let p = rich("imp.bin");
+    let (code, out, _) = run(&[p.to_str().unwrap(), "--imports"]);
+    let (jcode, jout, _) = run(&[p.to_str().unwrap(), "--imports", "--json"]);
+    std::fs::remove_file(&p).ok();
+    assert_eq!(code, 0);
+    assert!(out.contains("KERNEL32.dll (3 functions"), "{out}");
+    assert!(out.contains("CreateFileW"), "{out}");
+    assert!(out.contains("(ordinal 7)"), "{out}");
+    assert!(out.contains("USER32.dll (2 functions") && out.contains("IAT"), "{out}");
+    assert!(out.contains("SHELL32.dll"), "{out}");
+    assert!(out.contains("Total: 2 DLLs, 5 functions"), "{out}");
+    assert!(out.contains("Grand total: 3 DLLs, 7 functions"), "{out}");
+    assert_eq!(jcode, 0);
+    assert!(jout.contains("\"delay_imports\""), "{jout}");
+}
+
+#[test]
+fn functions_summary_limit_all_json() {
+    let p = rich("fun.bin");
+    let path = p.to_str().unwrap().to_string();
+    let (code, out, _) = run(&[&path, "--functions"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("RUNTIME_FUNCTION entries  8"), "{out}");
+    assert!(out.contains("entry listing omitted"), "{out}");
+    assert!(!out.contains("Index"), "{out}");
+    assert!(out.contains("Per section"), "{out}");
+
+    let (_, out, _) = run(&[&path, "--functions", "--limit", "3"]);
+    assert!(out.contains("Entries (showing 3 of 8)"), "{out}");
+
+    let (_, out, _) = run(&[&path, "--functions", "--limit=2"]);
+    assert!(out.contains("Entries (showing 2 of 8)"), "{out}");
+
+    let (_, out, _) = run(&[&path, "--functions", "--all"]);
+    assert!(out.contains("Entries (showing 8 of 8)"), "{out}");
+
+    let (_, out, _) = run(&[&path, "--functions", "--json"]);
+    assert!(out.contains("\"entries_listed\": 8"), "{out}");
+    let (_, out, _) = run(&[&path, "--functions", "--json", "--summary-only"]);
+    assert!(!out.contains("\"entries\""), "{out}");
+    assert!(out.contains("\"per_section\""), "{out}");
+    let (_, out, _) = run(&[&path, "--functions", "--imports", "--json"]);
+    assert!(out.contains("\"functions\"") && out.contains("\"imports\""), "{out}");
+    std::fs::remove_file(&p).ok();
+}
+
+#[test]
+fn functions_option_usage_errors() {
+    let p = rich("usage.bin");
+    let path = p.to_str().unwrap().to_string();
+    assert_eq!(run(&[&path, "--limit", "3"]).0, 2);
+    assert_eq!(run(&[&path, "--functions", "--limit"]).0, 2);
+    assert_eq!(run(&[&path, "--functions", "--limit", "x"]).0, 2);
+    assert_eq!(run(&[&path, "--functions", "--summary-only", "--all"]).0, 2);
+    std::fs::remove_file(&p).ok();
+    let (_, out, _) = run(&["--help"]);
+    assert!(out.contains("--imports") && out.contains("--functions") && out.contains("--summary-only"));
+}

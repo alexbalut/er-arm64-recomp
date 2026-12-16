@@ -21,19 +21,28 @@ Exit criteria: cargo test --workspace passes; CLI inspects a PE32+ file.
 
 ## Phase 1 - Directory parsing and metadata
 
+Status: partially done. Implemented: import directory and delay-load import
+directory parsing (--imports), exception directory / .pdata function listing
+with per-section counts (--functions), duplicate section name notes, data
+directory placement notes, and entry point section reporting. Still open:
+exports, relocations, TLS, LoadConfig, debug/version metadata and SHA-256
+binary identification.
+
+- [x] Import directory: imported DLLs and function names/ordinals, IAT
+      fallback; delay-load imports (RVA-based and VA-based).
+- [x] Exception directory: .pdata RUNTIME_FUNCTION table -> function list with
+      owning section (chained unwind entries counted; .xdata details pending).
 - [ ] Section data access and RVA-to-file-offset mapping hardened for edge
       cases (virtual size vs raw size, overlapping sections).
-- [ ] Import directory: imported DLLs and function names/ordinals, IAT
-      addresses; delay-load imports.
 - [ ] Export directory.
-- [ ] Exception directory: .pdata RUNTIME_FUNCTION table and .xdata unwind
-      info (including chained entries) -> initial function list.
+- [ ] .xdata unwind info details (prologue codes, chained entries resolved).
 - [ ] Base relocations (.reloc), TLS directory (callbacks, template),
       LoadConfig (CFG tables, security cookie).
 - [ ] Debug directory (CodeView PDB GUID/age) and version resource.
 - [ ] Binary identification: SHA-256 of the input plus version metadata, used
       to key manifests (patch drift).
-- [ ] Extend er-pe-inspect with subcommands (imports, exports, pdata, tls).
+- [ ] Extend er-pe-inspect with more views (exports, relocations, TLS);
+      imports and functions are available as --imports and --functions.
 
 Exit criteria: function boundary list from .pdata for a user-supplied local
 binary, with import list; reproducible on synthetic fixtures in tests.

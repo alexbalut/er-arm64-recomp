@@ -9,6 +9,11 @@
 
 use std::fmt;
 
+pub mod functions;
+pub mod imports;
+pub mod notes;
+
+
 /// Size of the DOS header (IMAGE_DOS_HEADER), in bytes.
 pub const DOS_HEADER_SIZE: usize = 64;
 /// Size of the COFF file header, in bytes.
@@ -232,6 +237,7 @@ pub const DIR_DEBUG: usize = 6;
 pub const DIR_TLS: usize = 9;
 pub const DIR_LOAD_CONFIG: usize = 10;
 pub const DIR_IAT: usize = 12;
+pub const DIR_DELAY_IMPORT: usize = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DataDirectory {
@@ -392,6 +398,44 @@ impl PeImage {
     pub fn section_for_rva(&self, rva: u32) -> Option<&SectionHeader> {
         self.sections.iter().find(|s| s.contains_rva(rva))
     }
+    /// Index of the section containing rva.
+    pub fn section_index_for_rva(&self, rva: u32) -> Option<usize> {
+        self.sections.iter().position(|s| s.contains_rva(rva))
+    }
+
+    /// Read len bytes starting at rva, requiring the whole range to be backed
+    /// by file data (inside the headers or within one section's raw data).
+    pub fn bytes_at_rva<'a>(&self, data: &'a [u8], rva: u32, len: usize) -> Option<&'a [u8]> {
+        let start = if rva < self.optional.size_of_headers {
+            let end_rva = (rva as u64).checked_add(len as u64)?;
+            if end_rva > self.optional.size_of_headers as u64 {
+                return None;
+            }
+            rva as usize
+        } else {
+            let s = self.section_for_rva(rva)?;
+            let delta = (rva - s.virtual_address) as u64;
+            if delta.checked_add(len as u64)? > s.size_of_raw_data as u64 {
+                return None;
+            }
+            (s.pointer_to_raw_data as u64 + delta) as usize
+        };
+        let end = start.checked_add(len)?;
+        data.get(start..end)
+    }
+
+    pub fn read_u32_rva(&self, data: &[u8], rva: u32) -> Option<u32> {
+        let b = self.bytes_at_rva(data, rva, 4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub fn read_u64_rva(&self, data: &[u8], rva: u32) -> Option<u64> {
+        let b = self.bytes_at_rva(data, rva, 8)?;
+        let mut a = [0u8; 8];
+        a.copy_from_slice(b);
+        Some(u64::from_le_bytes(a))
+    }
+
     /// Translate an RVA to a file offset, if it maps into the headers or a section's raw data.
     pub fn rva_to_offset(&self, rva: u32) -> Option<usize> {
         if rva < self.optional.size_of_headers {
@@ -574,7 +618,7 @@ pub fn parse_file(path: &std::path::Path) -> std::io::Result<Result<PeImage, PeE
     Ok(parse(&data))
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     for ch in s.chars() {
         match ch {
@@ -590,7 +634,7 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn json_strs(v: &[&str]) -> String {
+pub(crate) fn json_strs(v: &[&str]) -> String {
     let parts: Vec<String> = v.iter().map(|s| format!("\"{}\"", json_escape(s))).collect();
     format!("[{}]", parts.join(", "))
 }
