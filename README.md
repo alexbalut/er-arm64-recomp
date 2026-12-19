@@ -11,7 +11,8 @@ translation overhead.
 
 **Status: Phase 2 prototype done, Phase 3 started.** The inspector reads
 PE32+ metadata and the read-only protection measurements. The lifter decodes
-a core x86-64 / SSE / AVX subset, lifts it to IR, interprets it, and emits
+a core x86-64 / SSE / AVX subset (including mul/div, cdqe, leave, xchg, and
+two jump-table shapes), lifts it to IR, interprets it, and emits
 C++ that clang compiles for ARM64. The runtime loads a synthetic image,
 keeps a per-thread TEB, and `er-window` opens an AppKit window. LLVM IR,
 D3D12-to-Metal, and playing the game are not done. The 6–12 month / 1–3 year

@@ -1,9 +1,11 @@
 //! Function discovery from the entry point, `.pdata`, and direct branches.
 //!
-//! A jump table of the form
+//! Two jump tables are recovered into switch cases. The first is
 //! `cmp idx, n; jae default; lea base, [rip+table]; movsxd dst, [base+idx*4];
-//! add dst, base; jmp dst` is recovered into switch cases. Detour stubs from
-//! `pe64::opaque` are marked opaque and are not rewritten.
+//! add dst, base; jmp dst`, with rel32 entries. The second is
+//! `cmp idx, n; jae default; lea base, [rip+table]; jmp qword [base+idx*8]`,
+//! with absolute guest addresses. Detour stubs from `pe64::opaque` are marked
+//! opaque and are not rewritten.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -250,7 +252,14 @@ fn find_switches(img: &PeImage, data: &[u8], insns: &BTreeMap<u32, Insn>) -> Vec
             continue;
         }
         let table = rel_target(rva, lea.len, mem.disp);
-        let Some(mov) = insns.get(&rva.wrapping_add(lea.len as u32)) else { continue };
+        let next_rva = rva.wrapping_add(lea.len as u32);
+        if let Some(jmp) = insns.get(&next_rva).filter(|insn| insn.kind == Kind::Jmp).cloned() {
+            if let Some(sw) = absolute_table(img, data, insns, rva, base_reg, table, next_rva, &jmp) {
+                out.push(sw);
+            }
+            continue;
+        }
+        let Some(mov) = insns.get(&next_rva) else { continue };
         if mov.kind != Kind::Movsxd {
             continue;
         }
@@ -302,6 +311,58 @@ fn find_switches(img: &PeImage, data: &[u8], insns: &BTreeMap<u32, Insn>) -> Vec
         });
     }
     out
+}
+
+/// `lea base, [rip+table]; jmp qword [base+idx*8]`. Each table slot is an
+/// absolute guest virtual address.
+fn absolute_table(
+    img: &PeImage,
+    data: &[u8],
+    insns: &BTreeMap<u32, Insn>,
+    lea_rva: u32,
+    base_reg: u8,
+    table: u32,
+    jmp_rva: u32,
+    jmp: &Insn,
+) -> Option<Switch> {
+    let Op::Mem(slot) = jmp.ops.first()? else { return None };
+    if slot.base != Some(base_reg) || slot.scale != 8 || slot.disp != 0 {
+        return None;
+    }
+    let index = slot.index?;
+    let (count, default_rva, index_size) = jae_bound(insns, lea_rva, index)?;
+    if count == 0 || count > 64 {
+        return None;
+    }
+    let image_base = img.optional.image_base;
+    let mut cases = Vec::with_capacity(count as usize);
+    for n in 0..count {
+        let bytes = img.bytes_at_rva(data, table.wrapping_add(n.wrapping_mul(8)), 8)?;
+        let value = u64::from_le_bytes(bytes.try_into().ok()?);
+        if value < image_base {
+            return None;
+        }
+        let off = value - image_base;
+        if off > u32::MAX as u64 {
+            return None;
+        }
+        let target = off as u32;
+        if !in_exec(img, target) {
+            return None;
+        }
+        cases.push((n as u64, target));
+    }
+    if cases.is_empty() {
+        return None;
+    }
+    Some(Switch {
+        at: lea_rva,
+        skip_until: jmp_rva.wrapping_add(jmp.len as u32),
+        index_reg: index,
+        index_size,
+        cases,
+        default_rva,
+    })
 }
 
 /// `cmp idx, n; jae default` in the few instructions before the lea.

@@ -21,6 +21,7 @@ pub struct Case {
     pub mem_base: u64,
     pub gs30: u64,
     pub expect_rax: Option<u64>,
+    pub expect_rdx: Option<u64>,
     pub expect_xmm0: Option<u128>,
     pub expect_mem: Option<(u64, u64)>,
 }
@@ -85,6 +86,22 @@ fn emit_op(prefix: &str, op: &Ir) -> String {
             cond.0
         ),
         Ir::Call { target } => format!("  {prefix}_f_{target:x}(g);\n"),
+        Ir::Xchg { a, b } => format!(
+            "  do {{ uint64_t va = {va}; uint64_t vb = {vb}; {wa}; {wb}; }} while (0);\n",
+            va = read_dst(a),
+            vb = read_dst(b),
+            wa = write_u64(a, "vb"),
+            wb = write_u64(b, "va"),
+        ),
+        Ir::WideMul { src, size, signed } => {
+            format!("  wide_mul(g, {rhs}, {size}, {sg});\n", rhs = read_u64(src), sg = u8::from(*signed))
+        }
+        Ir::WideDiv { src, size, signed } => format!(
+            "  if (wide_div(g, {rhs}, {size}, {sg})) return;\n",
+            rhs = read_u64(src),
+            sg = u8::from(*signed)
+        ),
+        Ir::Cqo { size } => format!("  do_cqo(g, {size});\n"),
         Ir::Switch { index, cases, default_rva } => {
             let mut s = format!("  switch ({}) {{\n", read_u64(index));
             for (n, t) in cases {
@@ -130,12 +147,27 @@ fn emit_func_fixed(prefix: &str, func: &IrFunc) -> String {
 }
 
 fn emit_bin(op: BinOp, dst: &Dst, lhs: &Val, rhs: &Val) -> String {
-    if matches!(op, BinOp::AddPs | BinOp::SubPs | BinOp::MulPs | BinOp::DivPs | BinOp::XorPs) {
+    if matches!(
+        op,
+        BinOp::AddPs
+            | BinOp::SubPs
+            | BinOp::MulPs
+            | BinOp::DivPs
+            | BinOp::XorPs
+            | BinOp::AndPs
+            | BinOp::OrPs
+            | BinOp::AddD
+            | BinOp::SubD
+    ) {
         let which = match op {
             BinOp::AddPs => "addps",
             BinOp::SubPs => "subps",
             BinOp::MulPs => "mulps",
             BinOp::DivPs => "divps",
+            BinOp::AndPs => "andps",
+            BinOp::OrPs => "orps",
+            BinOp::AddD => "paddd",
+            BinOp::SubD => "psubd",
             _ => "xorps",
         };
         return format!(
@@ -197,6 +229,14 @@ fn emit_mov(dst: &Dst, src: &Val) -> String {
         );
     }
     format!("{};", write_u64(dst, &read_u64(src)))
+}
+
+fn read_dst(dst: &Dst) -> String {
+    match dst {
+        Dst::Gpr(id, sz) => format!("read_gpr(g, {id}, {sz})"),
+        Dst::Xmm(id) => format!("xmm_lo(g, {id})"),
+        Dst::Mem(addr) => read_mem_expr(addr),
+    }
 }
 
 fn read_u64(v: &Val) -> String {
@@ -313,6 +353,11 @@ fn emit_runner(case: &Case) -> String {
     if let Some(rax) = case.expect_rax {
         checks.push_str(&format!(
             "  if (g.gpr[0] != {rax}ull) {{ fprintf(stderr, \"{p}: rax %llu\\n\", (unsigned long long)g.gpr[0]); return 1; }}\n"
+        ));
+    }
+    if let Some(rdx) = case.expect_rdx {
+        checks.push_str(&format!(
+            "  if (g.gpr[2] != {rdx}ull) {{ fprintf(stderr, \"{p}: rdx %llu\\n\", (unsigned long long)g.gpr[2]); return 1; }}\n"
         ));
     }
     if let Some(x) = case.expect_xmm0 {
@@ -568,6 +613,139 @@ static void divps(uint8_t* d, const uint8_t* a, const uint8_t* b) {
 }
 static void xorps(uint8_t* d, const uint8_t* a, const uint8_t* b) {
     for (int i = 0; i < 16; i++) d[i] = a[i] ^ b[i];
+}
+static void andps(uint8_t* d, const uint8_t* a, const uint8_t* b) {
+    for (int i = 0; i < 16; i++) d[i] = a[i] & b[i];
+}
+static void orps(uint8_t* d, const uint8_t* a, const uint8_t* b) {
+    for (int i = 0; i < 16; i++) d[i] = a[i] | b[i];
+}
+static void paddd(uint8_t* d, const uint8_t* a, const uint8_t* b) {
+    uint32_t ia[4], ib[4]; memcpy(ia, a, 16); memcpy(ib, b, 16);
+    for (int i = 0; i < 4; i++) ia[i] += ib[i];
+    memcpy(d, ia, 16);
+}
+static void psubd(uint8_t* d, const uint8_t* a, const uint8_t* b) {
+    uint32_t ia[4], ib[4]; memcpy(ia, a, 16); memcpy(ib, b, 16);
+    for (int i = 0; i < 4; i++) ia[i] -= ib[i];
+    memcpy(d, ia, 16);
+}
+static void write_pair(Guest* g, int size, uint64_t lo, uint64_t hi) {
+    if (size == 2) {
+        g->gpr[0] = (g->gpr[0] & ~0xffffull) | (lo & 0xffffull);
+        g->gpr[2] = (g->gpr[2] & ~0xffffull) | (hi & 0xffffull);
+    } else if (size == 4) {
+        g->gpr[0] = lo & 0xffffffffull;
+        g->gpr[2] = hi & 0xffffffffull;
+    } else {
+        g->gpr[0] = lo;
+        g->gpr[2] = hi;
+    }
+}
+static void do_cqo(Guest* g, int size) {
+    uint64_t src = g->gpr[0] & mask_of(size);
+    int neg = (src & sign_mask(size)) != 0;
+    uint64_t fill = neg ? mask_of(size) : 0;
+    if (size == 2) g->gpr[2] = (g->gpr[2] & ~0xffffull) | fill;
+    else if (size == 4) g->gpr[2] = fill;
+    else g->gpr[2] = neg ? ~0ull : 0ull;
+}
+static void wide_mul(Guest* g, uint64_t rhs, int size, int is_signed) {
+    rhs &= mask_of(size);
+    if (size == 1) {
+        uint64_t lhs = g->gpr[0] & 0xffull;
+        uint64_t lo, hi; int cf;
+        if (is_signed) {
+            int16_t p = (int16_t)((int)(int8_t)lhs * (int)(int8_t)rhs);
+            lo = (uint8_t)p; hi = (uint8_t)((uint16_t)p >> 8);
+            cf = p != (int16_t)(int8_t)p;
+        } else {
+            uint16_t p = (uint16_t)((unsigned)lhs * (unsigned)rhs);
+            lo = (uint8_t)p; hi = (uint8_t)(p >> 8); cf = hi != 0;
+        }
+        g->gpr[0] = (g->gpr[0] & ~0xffffull) | lo | (hi << 8);
+        g->cf = cf; g->of_ = cf; return;
+    }
+    uint64_t lhs = g->gpr[0] & mask_of(size);
+    uint64_t lo, hi; int cf;
+    if (is_signed) {
+        if (size == 2) {
+            int32_t p = (int32_t)(int16_t)lhs * (int32_t)(int16_t)rhs;
+            lo = (uint16_t)p; hi = (uint16_t)((uint32_t)p >> 16); cf = p != (int32_t)(int16_t)lo;
+        } else if (size == 4) {
+            int64_t p = (int64_t)(int32_t)lhs * (int64_t)(int32_t)rhs;
+            lo = (uint32_t)p; hi = (uint64_t)p >> 32; cf = p != (int64_t)(int32_t)lo;
+        } else {
+            __int128 p = (__int128)(int64_t)lhs * (__int128)(int64_t)rhs;
+            lo = (uint64_t)p; hi = (uint64_t)(p >> 64); cf = p != (__int128)(int64_t)lo;
+        }
+    } else if (size == 2) {
+        uint32_t p = (uint32_t)(uint16_t)lhs * (uint32_t)(uint16_t)rhs;
+        lo = (uint16_t)p; hi = p >> 16; cf = hi != 0;
+    } else if (size == 4) {
+        uint64_t p = (uint64_t)(uint32_t)lhs * (uint64_t)(uint32_t)rhs;
+        lo = (uint32_t)p; hi = p >> 32; cf = hi != 0;
+    } else {
+        unsigned __int128 p = (unsigned __int128)lhs * (unsigned __int128)rhs;
+        lo = (uint64_t)p; hi = (uint64_t)(p >> 64); cf = hi != 0;
+    }
+    write_pair(g, size, lo, hi);
+    g->cf = cf; g->of_ = cf;
+}
+static int wide_div(Guest* g, uint64_t rhs, int size, int is_signed) {
+    rhs &= mask_of(size);
+    if (rhs == 0) return 1;
+    if (size == 1) {
+        uint32_t ax = (uint32_t)(g->gpr[0] & 0xffffull);
+        if (is_signed) {
+            int32_t d = (int16_t)ax;
+            int32_t v = (int8_t)rhs;
+            if (v == -1 && d == -32768) return 1;
+            int32_t q = d / v;
+            int32_t r = d % v;
+            if (q != (int32_t)(int8_t)q) return 1;
+            g->gpr[0] = (g->gpr[0] & ~0xffffull) | (uint64_t)(uint8_t)q | ((uint64_t)(uint8_t)r << 8);
+        } else {
+            uint32_t q = ax / (uint32_t)rhs;
+            if (q > 0xffu) return 1;
+            uint32_t r = ax % (uint32_t)rhs;
+            g->gpr[0] = (g->gpr[0] & ~0xffffull) | q | ((uint64_t)r << 8);
+        }
+        return 0;
+    }
+    uint64_t lo = g->gpr[0] & mask_of(size);
+    uint64_t hi = g->gpr[2] & mask_of(size);
+    if (is_signed) {
+        __int128 dividend, divs;
+        if (size == 2) {
+            uint32_t u = ((uint32_t)hi << 16) | (uint32_t)lo;
+            dividend = (int32_t)u; divs = (int16_t)rhs;
+        } else if (size == 4) {
+            uint64_t u = (hi << 32) | lo;
+            dividend = (int64_t)u; divs = (int32_t)rhs;
+        } else {
+            unsigned __int128 u = ((unsigned __int128)hi << 64) | lo;
+            dividend = (__int128)u; divs = (int64_t)rhs;
+        }
+        unsigned __int128 min128 = (unsigned __int128)1 << 127;
+        if (divs == -1 && (unsigned __int128)dividend == min128) return 1;
+        __int128 q = dividend / divs;
+        __int128 r = dividend % divs;
+        int bits = size * 8;
+        __int128 minq = -(((__int128)1) << (bits - 1));
+        __int128 maxq = (((__int128)1) << (bits - 1)) - 1;
+        if (q < minq || q > maxq) return 1;
+        write_pair(g, size, (uint64_t)q, (uint64_t)r);
+    } else {
+        unsigned __int128 dividend;
+        if (size == 2) dividend = ((unsigned __int128)hi << 16) | lo;
+        else if (size == 4) dividend = ((unsigned __int128)hi << 32) | lo;
+        else dividend = ((unsigned __int128)hi << 64) | lo;
+        unsigned __int128 q = dividend / rhs;
+        if (q > mask_of(size)) return 1;
+        write_pair(g, size, (uint64_t)q, (uint64_t)(dividend % rhs));
+    }
+    return 0;
 }
 static uint64_t xmm_lo(Guest* g, int id) { uint64_t v = 0; memcpy(&v, g->xmm[id], 8); return v; }
 static void xmm_set_lo(Guest* g, int id, uint64_t v) { memcpy(g->xmm[id], &v, 8); }

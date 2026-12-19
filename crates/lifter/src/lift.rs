@@ -99,6 +99,10 @@ fn lower_insn(rva: u32, insn: &Insn, image_base: u64) -> (Vec<Ir>, bool) {
         Kind::Mulps | Kind::Vmulps => bin_kind(insn, rva, image_base, BinOp::MulPs),
         Kind::Divps | Kind::Vdivps => bin_kind(insn, rva, image_base, BinOp::DivPs),
         Kind::Xorps | Kind::Pxor | Kind::Vxorps | Kind::Vpxor => bin_kind(insn, rva, image_base, BinOp::XorPs),
+        Kind::Andps | Kind::Vandps => bin_kind(insn, rva, image_base, BinOp::AndPs),
+        Kind::Orps | Kind::Vorps => bin_kind(insn, rva, image_base, BinOp::OrPs),
+        Kind::Paddd | Kind::Vpaddd => bin_kind(insn, rva, image_base, BinOp::AddD),
+        Kind::Psubd | Kind::Vpsubd => bin_kind(insn, rva, image_base, BinOp::SubD),
         Kind::Cmp => match (val_at(insn, 0, rva, image_base, false), val_at(insn, 1, rva, image_base, false)) {
             (Some(lhs), Some(rhs)) => (vec![Ir::Cmp { lhs, rhs }], true),
             _ => fail(format!("cmp at 0x{rva:x}")),
@@ -119,7 +123,15 @@ fn lower_insn(rva: u32, insn: &Insn, image_base: u64) -> (Vec<Ir>, bool) {
         Kind::Dec => un_sized(insn, rva, image_base, UnOp::Dec),
         Kind::Neg => un_sized(insn, rva, image_base, UnOp::Neg),
         Kind::Not => un_sized(insn, rva, image_base, UnOp::Not),
-        Kind::Imul if insn.ops.len() == 2 => bin_kind(insn, rva, image_base, BinOp::Imul),
+        Kind::Imul if insn.ops.len() >= 2 => bin_kind(insn, rva, image_base, BinOp::Imul),
+        Kind::Mul => lower_wide(insn, rva, image_base, false, false),
+        Kind::Imul => lower_wide(insn, rva, image_base, true, false),
+        Kind::Div => lower_wide(insn, rva, image_base, false, true),
+        Kind::Idiv => lower_wide(insn, rva, image_base, true, true),
+        Kind::Cdqe => lower_cdqe(insn),
+        Kind::Cqo => (vec![Ir::Cqo { size: insn.op_size.max(2) }], true),
+        Kind::Leave => lower_leave(insn),
+        Kind::Xchg => lower_xchg(insn, rva, image_base),
         Kind::Push => lower_push(insn, rva, image_base),
         Kind::Pop => lower_pop(insn, rva, image_base),
         Kind::Jmp => match insn.ops.first() {
@@ -199,6 +211,70 @@ fn un_sized(insn: &Insn, rva: u32, image_base: u64, op: UnOp) -> (Vec<Ir>, bool)
         return (vec![Ir::Unsupported { reason: format!("unary op at 0x{rva:x}") }], false);
     };
     (vec![Ir::Un { op, dst, src }], true)
+}
+
+fn lower_wide(insn: &Insn, rva: u32, image_base: u64, signed: bool, div: bool) -> (Vec<Ir>, bool) {
+    let Some(src) = val_at(insn, 0, rva, image_base, false) else {
+        return (vec![Ir::Unsupported { reason: format!("wide op at 0x{rva:x}") }], false);
+    };
+    let size = insn.op_size.max(1);
+    let op = if div {
+        Ir::WideDiv { src, size, signed }
+    } else {
+        Ir::WideMul { src, size, signed }
+    };
+    (vec![op], true)
+}
+
+fn lower_cdqe(insn: &Insn) -> (Vec<Ir>, bool) {
+    // 48 98 is cdqe, 98 is cwde, 66 98 is cbw. None of them write flags.
+    let (src_size, dst_size) = match insn.op_size {
+        8 => (4u8, 8u8),
+        2 => (1, 2),
+        _ => (2, 4),
+    };
+    (
+        vec![Ir::Un {
+            op: UnOp::Movsx,
+            dst: Dst::Gpr(0, dst_size),
+            src: Val::Gpr(0, src_size),
+        }],
+        true,
+    )
+}
+
+fn lower_leave(insn: &Insn) -> (Vec<Ir>, bool) {
+    // Long mode `leave` is 64-bit. A 66 prefix selects the 16-bit form.
+    let size = if insn.op_size == 2 { 2u8 } else { 8 };
+    let copy = Ir::Mov { dst: Dst::Gpr(4, size), src: Val::Gpr(5, size) };
+    let load = Ir::Mov { dst: Dst::Gpr(5, size), src: Val::Mem(stack_slot(size, Order::Acquire)) };
+    let step = if size == 2 { 2i64 } else { 8 };
+    let add = Ir::Bin {
+        op: BinOp::Add,
+        dst: Dst::Gpr(4, 8),
+        lhs: Val::Gpr(4, 8),
+        rhs: Val::Imm(step),
+    };
+    (vec![copy, load, add], true)
+}
+
+fn lower_xchg(insn: &Insn, rva: u32, image_base: u64) -> (Vec<Ir>, bool) {
+    let Some(a) = xchg_dst(insn, 0, rva, image_base) else {
+        return (vec![Ir::Unsupported { reason: format!("xchg at 0x{rva:x}") }], false);
+    };
+    let Some(b) = xchg_dst(insn, 1, rva, image_base) else {
+        return (vec![Ir::Unsupported { reason: format!("xchg at 0x{rva:x}") }], false);
+    };
+    (vec![Ir::Xchg { a, b }], true)
+}
+
+fn xchg_dst(insn: &Insn, idx: usize, rva: u32, image_base: u64) -> Option<Dst> {
+    match insn.ops.get(idx)? {
+        Op::Reg { id, size, class: RegClass::Gpr } => Some(Dst::Gpr(*id, *size)),
+        Op::Reg { id, class: RegClass::Xmm, .. } => Some(Dst::Xmm(*id)),
+        Op::Mem(mem) => Some(Dst::Mem(addr_of(rva, insn.len, mem, Order::SeqCst, image_base))),
+        Op::Imm(_) | Op::Rel(_) => None,
+    }
 }
 
 fn lower_push(insn: &Insn, rva: u32, image_base: u64) -> (Vec<Ir>, bool) {

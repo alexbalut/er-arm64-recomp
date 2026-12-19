@@ -59,12 +59,15 @@ patching, unpacking, decryption, protection removal, or anti-cheat interaction.
 
 ## Phase 2 - x86-64 decoder and lifter prototype
 
-Status: prototype done for a core subset. EVEX and a full instruction set are not in this prototype.
+Status: prototype done for a wider core subset (mul/div, cdqe/cqo, leave, xchg,
+andps/orps, packed i32 add/sub, and two jump tables). EVEX and a full
+instruction set are not in this prototype.
 
 - [x] x86-64 decoder for the integer core, then a SSE and AVX VEX subset (no EVEX yet).
-- [x] Discovery from the entry point and .pdata, plus one jump-table pattern
-      (`cmp` / `jae` / `lea` / `movsxd` / `add` / `jmp`). Opaque ranges from
-      Phase 1.5 are refused, not repaired.
+- [x] Discovery from the entry point and .pdata, plus two jump-table patterns
+      (`cmp` / `jae` / `lea` / `movsxd` / `add` / `jmp`, and
+      `cmp` / `jae` / `lea` / `jmp qword [base+idx*8]` of absolute addresses).
+      Opaque ranges from Phase 1.5 are refused, not repaired.
 - [x] IR with explicit flags, registers, memory operands, and memory-ordering annotations.
 - [x] Lifter for that subset and an IR interpreter. This Mac cannot run x86-64
       natively, so the check is hand-computed results, the interpreter, and

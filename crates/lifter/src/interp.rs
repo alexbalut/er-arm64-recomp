@@ -145,16 +145,40 @@ fn exec_op(cpu: &mut Cpu, op: &Ir) -> Result<(), String> {
             }
             Ok(())
         }
+        Ir::Xchg { a, b } => {
+            let va = read_dst(cpu, a)?;
+            let vb = read_dst(cpu, b)?;
+            write_dst(cpu, a, vb)?;
+            write_dst(cpu, b, va)
+        }
+        Ir::WideMul { src, size, signed } => exec_wide_mul(cpu, src, *size, *signed),
+        Ir::WideDiv { src, size, signed } => exec_wide_div(cpu, src, *size, *signed),
+        Ir::Cqo { size } => exec_cqo(cpu, *size),
         Ir::Jmp { .. } | Ir::Jcc { .. } | Ir::Call { .. } | Ir::Switch { .. } | Ir::Ret | Ir::Unsupported { .. } => Ok(()),
     }
 }
 
 fn exec_bin(cpu: &mut Cpu, op: BinOp, dst: &Dst, lhs: &Val, rhs: &Val) -> Result<(), String> {
-    if matches!(op, BinOp::AddPs | BinOp::SubPs | BinOp::MulPs | BinOp::DivPs | BinOp::XorPs) {
+    if matches!(
+        op,
+        BinOp::AddPs
+            | BinOp::SubPs
+            | BinOp::MulPs
+            | BinOp::DivPs
+            | BinOp::XorPs
+            | BinOp::AndPs
+            | BinOp::OrPs
+            | BinOp::AddD
+            | BinOp::SubD
+    ) {
         let a = read_xmm_val(cpu, lhs)?;
         let b = read_xmm_val(cpu, rhs)?;
         let r = match op {
             BinOp::XorPs => a ^ b,
+            BinOp::AndPs => a & b,
+            BinOp::OrPs => a | b,
+            BinOp::AddD => packed_i32(a, b, false),
+            BinOp::SubD => packed_i32(a, b, true),
             other => packed_f32(a, b, other)?,
         };
         return write_dst_xmm(cpu, dst, r);
@@ -232,7 +256,181 @@ fn exec_bin(cpu: &mut Cpu, op: BinOp, dst: &Dst, lhs: &Val, rhs: &Val) -> Result
             flags_zs(cpu, res, size);
             write_dst(cpu, dst, res)
         }
-        BinOp::AddPs | BinOp::SubPs | BinOp::MulPs | BinOp::DivPs | BinOp::XorPs => unreachable!(),
+        BinOp::AddPs
+        | BinOp::SubPs
+        | BinOp::MulPs
+        | BinOp::DivPs
+        | BinOp::XorPs
+        | BinOp::AndPs
+        | BinOp::OrPs
+        | BinOp::AddD
+        | BinOp::SubD => unreachable!(),
+    }
+}
+
+fn exec_cqo(cpu: &mut Cpu, size: u8) -> Result<(), String> {
+    let src = cpu.gpr[0] & mask(size);
+    let neg = src & sign_mask(size) != 0;
+    let fill = if neg { mask(size) } else { 0 };
+    match size {
+        2 => cpu.gpr[2] = (cpu.gpr[2] & !0xFFFF) | fill,
+        4 => cpu.gpr[2] = fill,
+        _ => cpu.gpr[2] = if neg { u64::MAX } else { 0 },
+    }
+    Ok(())
+}
+
+fn exec_wide_mul(cpu: &mut Cpu, src: &Val, size: u8, signed: bool) -> Result<(), String> {
+    let rhs = read_val(cpu, src)? & mask(size);
+    if size == 1 {
+        let lhs = cpu.gpr[0] & 0xFF;
+        let (lo, hi, cf) = if signed {
+            let p = (lhs as i8 as i16).wrapping_mul(rhs as i8 as i16);
+            let fits = (p as i8 as i16) == p;
+            (p as u8 as u64, ((p as u16) >> 8) as u64, !fits)
+        } else {
+            let p = (lhs as u16).wrapping_mul(rhs as u16);
+            let hi = (p >> 8) as u64;
+            ((p & 0xFF) as u64, hi, hi != 0)
+        };
+        cpu.gpr[0] = (cpu.gpr[0] & !0xFFFF) | lo | (hi << 8);
+        cpu.cf = cf;
+        cpu.of_ = cf;
+        return Ok(());
+    }
+    let lhs = cpu.gpr[0] & mask(size);
+    let (lo, hi, cf) = if signed {
+        match size {
+            2 => {
+                let p = (lhs as i16 as i32).wrapping_mul(rhs as i16 as i32);
+                ((p as u16) as u64, ((p as u32) >> 16) as u64, (p as i16 as i32) != p)
+            }
+            4 => {
+                let p = (lhs as i32 as i64).wrapping_mul(rhs as i32 as i64);
+                (p as u32 as u64, (p as u64) >> 32, (p as i32 as i64) != p)
+            }
+            _ => {
+                let p = (lhs as i64 as i128).wrapping_mul(rhs as i64 as i128);
+                (p as u64, (p >> 64) as u64, (p as i64 as i128) != p)
+            }
+        }
+    } else {
+        match size {
+            2 => {
+                let p = (lhs as u32).wrapping_mul(rhs as u32);
+                ((p & 0xFFFF) as u64, (p >> 16) as u64, p >> 16 != 0)
+            }
+            4 => {
+                let p = (lhs as u32 as u64).wrapping_mul(rhs as u32 as u64);
+                (p & 0xFFFF_FFFF, p >> 32, p >> 32 != 0)
+            }
+            _ => {
+                let p = (lhs as u128).wrapping_mul(rhs as u128);
+                let hi = (p >> 64) as u64;
+                (p as u64, hi, hi != 0)
+            }
+        }
+    };
+    write_pair(cpu, size, lo, hi);
+    cpu.cf = cf;
+    cpu.of_ = cf;
+    Ok(())
+}
+
+fn exec_wide_div(cpu: &mut Cpu, src: &Val, size: u8, signed: bool) -> Result<(), String> {
+    let divisor = read_val(cpu, src)? & mask(size);
+    if divisor == 0 {
+        return Err("division by zero".into());
+    }
+    if size == 1 {
+        let dividend = cpu.gpr[0] & 0xFFFF;
+        if signed {
+            let d = dividend as i16;
+            let v = divisor as i8 as i16;
+            if v == -1 && d == i16::MIN {
+                return Err("divide overflow".into());
+            }
+            let q = d / v;
+            let r = d % v;
+            if q != q as i8 as i16 {
+                return Err("divide overflow".into());
+            }
+            cpu.gpr[0] = (cpu.gpr[0] & !0xFFFF) | (q as u8 as u64) | ((r as u8 as u64) << 8);
+        } else {
+            let q = dividend / divisor;
+            if q > 0xFF {
+                return Err("divide overflow".into());
+            }
+            let r = dividend % divisor;
+            cpu.gpr[0] = (cpu.gpr[0] & !0xFFFF) | q | (r << 8);
+        }
+        return Ok(());
+    }
+    let lo = cpu.gpr[0] & mask(size);
+    let hi = cpu.gpr[2] & mask(size);
+    if signed {
+        let dividend: i128 = match size {
+            2 => (((hi as u32) << 16) | lo as u32) as i32 as i128,
+            4 => (((hi as u64) << 32) | lo) as i64 as i128,
+            _ => (((hi as u128) << 64) | lo as u128) as i128,
+        };
+        let divs: i128 = match size {
+            2 => divisor as i16 as i128,
+            4 => divisor as i32 as i128,
+            _ => divisor as i64 as i128,
+        };
+        if divs == -1 && dividend == i128::MIN {
+            return Err("divide overflow".into());
+        }
+        let q = dividend / divs;
+        let r = dividend % divs;
+        let fits = match size {
+            2 => q == q as i16 as i128,
+            4 => q == q as i32 as i128,
+            _ => q == q as i64 as i128,
+        };
+        if !fits {
+            return Err("divide overflow".into());
+        }
+        write_pair(cpu, size, q as u64, r as u64);
+    } else {
+        let dividend: u128 = match size {
+            2 => ((hi as u128) << 16) | lo as u128,
+            4 => ((hi as u128) << 32) | lo as u128,
+            _ => ((hi as u128) << 64) | lo as u128,
+        };
+        let q = dividend / divisor as u128;
+        if q > mask(size) as u128 {
+            return Err("divide overflow".into());
+        }
+        let r = dividend % divisor as u128;
+        write_pair(cpu, size, q as u64, r as u64);
+    }
+    Ok(())
+}
+
+fn write_pair(cpu: &mut Cpu, size: u8, lo: u64, hi: u64) {
+    match size {
+        2 => {
+            cpu.gpr[0] = (cpu.gpr[0] & !0xFFFF) | (lo & 0xFFFF);
+            cpu.gpr[2] = (cpu.gpr[2] & !0xFFFF) | (hi & 0xFFFF);
+        }
+        4 => {
+            cpu.gpr[0] = lo & 0xFFFF_FFFF;
+            cpu.gpr[2] = hi & 0xFFFF_FFFF;
+        }
+        _ => {
+            cpu.gpr[0] = lo;
+            cpu.gpr[2] = hi;
+        }
+    }
+}
+
+fn read_dst(cpu: &mut Cpu, dst: &Dst) -> Result<u64, String> {
+    match dst {
+        Dst::Gpr(id, sz) => Ok(cpu.gpr[*id as usize] & mask(*sz)),
+        Dst::Xmm(id) => Ok(cpu.xmm[*id as usize] as u64),
+        Dst::Mem(addr) => read_mem(cpu, addr),
     }
 }
 
@@ -287,6 +485,18 @@ fn packed_f32(a: u128, b: u128, op: BinOp) -> Result<u128, String> {
         out |= (fr.to_bits() as u128) << shift;
     }
     Ok(out)
+}
+
+fn packed_i32(a: u128, b: u128, sub: bool) -> u128 {
+    let mut out = 0u128;
+    for lane in 0..4 {
+        let shift = lane * 32;
+        let ia = (a >> shift) as u32;
+        let ib = (b >> shift) as u32;
+        let r = if sub { ia.wrapping_sub(ib) } else { ia.wrapping_add(ib) };
+        out |= (r as u128) << shift;
+    }
+    out
 }
 
 fn shift_bits(a: u64, n: u32, size: u8, op: BinOp) -> (u64, bool) {

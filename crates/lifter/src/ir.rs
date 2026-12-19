@@ -68,6 +68,12 @@ pub enum BinOp {
     MulPs,
     DivPs,
     XorPs,
+    AndPs,
+    OrPs,
+    /// Four wrapping i32 lanes. This is `paddd`, not `addps`.
+    AddD,
+    /// Four wrapping i32 lanes. This is `psubd`, not `subps`.
+    SubD,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +102,16 @@ pub enum Ir {
     /// host call. Code that inspects that slot is unsupported.
     Call { target: u32 },
     Switch { index: Val, cases: Vec<(u64, u32)>, default_rva: u32 },
+    /// Both sides are read before either is written. A memory operand is `SeqCst`
+    /// because x86 `xchg` with memory has an implicit lock.
+    Xchg { a: Dst, b: Dst },
+    /// `rdx:rax` (or `dx:ax`, or `ax` when `size == 1`) product. `mul` / one-operand `imul`.
+    WideMul { src: Val, size: u8, signed: bool },
+    /// `rdx:rax` dividend. Quotient in `rax`, remainder in `rdx`. Size 1 uses `ax`.
+    /// Division by zero or a quotient that does not fit is an error.
+    WideDiv { src: Val, size: u8, signed: bool },
+    /// Fill `rdx` from the sign of `rax`. Flags stay as they are. Not a `sar`.
+    Cqo { size: u8 },
     Ret,
     Unsupported { reason: String },
 }

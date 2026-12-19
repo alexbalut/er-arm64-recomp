@@ -144,6 +144,8 @@ pub enum Kind {
     Pxor,
     Paddd,
     Psubd,
+    Andps,
+    Orps,
     Vmovaps,
     Vmovups,
     Vmovdqa,
@@ -154,6 +156,10 @@ pub enum Kind {
     Vdivps,
     Vxorps,
     Vpxor,
+    Vandps,
+    Vorps,
+    Vpaddd,
+    Vpsubd,
 }
 
 impl Kind {
@@ -649,6 +655,8 @@ fn sse_kind(op: u8, rep: u8, op66: bool) -> Option<(Kind, bool)> {
         0x5C if ps => (Kind::Subps, true),
         0x5E if ps => (Kind::Divps, true),
         0x57 if ps => (Kind::Xorps, true),
+        0x54 if ps => (Kind::Andps, true),
+        0x56 if ps => (Kind::Orps, true),
         0x6F if op66 && rep == 0 => (Kind::Movdqa, true),
         0x7F if op66 && rep == 0 => (Kind::Movdqa, false),
         0x6F if rep == 1 => (Kind::Movdqu, true),
@@ -746,7 +754,11 @@ fn decode_vex(code: &[u8], op_at: usize, legacy: &Pref) -> Result<Insn, DecodeEr
         (0x59, 0) => (Kind::Vmulps, true, true),
         (0x5E, 0) => (Kind::Vdivps, true, true),
         (0x57, 0) => (Kind::Vxorps, true, true),
+        (0x54, 0) => (Kind::Vandps, true, true),
+        (0x56, 0) => (Kind::Vorps, true, true),
         (0xEF, 1) => (Kind::Vpxor, true, true),
+        (0xFE, 1) => (Kind::Vpaddd, true, true),
+        (0xFA, 1) => (Kind::Vpsubd, true, true),
         _ => return finish(op_at, i, Kind::Unknown, Vec::new(), None, &pref, 0),
     };
     let rm = read_rm(code, &mut i, &pref, RegClass::Xmm, 16)?;
@@ -862,6 +874,30 @@ mod tests {
         assert_eq!(i.kind, Kind::Movsxd);
         assert_eq!(i.len, 4);
         assert_eq!(dec(&[0xFF, 0xE0]).kind, Kind::Jmp);
+        assert_eq!(dec(&[0x48, 0xF7, 0xE1]).kind, Kind::Mul);
+        assert_eq!(dec(&[0x48, 0xF7, 0xF1]).kind, Kind::Div);
+        assert_eq!(dec(&[0x48, 0xF7, 0xF9]).kind, Kind::Idiv);
+        assert_eq!(dec(&[0x48, 0x98]).kind, Kind::Cdqe);
+        assert_eq!(dec(&[0x48, 0x98]).op_size, 8);
+        assert_eq!(dec(&[0x98]).kind, Kind::Cdqe);
+        assert_eq!(dec(&[0x98]).op_size, 4);
+        assert_eq!(dec(&[0x48, 0x99]).kind, Kind::Cqo);
+        assert_eq!(dec(&[0xC9]).kind, Kind::Leave);
+        assert_eq!(dec(&[0x48, 0x91]).kind, Kind::Xchg);
+        let i = dec(&[0x69, 0xC0, 0x07, 0x00, 0x00, 0x00]);
+        assert_eq!(i.kind, Kind::Imul);
+        assert_eq!(i.ops.len(), 3);
+        let i = dec(&[0xFF, 0x24, 0xC8]);
+        assert_eq!(i.kind, Kind::Jmp);
+        match &i.ops[0] {
+            Op::Mem(m) => {
+                assert_eq!(m.base, Some(0));
+                assert_eq!(m.index, Some(1));
+                assert_eq!(m.scale, 8);
+                assert_eq!(m.disp, 0);
+            }
+            other => panic!("{other:?}"),
+        }
         let i = dec(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00]);
         assert_eq!(i.kind, Kind::Mov);
         assert_eq!(i.len, 9);
@@ -889,6 +925,19 @@ mod tests {
         assert_eq!(i.ops.len(), 3);
         let i = dec(&[0x0F, 0x57, 0xC1]);
         assert_eq!(i.kind, Kind::Xorps);
+        assert_eq!(dec(&[0x0F, 0x54, 0xC1]).kind, Kind::Andps);
+        assert_eq!(dec(&[0x0F, 0x56, 0xC1]).kind, Kind::Orps);
+        assert_eq!(dec(&[0x66, 0x0F, 0xFE, 0xC1]).kind, Kind::Paddd);
+        assert_eq!(dec(&[0x66, 0x0F, 0xFA, 0xC1]).kind, Kind::Psubd);
+        let i = dec(&[0xC5, 0xF0, 0x54, 0xC2]);
+        assert_eq!(i.kind, Kind::Vandps);
+        assert_eq!(i.len, 4);
+        assert_eq!(i.ops.len(), 3, "{}", format_insn(&i));
+        let i = dec(&[0xC5, 0xF1, 0xFE, 0xC2]);
+        assert_eq!(i.kind, Kind::Vpaddd);
+        assert_eq!(i.ops.len(), 3);
+        assert_eq!(dec(&[0xC5, 0xF1, 0xFA, 0xC2]).kind, Kind::Vpsubd);
+        assert_eq!(dec(&[0xC5, 0xF0, 0x56, 0xC2]).kind, Kind::Vorps);
     }
 
     #[test]

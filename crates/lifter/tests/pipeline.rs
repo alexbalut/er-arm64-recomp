@@ -8,6 +8,14 @@ use lifter::decode::format_insn;
 use lifter::interp::Cpu;
 use lifter::{function_map, image_base, interpret, lift_image, map_flat, synthetic_pe};
 
+fn i32s(values: [u32; 4]) -> u128 {
+    let mut out = 0u128;
+    for (i, v) in values.iter().enumerate() {
+        out |= (*v as u128) << (i * 32);
+    }
+    out
+}
+
 fn f32s(values: [f32; 4]) -> u128 {
     let mut out = 0u128;
     for (i, v) in values.iter().enumerate() {
@@ -64,6 +72,7 @@ fn case_from(name: &str, code: &[u8], prep_gpr: [u64; 16], xmm: [u128; 3], gs30:
         mem_base: base,
         gs30,
         expect_rax,
+        expect_rdx: None,
         expect_xmm0,
         expect_mem,
     }
@@ -260,7 +269,70 @@ fn cpp_backend_matches_on_arm64() {
         None,
     );
 
-    let cpp = emit_suite(&[add, cond_case, sse, avx, gs]);
+    let table = absolute_jump_table();
+    let mut gpr = [0u64; 16];
+    gpr[1] = 1;
+    let absjt = case_from("absjt", &table, gpr, [0, 0, 0], 0, Some(20), None, None);
+
+    let mut gpr = [0u64; 16];
+    gpr[0] = 7;
+    gpr[1] = 6;
+    let mut mul = case_from("mul", &[0x48, 0xF7, 0xE1, 0xC3], gpr, [0, 0, 0], 0, Some(42), None, None);
+    mul.expect_rdx = Some(0);
+
+    let mut gpr = [0u64; 16];
+    gpr[0] = 20;
+    gpr[1] = 6;
+    let mut div = case_from("div", &[0x48, 0xF7, 0xF1, 0xC3], gpr, [0, 0, 0], 0, Some(3), None, None);
+    div.expect_rdx = Some(2);
+
+    let mut gpr = [0u64; 16];
+    gpr[0] = 0xFFFF_FFFF;
+    let cdqe = case_from("cdqe", &[0x48, 0x98, 0xC3], gpr, [0, 0, 0], 0, Some(u64::MAX), None, None);
+
+    let mut gpr = [0u64; 16];
+    gpr[0] = 1;
+    gpr[1] = 2;
+    let xchg = case_from("xchg", &[0x48, 0x91, 0xC3], gpr, [0, 0, 0], 0, Some(2), None, None);
+
+    let mut gpr = [0u64; 16];
+    gpr[5] = 0x1111;
+    gpr[1] = 99;
+    let leave = case_from(
+        "leave",
+        &[0x55, 0x48, 0x89, 0xE5, 0x51, 0xC9, 0x48, 0x89, 0xE8, 0xC3],
+        gpr,
+        [0, 0, 0],
+        0,
+        Some(0x1111),
+        None,
+        None,
+    );
+
+    let and_a = i32s([0xFFFF_0000, 0x0000_FFFF, 0xFFFF_FFFF, 0x1234_5678]);
+    let and_b = i32s([0x0F0F_0F0F, 0x00FF_00FF, 0xF0F0_F0F0, 0xFFFF_FFFF]);
+    let andps = case_from(
+        "andps",
+        &[0x0F, 0x54, 0xC1, 0xC3],
+        [0; 16],
+        [and_a, and_b, 0],
+        0,
+        None,
+        Some(i32s([0x0F0F_0000, 0x0000_00FF, 0xF0F0_F0F0, 0x1234_5678])),
+        None,
+    );
+    let paddd = case_from(
+        "paddd",
+        &[0x66, 0x0F, 0xFE, 0xC1, 0xC3],
+        [0; 16],
+        [i32s([1, 2, 3, 0xFFFF_FFFF]), i32s([10, 20, 30, 2]), 0],
+        0,
+        None,
+        Some(i32s([11, 22, 33, 1])),
+        None,
+    );
+
+    let cpp = emit_suite(&[add, cond_case, sse, avx, gs, absjt, mul, div, cdqe, xchg, leave, andps, paddd]);
     assert!(cpp.contains("er_dispatch"), "indirect dispatch table must be emitted");
     assert!(cpp.contains("memory_order_acquire") || cpp.contains("memory_order_seq_cst"));
 
@@ -287,5 +359,254 @@ fn cpp_backend_matches_on_arm64() {
         String::from_utf8_lossy(&run.stderr),
         String::from_utf8_lossy(&run.stdout)
     );
-    let _ = image_base;
+}
+
+fn absolute_jump_table() -> Vec<u8> {
+    // cmp ecx, 3; jae default; lea rax, [rip+table]; jmp qword [rax+rcx*8]
+    // Cases return 10, 20, 30. The table holds absolute guest addresses.
+    let mut code = vec![0u8; 0x80];
+    code[0x00..0x03].copy_from_slice(&[0x83, 0xF9, 0x03]);
+    code[0x03] = 0x73;
+    code[0x04] = (0x21i32 - 0x05) as u8;
+    code[0x05..0x08].copy_from_slice(&[0x48, 0x8D, 0x05]);
+    code[0x08..0x0C].copy_from_slice(&(0x30i32 - 0x0C).to_le_bytes());
+    code[0x0C..0x0F].copy_from_slice(&[0xFF, 0x24, 0xC8]);
+    let cases = [(0x0Fi32, 10u8), (0x15, 20), (0x1B, 30)];
+    for (at, imm) in cases {
+        code[at as usize] = 0xB8;
+        code[at as usize + 1] = imm;
+        code[at as usize + 5] = 0xC3;
+    }
+    code[0x21] = 0x33;
+    code[0x22] = 0xC0;
+    code[0x23] = 0xC3;
+    let base = image_base() + 0x1000;
+    for (i, (at, _)) in cases.iter().enumerate() {
+        let va = base + *at as u64;
+        let slot = 0x30 + i * 8;
+        code[slot..slot + 8].copy_from_slice(&va.to_le_bytes());
+    }
+    code
+}
+
+#[test]
+fn wider_integer_and_packed_ops_match_hand_results() {
+    let (_m, cpu, rax) = run_interp(&[0x48, 0xF7, 0xE1, 0xC3], |cpu| {
+        cpu.gpr[0] = 7;
+        cpu.gpr[1] = 6;
+    });
+    assert_eq!(rax, 42);
+    assert_eq!(cpu.gpr[2], 0);
+    assert!(!cpu.cf, "7*6 fits in rax");
+
+    let (_m, cpu, rax) = run_interp(&[0xF7, 0xE1, 0xC3], |cpu| {
+        cpu.gpr[0] = 0xFFFF_FFFF_8000_0000;
+        cpu.gpr[1] = 2;
+        cpu.gpr[2] = 0xFFFF_FFFF_0000_0000;
+    });
+    assert_eq!(rax, 0, "32-bit mul zero-extends eax");
+    assert_eq!(cpu.gpr[2], 1, "high half of 0x80000000*2");
+    assert!(cpu.cf);
+
+    let (_m, cpu, _) = run_interp(&[0xF6, 0xE1, 0xC3], |cpu| {
+        cpu.gpr[0] = 0x1111_0000_0000_0007;
+        cpu.gpr[1] = 6;
+    });
+    assert_eq!(cpu.gpr[0], 0x1111_0000_0000_002A, "8-bit mul writes ax");
+
+    let (_m, cpu, rax) = run_interp(&[0x48, 0xF7, 0xF1, 0xC3], |cpu| {
+        cpu.gpr[0] = 20;
+        cpu.gpr[1] = 6;
+    });
+    assert_eq!(rax, 3);
+    assert_eq!(cpu.gpr[2], 2);
+
+    let (_m, cpu, rax) = run_interp(&[0x48, 0x99, 0x48, 0xF7, 0xF9, 0xC3], |cpu| {
+        cpu.gpr[0] = (-20i64) as u64;
+        cpu.gpr[1] = 6;
+        cpu.gpr[2] = 5;
+    });
+    assert_eq!(rax, (-3i64) as u64);
+    assert_eq!(cpu.gpr[2], (-2i64) as u64);
+
+    let (_m, _, rax) = run_interp(&[0xF6, 0xF1, 0xC3], |cpu| {
+        cpu.gpr[0] = 20;
+        cpu.gpr[1] = 6;
+    });
+    assert_eq!(rax, 0x0203, "8-bit div writes ah:al");
+
+    let (_m, cpu, rax) = run_interp(&[0x69, 0xC0, 0x07, 0x00, 0x00, 0x00, 0xC3], |cpu| cpu.gpr[0] = 6);
+    assert_eq!(rax, 42, "three-operand imul");
+    assert!(!cpu.cf);
+
+    let (_m, cpu, rax) = run_interp(&[0x48, 0x98, 0xC3], |cpu| {
+        cpu.gpr[0] = 0xFFFF_FFFF;
+        cpu.zf = true;
+        cpu.cf = true;
+        cpu.sf = false;
+    });
+    assert_eq!(rax, u64::MAX);
+    assert!(cpu.zf && cpu.cf && !cpu.sf, "cdqe leaves flags alone");
+
+    let (_m, _, rax) = run_interp(&[0x98, 0xC3], |cpu| cpu.gpr[0] = 0xFFFF);
+    assert_eq!(rax, 0xFFFF_FFFF, "cwde sign-extends ax into eax");
+
+    let (_m, cpu, _) = run_interp(&[0x66, 0xF7, 0xE1, 0xC3], |cpu| {
+        cpu.gpr[0] = 0x1111_0000_0000_0007;
+        cpu.gpr[1] = 6;
+        cpu.gpr[2] = 0x2222_0000_0000_0099;
+    });
+    assert_eq!(cpu.gpr[0], 0x1111_0000_0000_002A, "16-bit mul writes ax");
+    assert_eq!(cpu.gpr[2], 0x2222_0000_0000_0000, "16-bit mul writes dx");
+
+    let (_m, cpu, _) = run_interp(&[0x66, 0xF7, 0xF1, 0xC3], |cpu| {
+        cpu.gpr[0] = 20;
+        cpu.gpr[1] = 6;
+        cpu.gpr[2] = 0;
+    });
+    assert_eq!(cpu.gpr[0] & 0xFFFF, 3);
+    assert_eq!(cpu.gpr[2] & 0xFFFF, 2);
+
+    let (_m, cpu, _) = run_interp(&[0x66, 0x99, 0xC3], |cpu| {
+        cpu.gpr[0] = 0xFFFF;
+        cpu.gpr[2] = 0x1111_0000_0000_0000;
+    });
+    assert_eq!(cpu.gpr[2], 0x1111_0000_0000_FFFF, "cwd sign-fills dx");
+
+    let (_m, cpu, _) = run_interp(&[0x48, 0x99, 0xC3], |cpu| {
+        cpu.gpr[0] = u64::MAX;
+        cpu.gpr[2] = 7;
+        cpu.zf = true;
+        cpu.of_ = true;
+    });
+    assert_eq!(cpu.gpr[2], u64::MAX);
+    assert!(cpu.zf && cpu.of_, "cqo leaves flags alone");
+
+    let (_m, cpu, _) = run_interp(&[0x99, 0xC3], |cpu| {
+        cpu.gpr[0] = 0xFFFF_FFFF;
+        cpu.gpr[2] = 0x2222_0000_0000_0000;
+    });
+    assert_eq!(cpu.gpr[2], 0xFFFF_FFFF, "cdq writes edx and clears the high half");
+
+    let (_m, cpu, rax) = run_interp(&[0x48, 0x91, 0xC3], |cpu| {
+        cpu.gpr[0] = 1;
+        cpu.gpr[1] = 2;
+    });
+    assert_eq!(rax, 2);
+    assert_eq!(cpu.gpr[1], 1);
+
+    let (_m, cpu, rax) = run_interp(&[0x91, 0xC3], |cpu| {
+        cpu.gpr[0] = 0x1111_1111_1111_1111;
+        cpu.gpr[1] = 0x2222_2222_2222_2222;
+    });
+    assert_eq!(rax, 0x2222_2222);
+    assert_eq!(cpu.gpr[1], 0x1111_1111);
+
+    let (_m, cpu, rax) = run_interp(&[0x55, 0x48, 0x89, 0xE5, 0x51, 0xC9, 0x48, 0x89, 0xE8, 0xC3], |cpu| {
+        cpu.gpr[5] = 0x1111;
+        cpu.gpr[1] = 99;
+    });
+    assert_eq!(rax, 0x1111, "leave restores rbp");
+    assert_eq!(cpu.gpr[5], 0x1111);
+
+    let mut mem_code = vec![0u8; 0x40];
+    mem_code[0..4].copy_from_slice(&[0x48, 0x87, 0x10, 0xC3]);
+    mem_code[0x20..0x28].copy_from_slice(&99u64.to_le_bytes());
+    let slot = image_base() + 0x1020;
+    let (_m, cpu, rax) = run_interp(&mem_code, |cpu| {
+        cpu.gpr[0] = slot;
+        cpu.gpr[2] = 7;
+    });
+    assert_eq!(rax, slot);
+    assert_eq!(cpu.gpr[2], 99);
+    assert_eq!(u64::from_le_bytes(cpu.mem[0x1020..0x1028].try_into().unwrap()), 7);
+    assert!(cpu.fences >= 1, "xchg with memory is locked");
+
+    let (_m, cpu, _) = run_interp(&[0x0F, 0x54, 0xC1, 0xC3], |cpu| {
+        cpu.xmm[0] = i32s([0xFFFF_0000, 0x0000_FFFF, 0xFFFF_FFFF, 0x1234_5678]);
+        cpu.xmm[1] = i32s([0x0F0F_0F0F, 0x00FF_00FF, 0xF0F0_F0F0, 0xFFFF_FFFF]);
+    });
+    assert_eq!(cpu.xmm[0], i32s([0x0F0F_0000, 0x0000_00FF, 0xF0F0_F0F0, 0x1234_5678]));
+
+    let (_m, cpu, _) = run_interp(&[0xC5, 0xF0, 0x54, 0xC2, 0xC3], |cpu| {
+        cpu.xmm[1] = i32s([0xFF, 0, 0, 0]);
+        cpu.xmm[2] = i32s([0x0F, 0, 0, 0]);
+    });
+    assert_eq!(cpu.xmm[0], i32s([0x0F, 0, 0, 0]));
+    assert_eq!(cpu.xmm[1], i32s([0xFF, 0, 0, 0]), "vandps is non-destructive");
+
+    let (_m, cpu, _) = run_interp(&[0x0F, 0x56, 0xC1, 0xC3], |cpu| {
+        cpu.xmm[0] = i32s([0x0F0F_0000, 0, 0, 0]);
+        cpu.xmm[1] = i32s([0x00F0_00FF, 0, 0, 0]);
+    });
+    assert_eq!(cpu.xmm[0], i32s([0x0FFF_00FF, 0, 0, 0]));
+
+    let (_m, cpu, _) = run_interp(&[0x66, 0x0F, 0xFE, 0xC1, 0xC3], |cpu| {
+        cpu.xmm[0] = i32s([1, 2, 3, 0xFFFF_FFFF]);
+        cpu.xmm[1] = i32s([10, 20, 30, 2]);
+    });
+    assert_eq!(cpu.xmm[0], i32s([11, 22, 33, 1]));
+
+    let (_m, cpu, _) = run_interp(&[0x66, 0x0F, 0xFA, 0xC1, 0xC3], |cpu| {
+        cpu.xmm[0] = i32s([1, 2, 3, 0xFFFF_FFFF]);
+        cpu.xmm[1] = i32s([10, 20, 30, 2]);
+    });
+    assert_eq!(cpu.xmm[0], i32s([(-9i32) as u32, (-18i32) as u32, (-27i32) as u32, (-3i32) as u32]));
+
+    let (_m, cpu, _) = run_interp(&[0xC5, 0xF1, 0xFE, 0xC2, 0xC3], |cpu| {
+        cpu.xmm[1] = i32s([1, 2, 3, 4]);
+        cpu.xmm[2] = i32s([10, 20, 30, 40]);
+    });
+    assert_eq!(cpu.xmm[0], i32s([11, 22, 33, 44]));
+    assert_eq!(cpu.xmm[1], i32s([1, 2, 3, 4]));
+}
+
+#[test]
+fn division_by_zero_and_overflow_are_errors() {
+    let err = lift_and_fail(&[0x48, 0xF7, 0xF1, 0xC3], |cpu| {
+        cpu.gpr[0] = 1;
+        cpu.gpr[1] = 0;
+    });
+    assert!(err.contains("division"), "{err}");
+
+    let err = lift_and_fail(&[0x48, 0xF7, 0xF1, 0xC3], |cpu| {
+        cpu.gpr[0] = 0;
+        cpu.gpr[1] = 1;
+        cpu.gpr[2] = 1;
+    });
+    assert!(err.contains("overflow"), "{err}");
+
+    let err = lift_and_fail(&[0x48, 0xF7, 0xF9, 0xC3], |cpu| {
+        cpu.gpr[0] = 0;
+        cpu.gpr[1] = u64::MAX;
+        cpu.gpr[2] = 0x8000_0000_0000_0000;
+    });
+    assert!(err.contains("overflow"), "{err}");
+}
+
+fn lift_and_fail(code: &[u8], prep: impl FnOnce(&mut Cpu)) -> String {
+    let image = synthetic_pe(code);
+    let module = lift_image(&image).unwrap();
+    assert_eq!(module.unsupported_count(), 0);
+    let (base, mem) = map_flat(&image).unwrap();
+    let mut cpu = Cpu::new(base, mem);
+    prep(&mut cpu);
+    interpret(&function_map(&module), module.entry, &mut cpu).unwrap_err()
+}
+
+#[test]
+fn absolute_jump_table_switch() {
+    let code = absolute_jump_table();
+    let image = synthetic_pe(&code);
+    let module = lift_image(&image).unwrap();
+    let entry = module.functions.iter().find(|f| f.rva == 0x1000).unwrap();
+    assert!(
+        entry.insns.iter().any(|insn| format!("{:?}", insn.ops).contains("Switch")),
+        "recovered absolute jump table:\n{}",
+        entry.insns.iter().map(|insn| format!("{:04x} {:?}", insn.rva, insn.ops)).collect::<Vec<_>>().join("\n")
+    );
+    for (idx, expect) in [(0u64, 10u64), (1, 20), (2, 30), (3, 0)] {
+        let (_m, _, rax) = run_interp(&code, |cpu| cpu.gpr[1] = idx);
+        assert_eq!(rax, expect, "index {idx}");
+    }
 }
