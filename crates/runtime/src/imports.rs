@@ -602,6 +602,16 @@ pub const MAP_INFO_RVA: u32 = 0x3000;
 /// `.data` wide buffer filled by `LCMapStringW`.
 pub const MAP_DEST_RVA: u32 = 0x3020;
 
+/// IAT base of [`guest_program_lcid`].
+pub const LCID_IAT: u32 = 0x2050;
+/// KERNEL32 names imported by [`guest_program_lcid`], in call order.
+pub const LCID_NAMES: &[&str] = &[
+    "GetUserDefaultLCID",
+    "GetUserDefaultLangID",
+    "GetSystemDefaultLCID",
+    "GetSystemDefaultLangID",
+];
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -758,6 +768,10 @@ enum HostFn {
     IsValidLocale,
     GetLocaleInfoW,
     LCMapStringW,
+    GetUserDefaultLCID,
+    GetUserDefaultLangID,
+    GetSystemDefaultLCID,
+    GetSystemDefaultLangID,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1031,6 +1045,8 @@ impl ThunkTable {
                 HostFn::IsValidLocale => Action::IsValidLocale,
                 HostFn::GetLocaleInfoW => Action::GetLocaleInfoW,
                 HostFn::LCMapStringW => Action::LCMapStringW,
+                HostFn::GetUserDefaultLCID | HostFn::GetSystemDefaultLCID | HostFn::GetUserDefaultLangID
+                | HostFn::GetSystemDefaultLangID => Action::DefaultLocale,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1183,6 +1199,7 @@ impl ThunkTable {
             Action::IsValidLocale => is_valid_locale(args.rcx, args.rdx),
             Action::GetLocaleInfoW => locale_info(args, mem_base, mem),
             Action::LCMapStringW => map_string(args, mem_base, mem),
+            Action::DefaultLocale => LOCALE_INVARIANT,
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1516,6 +1533,10 @@ impl ThunkTable {
                 HostFn::LCMapStringW => out.push_str(
                     "      g->gpr[0] = host_map_string(g, (uint32_t)g->gpr[1], (uint32_t)g->gpr[2], g->gpr[8], (int)g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
                 ),
+                HostFn::GetUserDefaultLCID | HostFn::GetSystemDefaultLCID | HostFn::GetUserDefaultLangID
+                | HostFn::GetSystemDefaultLangID => {
+                    out.push_str(&format!("      g->gpr[0] = {LOCALE_INVARIANT}ull;\n"));
+                }
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
                 )),
@@ -3256,6 +3277,7 @@ enum Action {
     IsValidLocale,
     GetLocaleInfoW,
     LCMapStringW,
+    DefaultLocale,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -5402,6 +5424,10 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "IsValidLocale") => HostFn::IsValidLocale,
         ("kernel32" | "kernelbase", "GetLocaleInfoW") => HostFn::GetLocaleInfoW,
         ("kernel32" | "kernelbase", "LCMapStringW") => HostFn::LCMapStringW,
+        ("kernel32" | "kernelbase", "GetUserDefaultLCID") => HostFn::GetUserDefaultLCID,
+        ("kernel32" | "kernelbase", "GetUserDefaultLangID") => HostFn::GetUserDefaultLangID,
+        ("kernel32" | "kernelbase", "GetSystemDefaultLCID") => HostFn::GetSystemDefaultLCID,
+        ("kernel32" | "kernelbase", "GetSystemDefaultLangID") => HostFn::GetSystemDefaultLangID,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -8287,6 +8313,22 @@ fn map_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// Synthetic program that reads the user and system locale ids.
+/// Both are the invariant locale.
+pub fn guest_program_lcid() -> Vec<u8> {
+    build_guest("KERNEL32.dll", LCID_NAMES, &lcid_code(), &[], &[])
+}
+
+fn lcid_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    for index in 0..LCID_NAMES.len() as u32 {
+        a.call_iat(LCID_IAT + index * 8);
+        a.cmp_rax_i8(LOCALE_INVARIANT as u8, &mut fail);
+    }
+    a.ret_42(fail)
+}
+
 fn hint_span(name: &str) -> u32 {
     let n = 2 + name.len() + 1;
     (n + (n & 1)) as u32
@@ -11020,6 +11062,34 @@ mod tests {
         assert_eq!(mem[0x3020], 0xFF);
         assert_eq!(table.invoke(MAP_IAT + 16, GuestArgs { rsp: 0, ..map }, base, &mut mem), 0);
         assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn lcid_thunks_report_the_invariant_locale() {
+        let _reset = ResetLastError;
+        let file = guest_program_lcid();
+        assert!(lcid_code().len() <= 0x400, "code {}", lcid_code().len());
+        assert_eq!(import_names(&file), LCID_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, LCID_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        for index in 0..LCID_NAMES.len() {
+            teb::set_last_error(7);
+            assert_eq!(
+                table.invoke(
+                    LCID_IAT + index as u32 * 8,
+                    GuestArgs { rcx: 0xDEAD, ..GuestArgs::default() },
+                    base,
+                    &mut mem
+                ),
+                LOCALE_INVARIANT
+            );
+            assert_eq!(teb::get_last_error(), 7);
+        }
         assert!(table.log().is_empty());
     }
 }

@@ -8,7 +8,7 @@ use lifter::{emit_suite, function_map, lift_image, map_flat, Case};
 use runtime::imports::{
     guest_program, guest_program_crt, guest_program_dir, guest_program_env, guest_program_event, guest_program_file,
     guest_program_conio, guest_program_console, guest_program_copy, guest_program_cp, guest_program_end,
-    guest_program_disk, guest_program_handle, guest_program_io, guest_program_locale, guest_program_map, guest_program_pipe,
+    guest_program_disk, guest_program_handle, guest_program_io, guest_program_lcid, guest_program_locale, guest_program_map, guest_program_pipe,
     guest_program_thread,
     guest_program_message,
     guest_program_mkdir, guest_program_os, guest_program_search,
@@ -20,7 +20,7 @@ use runtime::imports::{
     GUEST_IAT_DOES_NOT_EXIST, GUEST_IAT_GET_LAST_ERROR, GUEST_IAT_SET_LAST_ERROR, MSG_IAT, MSG_NAMES, OS_FREQ_RVA,
     OS_IAT_GET_MODULE_HANDLE_A, OS_IAT_GET_PROC_ADDRESS, OS_IAT_LOAD_LIBRARY_A, OS_IAT_QPC, OS_IAT_QPF, OS_IAT_VIRTUAL_ALLOC,
     CONIO_IAT, CONIO_NAMES, CONSOLE_IAT, CONSOLE_NAMES, COPY_IAT, COPY_NAMES, CP_IAT, CP_NAMES, END_IAT, END_NAMES,
-    DISK_IAT, DISK_NAMES, HANDLE_IAT, HANDLE_NAMES, IO_IAT, IO_NAMES, LOCALE_IAT, LOCALE_NAMES, MAP_IAT, MAP_NAMES, PIPE_IAT,
+    DISK_IAT, DISK_NAMES, HANDLE_IAT, HANDLE_NAMES, IO_IAT, IO_NAMES, LCID_IAT, LCID_NAMES, LOCALE_IAT, LOCALE_NAMES, MAP_IAT, MAP_NAMES, PIPE_IAT,
     PIPE_NAMES, THREAD_IAT, THREAD_NAMES,
     MKDIR_IAT, MKDIR_NAMES,
     PATH_IAT, PATH_NAMES, PROC_IAT, PROC_NAMES, SEARCH_IAT, SEARCH_NAMES,
@@ -460,6 +460,11 @@ fn handle_guest_recompiles_and_duplicates_a_pipe() {
 #[test]
 fn map_guest_recompiles_and_lowercases_ab() {
     recomp_returns_42("map", guest_program_map(), &slots(MAP_IAT, MAP_NAMES));
+}
+
+#[test]
+fn lcid_guest_recompiles_and_reads_the_invariant_locale() {
+    recomp_returns_42("lcid", guest_program_lcid(), &slots(LCID_IAT, LCID_NAMES));
 }
 
 #[test]
