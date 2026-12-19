@@ -137,6 +137,7 @@ const CONTEXT_AMD64_CB: u64 = 0x4D0;
 const CONTEXT_FLAGS_OFF: u64 = 0x30;
 const CONTEXT_RIP_OFF: u64 = 0xF8;
 const CONTEXT_AMD64: u32 = 0x0010_0000;
+const UNW_FLAG_MASK: u32 = 0x7;
 const CREATE_SUSPENDED: u64 = 4;
 const THREAD_CAP: usize = 4;
 const THREAD_HANDLE_BASE: u64 = 0x0000_0001_0000_0090;
@@ -731,6 +732,19 @@ pub const RTL_CTX_RVA: u32 = 0x3000;
 /// `.data` image-base qword filled by the lookup thunks.
 pub const RTL_BASE_RVA: u32 = 0x3500;
 
+/// IAT base of [`guest_program_unw`].
+pub const UNW_IAT: u32 = 0x2040;
+/// KERNEL32 names imported by [`guest_program_unw`], in call order.
+pub const UNW_NAMES: &[&str] = &["RtlVirtualUnwind", "RtlUnwindEx"];
+/// `.data` `CONTEXT` passed to the unwind thunks. The thunks do not modify it.
+pub const UNW_CTX_RVA: u32 = 0x3000;
+/// `.data` handler-data qword cleared by `RtlVirtualUnwind`.
+pub const UNW_DATA_RVA: u32 = 0x3500;
+/// `.data` establisher-frame qword cleared by `RtlVirtualUnwind`.
+pub const UNW_FRAME_RVA: u32 = 0x3510;
+/// Marker byte `RtlVirtualUnwind` and `RtlUnwindEx` must leave in place.
+pub const UNW_MARK: u8 = 0xA5;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -912,6 +926,8 @@ enum HostFn {
     RtlCaptureContext,
     RtlLookupFunctionEntry,
     RtlPcToFileHeader,
+    RtlVirtualUnwind,
+    RtlUnwindEx,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1221,6 +1237,8 @@ impl ThunkTable {
                 HostFn::RtlCaptureContext => Action::RtlCaptureContext,
                 HostFn::RtlLookupFunctionEntry => Action::RtlLookupFunctionEntry,
                 HostFn::RtlPcToFileHeader => Action::RtlPcToFileHeader,
+                HostFn::RtlVirtualUnwind => Action::RtlVirtualUnwind,
+                HostFn::RtlUnwindEx => Action::RtlUnwindEx,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1395,6 +1413,8 @@ impl ThunkTable {
             Action::RtlCaptureContext => capture_context(mem_base, mem, args.rcx),
             Action::RtlLookupFunctionEntry => lookup_function(mem_base, mem, args.rcx, args.rdx, args.r8),
             Action::RtlPcToFileHeader => pc_to_file_header(mem_base, mem, args.rcx, args.rdx),
+            Action::RtlVirtualUnwind => virtual_unwind(args, mem_base, mem),
+            Action::RtlUnwindEx => self.unwind_ex(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1792,6 +1812,12 @@ impl ThunkTable {
                 HostFn::RtlPcToFileHeader => out.push_str(
                     "      g->gpr[0] = host_pc_header(g, g->gpr[1], g->gpr[2]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
                 ),
+                HostFn::RtlVirtualUnwind => out.push_str(
+                    "      g->gpr[0] = host_virtual_unwind(g);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::RtlUnwindEx => out.push_str(
+                    "      g->gpr[0] = host_unwind(g);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
                 )),
@@ -1927,6 +1953,31 @@ impl ThunkTable {
         };
         self.veh.remove(index);
         1
+    }
+
+    /// Records the target IP and returns. The guest stack and context stay as they were.
+    fn unwind_ex(&mut self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
+        let Some(context) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let Some(history) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x28)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if context == 0 || guest_off(mem_base, mem.len(), context, CONTEXT_AMD64_CB).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if history != 0 && guest_off(mem_base, mem.len(), history, 8).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if args.r8 != 0 && guest_off(mem_base, mem.len(), args.r8, 4).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        self.record(format!("unwind: {:016x}", args.rdx))
     }
 
     fn virtual_alloc(&mut self, args: GuestArgs) -> u64 {
@@ -3642,6 +3693,8 @@ enum Action {
     RtlCaptureContext,
     RtlLookupFunctionEntry,
     RtlPcToFileHeader,
+    RtlVirtualUnwind,
+    RtlUnwindEx,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -4119,6 +4172,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_zone_support());
     out.push_str(&emit_exc_support());
     out.push_str(&emit_rtl_support());
+    out.push_str(&emit_unwind_support());
     out
 }
 
@@ -6089,6 +6143,45 @@ static uint64_t host_pc_header(Guest* g, uint64_t pc, uint64_t base_ptr) {{
     )
 }
 
+fn emit_unwind_support() -> String {
+    format!(
+        r#"static uint64_t host_virtual_unwind(Guest* g) {{
+  host_io_error = 0;
+  if (((uint32_t)g->gpr[1] & ~{mask}u) != 0) {{ host_io_error = {bad}; return 0; }}
+  uint64_t context = 0, data = 0, frame = 0, pointers = 0, ignore = 0;
+  if (!host_read_u64(g, g->gpr[4] + 0x20ull, &context) || !host_read_u64(g, g->gpr[4] + 0x28ull, &data) || !host_read_u64(g, g->gpr[4] + 0x30ull, &frame) || !host_read_u64(g, g->gpr[4] + 0x38ull, &pointers)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  if (g->gpr[9] != 0 && !host_range(g, g->gpr[9], 4, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  if (context != 0 && !host_range(g, context, {cb}ull, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  if (pointers != 0 && !host_range(g, pointers, 8, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  if (data != 0 && !host_range(g, data, 8, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  if (frame != 0 && !host_range(g, frame, 8, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  if (data != 0 && !host_write_u64(g, data, 0)) {{ host_io_error = {bad}; return 0; }}
+  if (frame != 0 && !host_write_u64(g, frame, 0)) {{ host_io_error = {bad}; return 0; }}
+  return 0;
+}}
+static uint64_t host_unwind(Guest* g) {{
+  host_io_error = 0;
+  uint64_t context = 0, history = 0, ignore = 0;
+  if (!host_read_u64(g, g->gpr[4] + 0x20ull, &context) || !host_read_u64(g, g->gpr[4] + 0x28ull, &history)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  if (context == 0 || !host_range(g, context, {cb}ull, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  if (history != 0 && !host_range(g, history, 8, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  if (g->gpr[8] != 0 && !host_range(g, g->gpr[8], 4, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  fprintf(stderr, "unwind: %016llx\n", (unsigned long long)g->gpr[2]);
+  return 0;
+}}
+"#,
+        mask = UNW_FLAG_MASK,
+        bad = ERROR_INVALID_PARAMETER,
+        cb = CONTEXT_AMD64_CB,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -6234,6 +6327,8 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "RtlCaptureContext") => HostFn::RtlCaptureContext,
         ("kernel32" | "kernelbase", "RtlLookupFunctionEntry") => HostFn::RtlLookupFunctionEntry,
         ("kernel32" | "kernelbase", "RtlPcToFileHeader") => HostFn::RtlPcToFileHeader,
+        ("kernel32" | "kernelbase", "RtlVirtualUnwind") => HostFn::RtlVirtualUnwind,
+        ("kernel32" | "kernelbase", "RtlUnwindEx") => HostFn::RtlUnwindEx,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -7011,6 +7106,63 @@ fn lookup_function(mem_base: u64, mem: &mut [u8], pc: u64, image_base: u64, hist
     }
     let base = image_base_for_pc(mem_base, mem.len(), pc);
     if image_base != 0 && write_u64(mem_base, mem, image_base, base).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    0
+}
+
+fn stack_slot(mem_base: u64, mem: &[u8], rsp: u64, disp: u64) -> Option<u64> {
+    read_u64(mem_base, mem, rsp.wrapping_add(disp))
+}
+
+/// Returns no handler. Handler data and the establisher frame are cleared. The context is not changed.
+fn virtual_unwind(args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+    if args.rcx as u32 & !UNW_FLAG_MASK != 0 {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(context) = stack_slot(mem_base, mem, args.rsp, 0x20) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(handler_data) = stack_slot(mem_base, mem, args.rsp, 0x28) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(frame) = stack_slot(mem_base, mem, args.rsp, 0x30) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(pointers) = stack_slot(mem_base, mem, args.rsp, 0x38) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if args.r9 != 0 && guest_off(mem_base, mem.len(), args.r9, 4).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if context != 0 && guest_off(mem_base, mem.len(), context, CONTEXT_AMD64_CB).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if pointers != 0 && guest_off(mem_base, mem.len(), pointers, 8).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if handler_data != 0 && guest_off(mem_base, mem.len(), handler_data, 8).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if frame != 0 && guest_off(mem_base, mem.len(), frame, 8).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if handler_data != 0 && write_u64(mem_base, mem, handler_data, 0).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if frame != 0 && write_u64(mem_base, mem, frame, 0).is_none() {
         teb::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -9753,6 +9905,52 @@ fn rtl_code() -> Vec<u8> {
     a.lea(0x15, RTL_BASE_RVA);
     a.call_iat(RTL_IAT + 16);
     a.cmp_rax_u64(GUEST_IMAGE_BASE, &mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that asks for an unwind and keeps the context byte.
+pub fn guest_program_unw() -> Vec<u8> {
+    build_guest("KERNEL32.dll", UNW_NAMES, &unw_code(), &[], &[(UNW_CTX_RVA, &[UNW_MARK])])
+}
+
+fn unw_store(a: &mut Asm, rva: u32, disp: u8) {
+    a.lea(0x0D, rva);
+    a.bytes(&[0x48, 0x89, 0xC8]);
+    a.store_rsp_rax(disp);
+}
+
+fn unw_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    a.mov_dword_rip(UNW_DATA_RVA, 0xFFFF_FFFF);
+    a.mov_dword_rip(UNW_FRAME_RVA, 0xFFFF_FFFF);
+    unw_store(&mut a, UNW_CTX_RVA, 0x20);
+    unw_store(&mut a, UNW_DATA_RVA, 0x28);
+    unw_store(&mut a, UNW_FRAME_RVA, 0x30);
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x38);
+    a.mov_rcx_u64(GUEST_IMAGE_BASE);
+    a.bytes(&[0x48, 0x89, 0xCA, 0x49, 0x89, 0xC8, 0x33, 0xC9, 0x45, 0x33, 0xC9]);
+    a.call_iat(UNW_IAT);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.mov_rax_rip(UNW_DATA_RVA);
+    a.cmp_rax_i8(0, &mut fail);
+    a.mov_rax_rip(UNW_FRAME_RVA);
+    a.cmp_rax_i8(0, &mut fail);
+    a.movzx_eax_byte_rip(UNW_CTX_RVA);
+    a.mov_imm32(false, 1, u32::from(UNW_MARK));
+    a.bytes(&[0x39, 0xC8]);
+    fail.push(a.jcc32(5));
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x28);
+    a.mov_rcx_u64(GUEST_IMAGE_BASE);
+    a.bytes(&[0x48, 0x89, 0xCA, 0x33, 0xC9, 0x45, 0x33, 0xC0, 0x45, 0x33, 0xC9]);
+    a.call_iat(UNW_IAT + 8);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.movzx_eax_byte_rip(UNW_CTX_RVA);
+    a.mov_imm32(false, 1, u32::from(UNW_MARK));
+    a.bytes(&[0x39, 0xC8]);
+    fail.push(a.jcc32(5));
     a.ret_42(fail)
 }
 
@@ -13046,5 +13244,79 @@ mod tests {
         assert_eq!(teb::get_last_error(), 7);
         assert_eq!(read_u64(base, &mem, out), Some(base));
         assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn unw_thunks_return_no_handler_and_keep_the_context() {
+        let _reset = ResetLastError;
+        let file = guest_program_unw();
+        assert!(unw_code().len() <= 0x400, "code {}", unw_code().len());
+        assert_eq!(import_names(&file), UNW_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, UNW_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let rsp = base + 0x3E00;
+        let ctx = base + UNW_CTX_RVA as u64;
+        let data = base + UNW_DATA_RVA as u64;
+        let frame = base + UNW_FRAME_RVA as u64;
+        let stack = |mem: &mut [u8], context, handler_data, establisher, pointers| {
+            write_u64(base, mem, rsp + 0x20, context).unwrap();
+            write_u64(base, mem, rsp + 0x28, handler_data).unwrap();
+            write_u64(base, mem, rsp + 0x30, establisher).unwrap();
+            write_u64(base, mem, rsp + 0x38, pointers).unwrap();
+        };
+        stack(&mut mem, ctx, data, frame, 0);
+        mem[0x3000] = UNW_MARK;
+        mem[0x3500..0x3508].fill(0xFF);
+        mem[0x3510..0x3518].fill(0xFF);
+        let call = GuestArgs { rcx: 0, rdx: base, r8: base, r9: 0, rsp };
+        assert_eq!(table.invoke(UNW_IAT, GuestArgs { rcx: 8, ..call }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(mem[0x3500], 0xFF);
+        assert_eq!(table.invoke(UNW_IAT, GuestArgs { rsp: 0, ..call }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(mem[0x3500], 0xFF);
+        assert_eq!(table.invoke(UNW_IAT, GuestArgs { r9: base + 0x3FFD, ..call }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(mem[0x3500], 0xFF);
+        stack(&mut mem, base + 0x3F00, data, frame, 0);
+        assert_eq!(table.invoke(UNW_IAT, call, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(mem[0x3500], 0xFF);
+        stack(&mut mem, ctx, data, frame, 0);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(UNW_IAT, call, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u64(base, &mem, data), Some(0));
+        assert_eq!(read_u64(base, &mem, frame), Some(0));
+        assert_eq!(mem[0x3000], UNW_MARK);
+        mem[0x3500..0x3508].fill(0xFF);
+        stack(&mut mem, 0, 0, frame, 0);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(UNW_IAT, call, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u64(base, &mem, frame), Some(0));
+        assert_eq!(mem[0x3500], 0xFF);
+
+        stack(&mut mem, 0, 0, 0, 0);
+        assert_eq!(table.invoke(UNW_IAT + 8, GuestArgs { rcx: 0, rdx: base, r8: 0, r9: 0, rsp }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(table.log().is_empty());
+        stack(&mut mem, ctx, base + 0x3FFC, 0, 0);
+        assert_eq!(table.invoke(UNW_IAT + 8, GuestArgs { rcx: 0, rdx: base, r8: 0, r9: 0, rsp }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(table.log().is_empty());
+        stack(&mut mem, ctx, 0, 0, 0);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(UNW_IAT + 8, GuestArgs { rcx: 0, rdx: base, r8: 0, r9: 0, rsp }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(mem[0x3000], UNW_MARK);
+        assert_eq!(table.log(), [format!("unwind: {base:016x}")]);
+        assert_eq!(table.invoke(UNW_IAT + 8, GuestArgs { r8: base + 0x3FFD, rcx: 0, rdx: base, r9: 0, rsp }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.log().len(), 1);
     }
 }
