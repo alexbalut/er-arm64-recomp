@@ -39,6 +39,7 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_BUFFER_OVERFLOW: u32 = 111;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
@@ -119,6 +120,8 @@ const TIME_NOMINUTESORSECONDS: u32 = 1;
 const TIME_NOSECONDS: u32 = 2;
 const TIME_NOTIMEMARKER: u32 = 4;
 const TIME_FORCE24HOURFORMAT: u32 = 8;
+const COMPUTER_NAME: &str = "ER";
+const SYSTEM_DIR: &str = "C:\\Windows\\System32";
 const CREATE_SUSPENDED: u64 = 4;
 const THREAD_CAP: usize = 4;
 const THREAD_HANDLE_BASE: u64 = 0x0000_0001_0000_0090;
@@ -630,6 +633,17 @@ pub const DATE_OUT_RVA: u32 = 0x3000;
 /// `.data` wide buffer filled by `GetTimeFormatW`.
 pub const STAMP_OUT_RVA: u32 = 0x3020;
 
+/// IAT base of [`guest_program_sysinfo`].
+pub const SYSINFO_IAT: u32 = 0x2040;
+/// KERNEL32 names imported by [`guest_program_sysinfo`], in call order.
+pub const SYSINFO_NAMES: &[&str] = &["GetComputerNameW", "GetSystemDirectoryW"];
+/// `.data` wide buffer filled by `GetComputerNameW`.
+pub const SYSINFO_NAME_RVA: u32 = 0x3000;
+/// `.data` dword size filled by `GetComputerNameW`.
+pub const SYSINFO_SIZE_RVA: u32 = 0x3020;
+/// `.data` wide buffer filled by `GetSystemDirectoryW`.
+pub const SYSINFO_DIR_RVA: u32 = 0x3040;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -793,6 +807,8 @@ enum HostFn {
     EnumSystemLocalesW,
     GetDateFormatW,
     GetTimeFormatW,
+    GetComputerNameW,
+    GetSystemDirectoryW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1071,6 +1087,8 @@ impl ThunkTable {
                 HostFn::EnumSystemLocalesW => Action::EnumSystemLocalesW,
                 HostFn::GetDateFormatW => Action::GetDateFormatW,
                 HostFn::GetTimeFormatW => Action::GetTimeFormatW,
+                HostFn::GetComputerNameW => Action::GetComputerNameW,
+                HostFn::GetSystemDirectoryW => Action::GetSystemDirectoryW,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1227,6 +1245,8 @@ impl ThunkTable {
             Action::EnumSystemLocalesW => enum_locales(args.rcx, args.rdx),
             Action::GetDateFormatW => format_stamp(args, mem_base, mem, true),
             Action::GetTimeFormatW => format_stamp(args, mem_base, mem, false),
+            Action::GetComputerNameW => computer_name(args, mem_base, mem),
+            Action::GetSystemDirectoryW => system_directory(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1572,6 +1592,12 @@ impl ThunkTable {
                 ),
                 HostFn::GetTimeFormatW => out.push_str(
                     "      g->gpr[0] = host_stamp(g, 0, (uint32_t)g->gpr[1], (uint32_t)g->gpr[2], g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetComputerNameW => out.push_str(
+                    "      g->gpr[0] = host_computer_name(g, g->gpr[1], g->gpr[2]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetSystemDirectoryW => out.push_str(
+                    "      g->gpr[0] = host_system_directory(g, g->gpr[1], (uint32_t)g->gpr[2]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -3317,6 +3343,8 @@ enum Action {
     EnumSystemLocalesW,
     GetDateFormatW,
     GetTimeFormatW,
+    GetComputerNameW,
+    GetSystemDirectoryW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -3789,6 +3817,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_handle_support());
     out.push_str(&emit_map_support());
     out.push_str(&emit_date_support());
+    out.push_str(&emit_sysinfo_support());
     out
 }
 
@@ -5477,6 +5506,51 @@ static uint64_t host_stamp(Guest* g, int date, uint32_t locale, uint32_t flags, 
     )
 }
 
+fn emit_sysinfo_support() -> String {
+    let dir = SYSTEM_DIR.replace('\\', "\\\\");
+    format!(
+        r#"static uint64_t host_computer_name(Guest* g, uint64_t buf, uint64_t size_ptr) {{
+  host_io_error = 0;
+  uint32_t size = 0;
+  if (!host_read_u32(g, size_ptr, &size)) {{ host_io_error = {bad}; return 0; }}
+  if (size < 3u) {{
+    if (!host_write_u32(g, size_ptr, 3u)) {{ host_io_error = {bad}; return 0; }}
+    host_io_error = {overflow};
+    return 0;
+  }}
+  uint64_t ignore = 0;
+  if (buf == 0 || !host_range(g, buf, 6, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  if (!host_write_u16(g, buf, {first}) || !host_write_u16(g, buf + 2ull, {second}) || !host_write_u16(g, buf + 4ull, 0)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  if (!host_write_u32(g, size_ptr, 2u)) {{ host_io_error = {bad}; return 0; }}
+  return 1;
+}}
+static uint64_t host_system_directory(Guest* g, uint64_t buf, uint32_t size) {{
+  host_io_error = 0;
+  static const char path[] = "{dir}";
+  int need = (int)sizeof(path);
+  if (size < (uint32_t)need) return (uint64_t)need;
+  uint64_t ignore = 0;
+  if (buf == 0 || !host_range(g, buf, (uint64_t)need * 2ull, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  for (int i = 0; i < need; i++) {{
+    if (!host_write_u16(g, buf + (uint64_t)i * 2ull, (uint16_t)(unsigned char)path[i])) {{
+      host_io_error = {bad};
+      return 0;
+    }}
+  }}
+  return (uint64_t)(need - 1);
+}}
+"#,
+        bad = ERROR_INVALID_PARAMETER,
+        overflow = ERROR_BUFFER_OVERFLOW,
+        first = u16::from(COMPUTER_NAME.as_bytes()[0]),
+        second = u16::from(COMPUTER_NAME.as_bytes()[1]),
+        dir = dir,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -5604,6 +5678,8 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "EnumSystemLocalesW") => HostFn::EnumSystemLocalesW,
         ("kernel32" | "kernelbase", "GetDateFormatW") => HostFn::GetDateFormatW,
         ("kernel32" | "kernelbase", "GetTimeFormatW") => HostFn::GetTimeFormatW,
+        ("kernel32" | "kernelbase", "GetComputerNameW") => HostFn::GetComputerNameW,
+        ("kernel32" | "kernelbase", "GetSystemDirectoryW") => HostFn::GetSystemDirectoryW,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -6188,6 +6264,49 @@ fn format_stamp(args: GuestArgs, mem_base: u64, mem: &mut [u8], date: bool) -> u
             0
         }
     }
+}
+
+fn write_wide(mem_base: u64, mem: &mut [u8], dest: u64, units: &[u16]) -> bool {
+    guest_off(mem_base, mem.len(), dest, units.len() as u64 * 2).is_some()
+        && units.iter().enumerate().all(|(index, unit)| write_u16(mem_base, mem, dest + index as u64 * 2, *unit).is_some())
+}
+
+fn computer_name(args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+    let mut units: Vec<u16> = COMPUTER_NAME.encode_utf16().collect();
+    let chars = units.len();
+    units.push(0);
+    let Some(size) = read_u32(mem_base, mem, args.rdx) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if (size as usize) < units.len() {
+        if write_u32(mem_base, mem, args.rdx, units.len() as u32).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        teb::set_last_error(ERROR_BUFFER_OVERFLOW);
+        return 0;
+    }
+    if args.rcx == 0 || !write_wide(mem_base, mem, args.rcx, &units) || write_u32(mem_base, mem, args.rdx, chars as u32).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+fn system_directory(args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+    let mut units: Vec<u16> = SYSTEM_DIR.encode_utf16().collect();
+    let chars = units.len() as u64;
+    units.push(0);
+    let size = args.rdx as u32;
+    if (size as usize) < units.len() {
+        return units.len() as u64;
+    }
+    if args.rcx == 0 || !write_wide(mem_base, mem, args.rcx, &units) {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    chars
 }
 
 fn stack_u32(mem_base: u64, mem: &[u8], rsp: u64, disp: u64) -> Option<u32> {
@@ -8703,6 +8822,47 @@ fn date_code() -> Vec<u8> {
     expect_ascii(&mut a, &mut fail, STAMP_OUT_RVA, "03:04:05");
     stamp_call(&mut a, &mut fail, STAMP_OUT_RVA, 0, TIME_NOSECONDS, Some(DATE_ST_RVA), time, 6);
     stamp_call(&mut a, &mut fail, STAMP_OUT_RVA, 0, TIME_NOMINUTESORSECONDS, Some(DATE_ST_RVA), time, 3);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that reads the fixed computer name and system directory.
+pub fn guest_program_sysinfo() -> Vec<u8> {
+    build_guest("KERNEL32.dll", SYSINFO_NAMES, &sysinfo_code(), &[], &[])
+}
+
+fn sysinfo_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    a.mov_dword_rip(SYSINFO_SIZE_RVA, 2);
+    a.lea(0x0D, SYSINFO_NAME_RVA);
+    a.lea(0x15, SYSINFO_SIZE_RVA);
+    a.call_iat(SYSINFO_IAT);
+    a.cmp_rax_i8(0, &mut fail);
+    a.mov_eax_rip(SYSINFO_SIZE_RVA);
+    a.cmp_rax_i8(3, &mut fail);
+    a.mov_dword_rip(SYSINFO_SIZE_RVA, 8);
+    a.lea(0x0D, SYSINFO_NAME_RVA);
+    a.lea(0x15, SYSINFO_SIZE_RVA);
+    a.call_iat(SYSINFO_IAT);
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(SYSINFO_SIZE_RVA);
+    a.cmp_rax_i8(2, &mut fail);
+    expect_ascii(&mut a, &mut fail, SYSINFO_NAME_RVA, COMPUTER_NAME);
+    a.lea(0x0D, SYSINFO_DIR_RVA);
+    a.bytes(&[0x33, 0xD2]);
+    a.call_iat(SYSINFO_IAT + 8);
+    a.mov_imm32(false, 1, (SYSTEM_DIR.encode_utf16().count() + 1) as u32);
+    a.bytes(&[0x39, 0xC8]);
+    fail.push(a.jcc32(5));
+    a.movzx_eax_word_rip(SYSINFO_DIR_RVA);
+    a.cmp_rax_i8(0, &mut fail);
+    a.lea(0x0D, SYSINFO_DIR_RVA);
+    a.mov_imm32(false, 2, 32);
+    a.call_iat(SYSINFO_IAT + 8);
+    a.mov_imm32(false, 1, SYSTEM_DIR.encode_utf16().count() as u32);
+    a.bytes(&[0x39, 0xC8]);
+    fail.push(a.jcc32(5));
+    expect_ascii(&mut a, &mut fail, SYSINFO_DIR_RVA, SYSTEM_DIR);
     a.ret_42(fail)
 }
 
@@ -11612,6 +11772,77 @@ mod tests {
         assert_eq!(mem[0x3020], 0xFF);
         assert_eq!(table.invoke(DATE_IAT + 16, GuestArgs { r9: base + 0x2500, ..timed }, base, &mut mem), 0);
         assert_eq!(mem[0x3020], 0xFF);
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn sysinfo_thunks_return_a_fixed_name_and_directory() {
+        let _reset = ResetLastError;
+        let file = guest_program_sysinfo();
+        assert!(sysinfo_code().len() <= 0x400, "code {}", sysinfo_code().len());
+        assert_eq!(import_names(&file), SYSINFO_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, SYSINFO_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        mem[0x3000..0x30C0].fill(0xFF);
+        write_u32(base, &mut mem, base + SYSINFO_SIZE_RVA as u64, 2).unwrap();
+        teb::set_last_error(7);
+        assert_eq!(
+            table.invoke(
+                SYSINFO_IAT,
+                GuestArgs { rcx: base + SYSINFO_NAME_RVA as u64, rdx: base + SYSINFO_SIZE_RVA as u64, ..GuestArgs::default() },
+                base,
+                &mut mem
+            ),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_BUFFER_OVERFLOW);
+        assert_eq!(read_u32(base, &mem, base + SYSINFO_SIZE_RVA as u64), Some(3));
+        assert_eq!(mem[0x3000], 0xFF);
+        write_u32(base, &mut mem, base + SYSINFO_SIZE_RVA as u64, 8).unwrap();
+        teb::set_last_error(7);
+        assert_eq!(
+            table.invoke(
+                SYSINFO_IAT,
+                GuestArgs { rcx: base + SYSINFO_NAME_RVA as u64, rdx: base + SYSINFO_SIZE_RVA as u64, ..GuestArgs::default() },
+                base,
+                &mut mem
+            ),
+            1
+        );
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u32(base, &mem, base + SYSINFO_SIZE_RVA as u64), Some(2));
+        assert_eq!(wide_text(&mem, SYSINFO_NAME_RVA as usize), COMPUTER_NAME);
+        mem[0x3000..0x3010].fill(0xFF);
+        write_u32(base, &mut mem, base + SYSINFO_SIZE_RVA as u64, 8).unwrap();
+        assert_eq!(
+            table.invoke(SYSINFO_IAT, GuestArgs { rcx: 0, rdx: base + SYSINFO_SIZE_RVA as u64, ..GuestArgs::default() }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(read_u32(base, &mem, base + SYSINFO_SIZE_RVA as u64), Some(8));
+        assert_eq!(table.invoke(SYSINFO_IAT, GuestArgs { rcx: base + 0x3000, rdx: 0, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        mem[0x3040..0x30C0].fill(0xFF);
+        teb::set_last_error(7);
+        let dir = GuestArgs { rcx: base + SYSINFO_DIR_RVA as u64, rdx: 0, ..GuestArgs::default() };
+        assert_eq!(table.invoke(SYSINFO_IAT + 8, dir, base, &mut mem), (SYSTEM_DIR.encode_utf16().count() + 1) as u64);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(mem[0x3040], 0xFF);
+        assert_eq!(table.invoke(SYSINFO_IAT + 8, GuestArgs { rdx: SYSTEM_DIR.encode_utf16().count() as u64, ..dir }, base, &mut mem), (SYSTEM_DIR.encode_utf16().count() + 1) as u64);
+        assert_eq!(mem[0x3040], 0xFF);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(SYSINFO_IAT + 8, GuestArgs { rdx: 32, ..dir }, base, &mut mem), SYSTEM_DIR.encode_utf16().count() as u64);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(wide_text(&mem, SYSINFO_DIR_RVA as usize), SYSTEM_DIR);
+        mem[0x3040..0x30C0].fill(0xFF);
+        assert_eq!(table.invoke(SYSINFO_IAT + 8, GuestArgs { rcx: 0, rdx: 32, ..dir }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(mem[0x3040], 0xFF);
         assert!(table.log().is_empty());
     }
 }
