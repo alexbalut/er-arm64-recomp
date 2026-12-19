@@ -129,6 +129,10 @@ const TZ_INFO_CB: u64 = 172;
 const TZ_STANDARD_BIAS: u64 = 84;
 const TIME_ZONE_ID_UNKNOWN: u64 = 0;
 const TIME_ZONE_ID_INVALID: u64 = 0xFFFF_FFFF;
+const EXCEPTION_NONCONTINUABLE: u32 = 0x1;
+const EXCEPTION_MAXIMUM_PARAMETERS: u32 = 15;
+const VEH_CAP: usize = 4;
+const VEH_HANDLE_BASE: u64 = 0xC0;
 const CREATE_SUSPENDED: u64 = 4;
 const THREAD_CAP: usize = 4;
 const THREAD_HANDLE_BASE: u64 = 0x0000_0001_0000_0090;
@@ -691,6 +695,25 @@ pub const ZONE_INFO_RVA: u32 = 0x3100;
 /// `.data` `SYSTEMTIME` filled by `SystemTimeToTzSpecificLocalTime`.
 pub const ZONE_SYS_RVA: u32 = 0x3200;
 
+/// IAT base of [`guest_program_exc`].
+pub const EXC_IAT: u32 = 0x2058;
+/// KERNEL32 names imported by [`guest_program_exc`], in call order.
+pub const EXC_NAMES: &[&str] = &[
+    "RaiseException",
+    "SetUnhandledExceptionFilter",
+    "UnhandledExceptionFilter",
+    "AddVectoredExceptionHandler",
+    "RemoveVectoredExceptionHandler",
+];
+/// `.rdata` byte used as a filter pointer. The runtime does not call it.
+pub const EXC_HANDLER_RVA: u32 = 0x2300;
+/// `.data` `EXCEPTION_POINTERS` read by `UnhandledExceptionFilter`.
+pub const EXC_INFO_RVA: u32 = 0x3000;
+/// `.data` exception code read through [`EXC_INFO_RVA`].
+pub const EXC_RECORD_RVA: u32 = 0x3020;
+/// Exception code the synthetic filter guest raises.
+pub const EXC_CODE: u32 = 0xC000_0005;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -864,6 +887,11 @@ enum HostFn {
     LocalFileTimeToFileTime,
     GetTimeZoneInformation,
     SystemTimeToTzSpecificLocalTime,
+    RaiseException,
+    SetUnhandledExceptionFilter,
+    UnhandledExceptionFilter,
+    AddVectoredExceptionHandler,
+    RemoveVectoredExceptionHandler,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -939,6 +967,13 @@ struct GuestDup {
     source: u64,
 }
 
+/// A vectored handler. The callback is stored and is not called.
+#[allow(dead_code)]
+struct VehHandler {
+    handle: u64,
+    callback: u64,
+}
+
 /// One thunk per IAT slot, plus a log of imports this runtime does not implement.
 #[derive(Default)]
 pub struct ThunkTable {
@@ -966,6 +1001,9 @@ pub struct ThunkTable {
     cancelled: Vec<u64>,
     dups: Vec<GuestDup>,
     info: Vec<(u64, u32)>,
+    unhandled_filter: u64,
+    veh: Vec<VehHandler>,
+    veh_seq: u64,
 }
 
 impl ThunkTable {
@@ -1012,6 +1050,9 @@ impl ThunkTable {
             cancelled: Vec::new(),
             dups: Vec::new(),
             info: Vec::new(),
+            unhandled_filter: 0,
+            veh: Vec::new(),
+            veh_seq: 0,
         })
     }
 
@@ -1152,6 +1193,11 @@ impl ThunkTable {
                 HostFn::LocalFileTimeToFileTime => Action::LocalFileTimeToFileTime,
                 HostFn::GetTimeZoneInformation => Action::GetTimeZoneInformation,
                 HostFn::SystemTimeToTzSpecificLocalTime => Action::SystemTimeToTzSpecificLocalTime,
+                HostFn::RaiseException => Action::RaiseException,
+                HostFn::SetUnhandledExceptionFilter => Action::SetUnhandledExceptionFilter,
+                HostFn::UnhandledExceptionFilter => Action::UnhandledExceptionFilter,
+                HostFn::AddVectoredExceptionHandler => Action::AddVectoredExceptionHandler,
+                HostFn::RemoveVectoredExceptionHandler => Action::RemoveVectoredExceptionHandler,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1318,6 +1364,11 @@ impl ThunkTable {
             Action::LocalFileTimeToFileTime => copy_file_time(args.rcx, args.rdx, mem_base, mem),
             Action::GetTimeZoneInformation => time_zone_info(mem_base, mem, args.rcx),
             Action::SystemTimeToTzSpecificLocalTime => local_time_from_zone(args, mem_base, mem),
+            Action::RaiseException => self.raise_exception(args, mem_base, mem),
+            Action::SetUnhandledExceptionFilter => self.set_exception_filter(args.rcx),
+            Action::UnhandledExceptionFilter => self.unhandled_exception(args.rcx, mem_base, mem),
+            Action::AddVectoredExceptionHandler => self.add_vectored(args.rcx, args.rdx),
+            Action::RemoveVectoredExceptionHandler => self.remove_vectored(args.rcx),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1691,6 +1742,21 @@ impl ThunkTable {
                 HostFn::SystemTimeToTzSpecificLocalTime => out.push_str(
                     "      g->gpr[0] = host_tz_local(g, g->gpr[1], g->gpr[2], g->gpr[8]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
                 ),
+                HostFn::RaiseException => out.push_str(
+                    "      g->gpr[0] = host_raise(g, (uint32_t)g->gpr[1], (uint32_t)g->gpr[2], (uint32_t)g->gpr[8], g->gpr[9]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::SetUnhandledExceptionFilter => out.push_str(
+                    "      g->gpr[0] = host_set_filter(g->gpr[1]);\n",
+                ),
+                HostFn::UnhandledExceptionFilter => out.push_str(
+                    "      g->gpr[0] = host_unhandled(g, g->gpr[1]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::AddVectoredExceptionHandler => out.push_str(
+                    "      g->gpr[0] = host_add_veh((uint32_t)g->gpr[1], g->gpr[2]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::RemoveVectoredExceptionHandler => out.push_str(
+                    "      g->gpr[0] = host_remove_veh(g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
                 )),
@@ -1759,6 +1825,73 @@ impl ThunkTable {
             }
         };
         self.record(format!("debug: {text}"))
+    }
+
+    /// Records the exception and returns. Installed filters are not called.
+    fn raise_exception(&mut self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
+        let flags = args.rdx as u32;
+        let nargs = args.r8 as u32;
+        if flags & !EXCEPTION_NONCONTINUABLE != 0 || nargs > EXCEPTION_MAXIMUM_PARAMETERS {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if nargs > 0 && guest_off(mem_base, mem.len(), args.r9, u64::from(nargs) * 8).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        self.record(format!("raise: {:08x}", args.rcx as u32))
+    }
+
+    fn set_exception_filter(&mut self, filter: u64) -> u64 {
+        let previous = self.unhandled_filter;
+        self.unhandled_filter = filter;
+        previous
+    }
+
+    /// Reads the exception code and returns `EXCEPTION_CONTINUE_SEARCH`. The filter is not called.
+    fn unhandled_exception(&mut self, info: u64, mem_base: u64, mem: &[u8]) -> u64 {
+        let Some(record) = read_u64(mem_base, mem, info) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let Some(context) = read_u64(mem_base, mem, info.wrapping_add(8)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if context == 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let Some(code) = read_u32(mem_base, mem, record) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        self.record(format!("unhandled: {code:08x}"))
+    }
+
+    fn add_vectored(&mut self, first: u64, callback: u64) -> u64 {
+        if callback == 0 || self.veh.len() >= VEH_CAP {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let handle = VEH_HANDLE_BASE + self.veh_seq;
+        self.veh_seq += 1;
+        let handler = VehHandler { handle, callback };
+        if first as u32 != 0 {
+            self.veh.insert(0, handler);
+        } else {
+            self.veh.push(handler);
+        }
+        handle
+    }
+
+    fn remove_vectored(&mut self, handle: u64) -> u64 {
+        let Some(index) = self.veh.iter().position(|handler| handler.handle == handle) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        self.veh.remove(index);
+        1
     }
 
     fn virtual_alloc(&mut self, args: GuestArgs) -> u64 {
@@ -3466,6 +3599,11 @@ enum Action {
     LocalFileTimeToFileTime,
     GetTimeZoneInformation,
     SystemTimeToTzSpecificLocalTime,
+    RaiseException,
+    SetUnhandledExceptionFilter,
+    UnhandledExceptionFilter,
+    AddVectoredExceptionHandler,
+    RemoveVectoredExceptionHandler,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -3941,6 +4079,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_sysinfo_support());
     out.push_str(&emit_debug_support());
     out.push_str(&emit_zone_support());
+    out.push_str(&emit_exc_support());
     out
 }
 
@@ -5792,6 +5931,85 @@ static uint64_t host_tz_local(Guest* g, uint64_t zone, uint64_t utc, uint64_t lo
     )
 }
 
+fn emit_exc_support() -> String {
+    format!(
+        r#"static uint64_t host_unhandled_filter;
+static uint64_t host_veh_cb[{cap}];
+static uint64_t host_veh_cookie[{cap}];
+static int host_veh_n;
+static uint64_t host_veh_seq;
+static uint64_t host_raise(Guest* g, uint32_t code, uint32_t flags, uint32_t nargs, uint64_t args) {{
+  host_io_error = 0;
+  if ((flags & ~{noncontinuable}u) != 0 || nargs > {max_args}u) {{ host_io_error = {bad}; return 0; }}
+  if (nargs > 0) {{
+    uint64_t ignore = 0;
+    if (!host_range(g, args, (uint64_t)nargs * 8ull, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  }}
+  fprintf(stderr, "raise: %08x\n", code);
+  return 0;
+}}
+static uint64_t host_set_filter(uint64_t next) {{
+  uint64_t prev = host_unhandled_filter;
+  host_unhandled_filter = next;
+  return prev;
+}}
+static uint64_t host_unhandled(Guest* g, uint64_t info) {{
+  host_io_error = 0;
+  uint64_t record = 0;
+  uint64_t context = 0;
+  uint32_t code = 0;
+  if (!host_read_u64(g, info, &record) || !host_read_u64(g, info + 8ull, &context) || context == 0 || !host_read_u32(g, record, &code)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  fprintf(stderr, "unhandled: %08x\n", code);
+  return 0;
+}}
+static uint64_t host_add_veh(uint32_t first, uint64_t callback) {{
+  host_io_error = 0;
+  if (callback == 0 || host_veh_n >= {cap}) {{ host_io_error = {bad}; return 0; }}
+  uint64_t cookie = {base}ull + host_veh_seq;
+  host_veh_seq++;
+  int at = host_veh_n;
+  if (first != 0) {{
+    int i;
+    for (i = host_veh_n; i > 0; i--) {{
+      host_veh_cb[i] = host_veh_cb[i - 1];
+      host_veh_cookie[i] = host_veh_cookie[i - 1];
+    }}
+    at = 0;
+  }}
+  host_veh_cb[at] = callback;
+  host_veh_cookie[at] = cookie;
+  host_veh_n++;
+  return cookie;
+}}
+static uint64_t host_remove_veh(uint64_t handle) {{
+  host_io_error = 0;
+  int i;
+  for (i = 0; i < host_veh_n; i++) {{
+    if (host_veh_cookie[i] == handle) {{
+      int j;
+      for (j = i; j + 1 < host_veh_n; j++) {{
+        host_veh_cb[j] = host_veh_cb[j + 1];
+        host_veh_cookie[j] = host_veh_cookie[j + 1];
+      }}
+      host_veh_n--;
+      return 1;
+    }}
+  }}
+  host_io_error = {bad};
+  return 0;
+}}
+"#,
+        cap = VEH_CAP,
+        noncontinuable = EXCEPTION_NONCONTINUABLE,
+        max_args = EXCEPTION_MAXIMUM_PARAMETERS,
+        bad = ERROR_INVALID_PARAMETER,
+        base = VEH_HANDLE_BASE,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -5929,6 +6147,11 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "LocalFileTimeToFileTime") => HostFn::LocalFileTimeToFileTime,
         ("kernel32" | "kernelbase", "GetTimeZoneInformation") => HostFn::GetTimeZoneInformation,
         ("kernel32" | "kernelbase", "SystemTimeToTzSpecificLocalTime") => HostFn::SystemTimeToTzSpecificLocalTime,
+        ("kernel32" | "kernelbase", "RaiseException") => HostFn::RaiseException,
+        ("kernel32" | "kernelbase", "SetUnhandledExceptionFilter") => HostFn::SetUnhandledExceptionFilter,
+        ("kernel32" | "kernelbase", "UnhandledExceptionFilter") => HostFn::UnhandledExceptionFilter,
+        ("kernel32" | "kernelbase", "AddVectoredExceptionHandler") => HostFn::AddVectoredExceptionHandler,
+        ("kernel32" | "kernelbase", "RemoveVectoredExceptionHandler") => HostFn::RemoveVectoredExceptionHandler,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -9345,6 +9568,44 @@ fn zone_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// Synthetic program that records an exception filter and does not call it.
+pub fn guest_program_exc() -> Vec<u8> {
+    let record = GUEST_IMAGE_BASE + EXC_RECORD_RVA as u64;
+    let mut info = Vec::new();
+    info.extend_from_slice(&record.to_le_bytes());
+    info.extend_from_slice(&record.to_le_bytes());
+    build_guest(
+        "KERNEL32.dll",
+        EXC_NAMES,
+        &exc_code(),
+        &[(EXC_HANDLER_RVA, &[0xC3])],
+        &[(EXC_INFO_RVA, info.as_slice()), (EXC_RECORD_RVA, &EXC_CODE.to_le_bytes())],
+    )
+}
+
+fn exc_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    a.mov_imm32(false, 1, EXC_CODE);
+    a.bytes(&[0x33, 0xD2, 0x45, 0x33, 0xC0, 0x45, 0x33, 0xC9]);
+    a.call_iat(EXC_IAT);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.lea(0x0D, EXC_HANDLER_RVA);
+    a.call_iat(EXC_IAT + 8);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.lea(0x0D, EXC_INFO_RVA);
+    a.call_iat(EXC_IAT + 16);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.mov_imm32(false, 1, 1);
+    a.lea(0x15, EXC_HANDLER_RVA);
+    a.call_iat(EXC_IAT + 24);
+    a.fail_if_rax_zero(&mut fail);
+    a.bytes(&[0x48, 0x89, 0xC3, 0x48, 0x89, 0xD9]);
+    a.call_iat(EXC_IAT + 32);
+    a.cmp_rax_i8(1, &mut fail);
+    a.ret_42(fail)
+}
+
 fn hint_span(name: &str) -> u32 {
     let n = 2 + name.len() + 1;
     (n + (n & 1)) as u32
@@ -12499,5 +12760,79 @@ mod tests {
         assert_eq!(table.invoke(ZONE_IAT + 24, GuestArgs { r8: 0, ..local }, base, &mut mem), 0);
         assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
         assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn exc_thunks_record_a_filter_and_do_not_call_it() {
+        let _reset = ResetLastError;
+        let file = guest_program_exc();
+        assert!(exc_code().len() <= 0x400, "code {}", exc_code().len());
+        assert_eq!(import_names(&file), EXC_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, EXC_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let handler = base + EXC_HANDLER_RVA as u64;
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(EXC_IAT + 8, GuestArgs { rcx: handler, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(EXC_IAT + 8, GuestArgs { rcx: 0, ..GuestArgs::default() }, base, &mut mem), handler);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(EXC_IAT + 8, GuestArgs { rcx: handler, ..GuestArgs::default() }, base, &mut mem), 0);
+
+        let raised = GuestArgs { rcx: u64::from(EXC_CODE), rdx: 0, r8: 0, r9: 0, ..GuestArgs::default() };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(EXC_IAT, raised, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(EXC_IAT, GuestArgs { rdx: 2, ..raised }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(EXC_IAT, GuestArgs { r8: 16, ..raised }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        write_u64(base, &mut mem, base + 0x2500, 0x11).unwrap();
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(EXC_IAT, GuestArgs { rdx: 1, r8: 1, r9: base + 0x2500, ..raised }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(EXC_IAT, GuestArgs { r8: 1, r9: 0, ..raised }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.log(), ["raise: c0000005".to_string(), "raise: c0000005".to_string()]);
+
+        mem[0x3000..0x3010].fill(0xFF);
+        assert_eq!(table.invoke(EXC_IAT + 16, GuestArgs { rcx: 0, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(EXC_IAT + 16, GuestArgs { rcx: base + EXC_INFO_RVA as u64, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        let record = base + EXC_RECORD_RVA as u64;
+        write_u64(base, &mut mem, base + EXC_INFO_RVA as u64, record).unwrap();
+        write_u64(base, &mut mem, base + EXC_INFO_RVA as u64 + 8, 0).unwrap();
+        assert_eq!(table.invoke(EXC_IAT + 16, GuestArgs { rcx: base + EXC_INFO_RVA as u64, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        write_u64(base, &mut mem, base + EXC_INFO_RVA as u64 + 8, record).unwrap();
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(EXC_IAT + 16, GuestArgs { rcx: base + EXC_INFO_RVA as u64, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.log(), ["raise: c0000005".to_string(), "raise: c0000005".to_string(), "unhandled: c0000005".to_string()]);
+
+        assert_eq!(table.invoke(EXC_IAT + 24, GuestArgs { rcx: 1, rdx: 0, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(EXC_IAT + 24, GuestArgs { rcx: 0, rdx: 0x11, ..GuestArgs::default() }, base, &mut mem), VEH_HANDLE_BASE);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(EXC_IAT + 24, GuestArgs { rcx: 1, rdx: 0x22, ..GuestArgs::default() }, base, &mut mem), VEH_HANDLE_BASE + 1);
+        assert_eq!(table.invoke(EXC_IAT + 24, GuestArgs { rcx: 0, rdx: 0x33, ..GuestArgs::default() }, base, &mut mem), VEH_HANDLE_BASE + 2);
+        assert_eq!(table.invoke(EXC_IAT + 24, GuestArgs { rcx: 0, rdx: 0x44, ..GuestArgs::default() }, base, &mut mem), VEH_HANDLE_BASE + 3);
+        assert_eq!(table.invoke(EXC_IAT + 24, GuestArgs { rcx: 0, rdx: 0x55, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(EXC_IAT + 32, GuestArgs { rcx: VEH_HANDLE_BASE, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(EXC_IAT + 32, GuestArgs { rcx: VEH_HANDLE_BASE, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(EXC_IAT + 32, GuestArgs { rcx: 0, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(EXC_IAT + 24, GuestArgs { rcx: 0, rdx: 0x66, ..GuestArgs::default() }, base, &mut mem), VEH_HANDLE_BASE + 4);
+        assert_eq!(table.invoke(EXC_IAT + 32, GuestArgs { rcx: VEH_HANDLE_BASE + 1, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.log().iter().filter(|line| line.starts_with("unimplemented")).count(), 0);
     }
 }
