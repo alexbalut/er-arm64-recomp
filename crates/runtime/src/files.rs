@@ -33,6 +33,59 @@ pub fn read_under(root: &Path, win_path: &str) -> io::Result<Vec<u8>> {
     std::fs::read(lookup_under(root, win_path)?)
 }
 
+/// Absolute path of an existing file or directory under `root`.
+pub fn path_under(root: &Path, win_path: &str) -> io::Result<PathBuf> {
+    lookup_under(root, win_path)
+}
+
+/// Create or replace a file under `root`. A `..` that leaves the root is rejected.
+/// An existing final component keeps the on-disk name.
+pub fn write_under(root: &Path, win_path: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    let rel = normalize_strict(win_path)?;
+    let mut parts = rel.split('/').collect::<Vec<_>>();
+    let Some(file_name) = parts.pop() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
+    };
+    let mut cur = root.to_path_buf();
+    for part in parts {
+        cur = match_component(&cur, part)?;
+    }
+    let dest = match match_component(&cur, file_name) {
+        Ok(path) => path,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => cur.join(file_name),
+        Err(err) => return Err(err),
+    };
+    std::fs::write(&dest, bytes)?;
+    Ok(dest)
+}
+
+fn normalize_strict(path: &str) -> io::Result<String> {
+    let slash = path.replace('\\', "/");
+    let stripped = if slash.len() >= 2 && slash.as_bytes()[1] == b':' && slash.as_bytes()[0].is_ascii_alphabetic()
+    {
+        slash[2..].trim_start_matches('/')
+    } else {
+        slash.trim_start_matches('/')
+    };
+    let mut parts = Vec::new();
+    for part in stripped.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            if parts.pop().is_none() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "path escapes root"));
+            }
+            continue;
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
+    }
+    Ok(parts.join("/"))
+}
+
 /// `FILE_ATTRIBUTE_DIRECTORY` (0x10) or `FILE_ATTRIBUTE_ARCHIVE` (0x20).
 pub fn attributes_under(root: &Path, win_path: &str) -> io::Result<u32> {
     let path = lookup_under(root, win_path)?;
@@ -159,6 +212,10 @@ mod tests {
         assert_eq!(saved[0].size, 4);
         let one = list_under(&root, r"game\save.dat").unwrap();
         assert_eq!(one[0].name, "Save.DAT");
+        let written = write_under(&root, r"game\save.dat", b"slot").unwrap();
+        assert_eq!(written.file_name().unwrap(), "Save.DAT");
+        assert_eq!(std::fs::read(path_under(&root, r"game\save.dat").unwrap()).unwrap(), b"slot");
+        assert!(write_under(&root, r"..\..\nope", b"x").is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

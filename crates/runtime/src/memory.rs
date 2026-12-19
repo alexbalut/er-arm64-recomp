@@ -54,6 +54,17 @@ pub struct VirtMap {
     regions: Vec<Region>,
 }
 
+/// One `VirtualQuery` region inside a reservation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemQuery {
+    pub base: u64,
+    pub alloc_base: u64,
+    pub alloc_prot: Option<Prot>,
+    pub region_size: u64,
+    pub committed: bool,
+    pub prot: Prot,
+}
+
 impl VirtMap {
     pub fn new() -> Self {
         let raw = unsafe { getpagesize() };
@@ -133,6 +144,41 @@ impl VirtMap {
         if page.committed { Some(page.prot) } else { None }
     }
 
+    /// The run of pages containing `addr` whose commit flag matches, and whose
+    /// protection matches when the page is committed.
+    pub fn query(&self, addr: u64) -> Option<MemQuery> {
+        let region = self.region(addr)?;
+        let index = ((addr - region.base) / GUEST_PAGE) as usize;
+        let page = region.pages.get(index)?;
+        let committed = page.committed;
+        let prot = page.prot;
+        let mut start = index;
+        while start > 0 {
+            let prev = &region.pages[start - 1];
+            if prev.committed != committed || (committed && prev.prot != prot) {
+                break;
+            }
+            start -= 1;
+        }
+        let mut end = index + 1;
+        while end < region.pages.len() {
+            let next = &region.pages[end];
+            if next.committed != committed || (committed && next.prot != prot) {
+                break;
+            }
+            end += 1;
+        }
+        let alloc_prot = region.pages.iter().find(|page| page.committed).map(|page| page.prot);
+        Some(MemQuery {
+            base: region.base + start as u64 * GUEST_PAGE,
+            alloc_base: region.base,
+            alloc_prot,
+            region_size: (end - start) as u64 * GUEST_PAGE,
+            committed,
+            prot,
+        })
+    }
+
     fn region_mut(&mut self, addr: u64) -> Result<&mut Region, String> {
         self.regions
             .iter_mut()
@@ -176,5 +222,21 @@ mod tests {
         map.free(base).unwrap();
         assert!(map.free(base).is_err());
         assert!(map.protect(base, GUEST_PAGE, Prot::rw()).is_err());
+    }
+
+    #[test]
+    fn query_splits_committed_pages_from_the_reservation() {
+        let mut map = VirtMap::new();
+        let base = map.alloc(100, true, Prot::rw()).unwrap();
+        let committed = map.query(base).unwrap();
+        assert!(committed.committed);
+        assert_eq!(committed.base, base);
+        assert_eq!(committed.alloc_base, base);
+        assert_eq!(committed.region_size, GUEST_PAGE);
+        assert_eq!(committed.alloc_prot, Some(Prot::rw()));
+        let reserved = map.query(base + GUEST_PAGE).unwrap();
+        assert!(!reserved.committed);
+        assert_eq!(reserved.region_size, ALLOC_GRANULARITY - GUEST_PAGE);
+        assert!(map.query(base + ALLOC_GRANULARITY).is_none());
     }
 }

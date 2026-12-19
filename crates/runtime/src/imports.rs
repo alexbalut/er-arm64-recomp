@@ -3,9 +3,10 @@
 //! The table is built from the PE import directories. Implemented names call
 //! host code: last-error, timing, the process heap, TLS, critical sections,
 //! virtual memory, command line and startup info, narrow/wide conversion,
-//! a USER32 window and a short message loop, one read-only file, a directory
+//! a USER32 window and a short message loop, one open file, a directory
 //! walk, the process current directory, process and thread ids, events,
-//! process environment strings, process and thread pseudo-handles, module
+//! process environment strings, process and thread pseudo-handles, local
+//! time and file-time conversion, VirtualQuery, module
 //! lookup, and the offline Steam exports. Everything else is logged and
 //! returns 0. Guest bytes are not executed.
 
@@ -52,7 +53,17 @@ const ENV_CAP: usize = 16;
 const ENV_NAME_MAX: usize = 63;
 const ENV_VALUE_MAX: usize = 191;
 const GENERIC_READ: u64 = 0x8000_0000;
+const GENERIC_WRITE: u64 = 0x4000_0000;
 const OPEN_EXISTING: u64 = 3;
+const CREATE_ALWAYS: u64 = 2;
+const FILE_ATTRIBUTE_DATA_CB: u64 = 36;
+const FILE_TYPE_DISK: u64 = 1;
+const TEMP_PATH: &str = "\\Temp\\";
+const MEM_FREE: u32 = 0x10000;
+const MEM_PRIVATE: u32 = 0x20000;
+const MEM_IMAGE: u32 = 0x0100_0000;
+const PAGE_EXECUTE_READ: u32 = 0x20;
+const MBI_CB: u64 = 48;
 const INVALID_HANDLE: u64 = u64::MAX;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
@@ -83,7 +94,7 @@ pub const HEAP_BASE: u64 = 0x0000_0003_0000_0000;
 pub const CLASS_ATOM: u64 = 0xC001;
 /// `CreateWindowExW` handle returned after the AppKit window has been shown.
 pub const HWND_GUEST: u64 = 0x0000_0001_0000_0030;
-/// `CreateFileW` handle for the one open read-only file.
+/// `CreateFileW` handle for the one open file.
 pub const FILE_HANDLE: u64 = 0x0000_0001_0000_0040;
 /// `FindFirstFileW` handle for the one live directory search.
 pub const FIND_HANDLE: u64 = 0x0000_0001_0000_0050;
@@ -286,6 +297,54 @@ pub const ENV_NAMES: &[&str] = &[
 /// KERNEL32 names imported by [`guest_program_pseudo`], in call order.
 pub const PSEUDO_NAMES: &[&str] = &["GetCurrentProcess", "GetCurrentThread"];
 
+/// IAT base of [`guest_program_write`].
+pub const WRITE_IAT: u32 = 0x2060;
+/// IAT base of [`guest_program_time`].
+pub const TIME_IAT: u32 = 0x2048;
+/// IAT base of [`guest_program_query`].
+pub const QUERY_IAT: u32 = 0x2038;
+
+/// KERNEL32 names imported by [`guest_program_write`], in call order.
+pub const WRITE_NAMES: &[&str] = &[
+    "GetTempPathW",
+    "GetFileAttributesExW",
+    "CreateFileW",
+    "WriteFile",
+    "GetFileType",
+    "CloseHandle",
+];
+/// KERNEL32 names imported by [`guest_program_time`], in call order.
+pub const TIME_NAMES: &[&str] = &["GetLocalTime", "FileTimeToSystemTime", "SystemTimeToFileTime"];
+/// KERNEL32 name imported by [`guest_program_query`].
+pub const QUERY_NAMES: &[&str] = &["VirtualQuery"];
+
+/// `.rdata` UTF-16 `guest.txt` in [`guest_program_write`].
+pub const WRITE_GUEST_RVA: u32 = 0x2300;
+/// `.rdata` UTF-16 `out.txt`.
+pub const WRITE_OUT_RVA: u32 = 0x2320;
+/// `.rdata` bytes written by `WriteFile`.
+pub const WRITE_BYTES_RVA: u32 = 0x2340;
+/// `.data` buffer filled by `GetTempPathW`.
+pub const WRITE_TEMP_RVA: u32 = 0x3000;
+/// `.data` `WIN32_FILE_ATTRIBUTE_DATA`.
+pub const WRITE_ATTR_RVA: u32 = 0x3100;
+/// `.data` dword written by `WriteFile`.
+pub const WRITE_COUNT_RVA: u32 = 0x3140;
+
+/// `.data` `SYSTEMTIME` filled by `GetLocalTime`.
+pub const TIME_LOCAL_RVA: u32 = 0x3000;
+/// `.data` `SYSTEMTIME` filled by `FileTimeToSystemTime`.
+pub const TIME_SYS_RVA: u32 = 0x3020;
+/// `.data` planted `FILETIME` of the Unix epoch.
+pub const TIME_FILE_RVA: u32 = 0x3040;
+/// `.data` `FILETIME` filled by `SystemTimeToFileTime`.
+pub const TIME_OUT_RVA: u32 = 0x3050;
+
+/// `.data` byte queried by [`guest_program_query`].
+pub const QUERY_BYTE_RVA: u32 = 0x3000;
+/// `.data` `MEMORY_BASIC_INFORMATION`.
+pub const QUERY_MBI_RVA: u32 = 0x3100;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -392,6 +451,14 @@ enum HostFn {
     FreeEnvironmentStringsW,
     GetCurrentProcess,
     GetCurrentThread,
+    WriteFile,
+    GetFileAttributesExW,
+    GetFileType,
+    GetTempPathW,
+    GetLocalTime,
+    FileTimeToSystemTime,
+    SystemTimeToFileTime,
+    VirtualQuery,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -424,6 +491,8 @@ struct HeapBlock {
 struct OpenFile {
     bytes: Vec<u8>,
     pos: usize,
+    writable: bool,
+    path: PathBuf,
 }
 
 struct FindCursor {
@@ -569,6 +638,14 @@ impl ThunkTable {
                 HostFn::FreeEnvironmentStringsW => Action::FreeEnvironmentStringsW,
                 HostFn::GetCurrentProcess => Action::GetCurrentProcess,
                 HostFn::GetCurrentThread => Action::GetCurrentThread,
+                HostFn::WriteFile => Action::WriteFile,
+                HostFn::GetFileAttributesExW => Action::GetFileAttributesExW,
+                HostFn::GetFileType => Action::GetFileType,
+                HostFn::GetTempPathW => Action::GetTempPathW,
+                HostFn::GetLocalTime => Action::GetLocalTime,
+                HostFn::FileTimeToSystemTime => Action::FileTimeToSystemTime,
+                HostFn::SystemTimeToFileTime => Action::SystemTimeToFileTime,
+                HostFn::VirtualQuery => Action::VirtualQuery,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -672,6 +749,14 @@ impl ThunkTable {
             Action::FreeEnvironmentStringsW => self.env_free(mem_base, args.rcx),
             Action::GetCurrentProcess => CURRENT_PROCESS,
             Action::GetCurrentThread => CURRENT_THREAD,
+            Action::WriteFile => self.write_file(args, mem_base, mem),
+            Action::GetFileAttributesExW => self.file_attributes_ex(args, mem_base, mem),
+            Action::GetFileType => self.file_type(args.rcx),
+            Action::GetTempPathW => temp_path(args, mem_base, mem),
+            Action::GetLocalTime => local_time(mem_base, mem, args.rcx),
+            Action::FileTimeToSystemTime => file_time_to_system(args, mem_base, mem),
+            Action::SystemTimeToFileTime => system_to_file_time(args, mem_base, mem),
+            Action::VirtualQuery => self.virtual_query(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -864,6 +949,30 @@ impl ThunkTable {
                 ),
                 HostFn::GetCurrentProcess => out.push_str("      g->gpr[0] = ~0ull;\n"),
                 HostFn::GetCurrentThread => out.push_str("      g->gpr[0] = ~0ull - 1ull;\n"),
+                HostFn::WriteFile => out.push_str(
+                    "      g->gpr[0] = host_write_file(g, g->gpr[1], g->gpr[2], g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetFileAttributesExW => out.push_str(
+                    "      g->gpr[0] = host_file_attributes_ex(g, g->gpr[1], g->gpr[2], g->gpr[8]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetFileType => out.push_str(
+                    "      g->gpr[0] = host_file_type(g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetTempPathW => out.push_str(
+                    "      g->gpr[0] = host_temp_path(g, (uint32_t)g->gpr[1], g->gpr[2]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetLocalTime => out.push_str(
+                    "      g->gpr[0] = host_local_time(g, g->gpr[1]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::FileTimeToSystemTime => out.push_str(
+                    "      g->gpr[0] = host_file_to_system(g, g->gpr[1], g->gpr[2]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::SystemTimeToFileTime => out.push_str(
+                    "      g->gpr[0] = host_system_to_file(g, g->gpr[1], g->gpr[2]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::VirtualQuery => out.push_str(
+                    "      g->gpr[0] = host_virtual_query(g, g->gpr[1], g->gpr[2], g->gpr[8]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
                 )),
@@ -1076,7 +1185,9 @@ impl ThunkTable {
     }
 
     fn create_file(&mut self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
-        if (args.rdx & GENERIC_READ) == 0 {
+        let readable = (args.rdx & GENERIC_READ) != 0;
+        let writable = (args.rdx & GENERIC_WRITE) != 0;
+        if !readable && !writable {
             teb::set_last_error(ERROR_ACCESS_DENIED);
             return INVALID_HANDLE;
         }
@@ -1084,8 +1195,12 @@ impl ThunkTable {
             teb::set_last_error(ERROR_INVALID_PARAMETER);
             return INVALID_HANDLE;
         };
-        if disposition != OPEN_EXISTING {
+        if disposition != OPEN_EXISTING && disposition != CREATE_ALWAYS {
             teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return INVALID_HANDLE;
+        }
+        if disposition == CREATE_ALWAYS && !writable {
+            teb::set_last_error(ERROR_ACCESS_DENIED);
             return INVALID_HANDLE;
         }
         if self.open_file.is_some() {
@@ -1100,17 +1215,192 @@ impl ThunkTable {
             teb::set_last_error(ERROR_INVALID_PARAMETER);
             return INVALID_HANDLE;
         };
-        match crate::files::read_under(&root, &path) {
-            Ok(mut bytes) => {
-                bytes.truncate(FILE_READ_CAP);
-                self.open_file = Some(OpenFile { bytes, pos: 0 });
-                FILE_HANDLE
-            }
+        if disposition == CREATE_ALWAYS {
+            return match crate::files::write_under(&root, &path, &[]) {
+                Ok(full) => {
+                    self.open_file = Some(OpenFile { bytes: Vec::new(), pos: 0, writable: true, path: full });
+                    FILE_HANDLE
+                }
+                Err(err) => {
+                    teb::set_last_error(io_error(&err));
+                    INVALID_HANDLE
+                }
+            };
+        }
+        match crate::files::path_under(&root, &path) {
+            Ok(full) => match std::fs::read(&full) {
+                Ok(mut bytes) => {
+                    bytes.truncate(FILE_READ_CAP);
+                    self.open_file = Some(OpenFile { bytes, pos: 0, writable, path: full });
+                    FILE_HANDLE
+                }
+                Err(err) => {
+                    teb::set_last_error(io_error(&err));
+                    INVALID_HANDLE
+                }
+            },
             Err(err) => {
                 teb::set_last_error(io_error(&err));
                 INVALID_HANDLE
             }
         }
+    }
+
+    fn write_file(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if self.open_file.is_none() || args.rcx != FILE_HANDLE {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if !self.open_file.as_ref().expect("open file").writable {
+            teb::set_last_error(ERROR_ACCESS_DENIED);
+            return 0;
+        }
+        let Some(overlapped) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if overlapped != 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let count = usize::try_from(args.r8).unwrap_or(usize::MAX);
+        let file = self.open_file.as_mut().expect("open file");
+        let Some(end) = file.pos.checked_add(count) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if end > FILE_READ_CAP {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if count > 0 {
+            let Some(off) = guest_off(mem_base, mem.len(), args.rdx, count as u64) else {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            if file.bytes.len() < end {
+                file.bytes.resize(end, 0);
+            }
+            file.bytes[file.pos..end].copy_from_slice(&mem[off..off + count]);
+        }
+        file.pos = end;
+        let path = file.path.clone();
+        let bytes = file.bytes.clone();
+        if std::fs::write(&path, &bytes).is_err() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if write_u32(mem_base, mem, args.r9, count as u32).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        1
+    }
+
+    fn file_attributes_ex(&self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if args.rdx != 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if !zero_guest(mem_base, mem, args.r8, FILE_ATTRIBUTE_DATA_CB) {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let Some(root) = self.file_root.as_deref() else {
+            teb::set_last_error(ERROR_PATH_NOT_FOUND);
+            return 0;
+        };
+        let Some(path) = read_wstr(mem_base, mem, args.rcx) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let full = match crate::files::path_under(root, &path) {
+            Ok(full) => full,
+            Err(err) => {
+                teb::set_last_error(if err.kind() == io::ErrorKind::NotFound {
+                    ERROR_FILE_NOT_FOUND
+                } else {
+                    io_error(&err)
+                });
+                return 0;
+            }
+        };
+        let meta = match std::fs::metadata(&full) {
+            Ok(meta) => meta,
+            Err(err) => {
+                teb::set_last_error(if err.kind() == io::ErrorKind::NotFound {
+                    ERROR_FILE_NOT_FOUND
+                } else {
+                    io_error(&err)
+                });
+                return 0;
+            }
+        };
+        let directory = meta.is_dir();
+        let attr = if directory { 0x10u32 } else { 0x20 };
+        let size = if directory { 0 } else { meta.len() };
+        if write_u32(mem_base, mem, args.r8, attr).is_none()
+            || write_u32(mem_base, mem, args.r8 + 28, (size >> 32) as u32).is_none()
+            || write_u32(mem_base, mem, args.r8 + 32, size as u32).is_none()
+        {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        1
+    }
+
+    fn file_type(&self, handle: u64) -> u64 {
+        if self.open_file.is_some() && handle == FILE_HANDLE {
+            return FILE_TYPE_DISK;
+        }
+        teb::set_last_error(ERROR_INVALID_HANDLE);
+        0
+    }
+
+    fn virtual_query(&self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if args.r8 < MBI_CB || !zero_guest(mem_base, mem, args.rdx, MBI_CB) {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let info = if let Some(found) = self.vm.query(args.rcx) {
+            let protect = if found.committed { page_from_prot(found.prot) } else { 0 };
+            let alloc_protect = found.alloc_prot.map(page_from_prot).unwrap_or(0);
+            let state = if found.committed { MEM_COMMIT as u32 } else { MEM_RESERVE as u32 };
+            Mbi {
+                base: found.base,
+                alloc_base: found.alloc_base,
+                alloc_protect,
+                region_size: found.region_size,
+                state,
+                protect,
+                kind: MEM_PRIVATE,
+            }
+        } else if args.rcx >= mem_base && args.rcx < mem_base + mem.len() as u64 {
+            Mbi {
+                base: mem_base,
+                alloc_base: mem_base,
+                alloc_protect: PAGE_EXECUTE_READ,
+                region_size: mem.len() as u64,
+                state: MEM_COMMIT as u32,
+                protect: PAGE_EXECUTE_READ,
+                kind: MEM_IMAGE,
+            }
+        } else {
+            Mbi {
+                base: args.rcx & !0xFFFF,
+                alloc_base: 0,
+                alloc_protect: 0,
+                region_size: 0x10000,
+                state: MEM_FREE,
+                protect: 0,
+                kind: 0,
+            }
+        };
+        if !write_mbi(mem_base, mem, args.rdx, &info) {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        MBI_CB
     }
 
     fn read_file(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
@@ -1623,6 +1913,14 @@ enum Action {
     FreeEnvironmentStringsW,
     GetCurrentProcess,
     GetCurrentThread,
+    WriteFile,
+    GetFileAttributesExW,
+    GetFileType,
+    GetTempPathW,
+    GetLocalTime,
+    FileTimeToSystemTime,
+    SystemTimeToFileTime,
+    VirtualQuery,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1737,7 +2035,7 @@ static int host_stem_is_w(Guest* g, uint64_t va, const char* stem) {
 "#,
     );
     out.push_str(&format!(
-        "struct HostVm {{ uint64_t base; uint64_t reserve; uint32_t prot; int live; }};\nstatic HostVm host_vm[32];\nstatic int host_vm_n;\nstatic uint64_t host_vm_next = {}ull;\nstatic uint64_t host_tls_value[64];\nstatic unsigned char host_tls_used[64];\nstatic int host_class_ready;\nstatic int host_window_visible;\nstatic uint32_t host_io_error;\nstatic int host_file_open;\nstatic int host_file_len;\nstatic int host_file_pos;\nstatic unsigned char host_file_bytes[4096];\n",
+        "struct HostVm {{ uint64_t base; uint64_t reserve; uint32_t prot; int live; }};\nstatic HostVm host_vm[32];\nstatic int host_vm_n;\nstatic uint64_t host_vm_next = {}ull;\nstatic uint64_t host_tls_value[64];\nstatic unsigned char host_tls_used[64];\nstatic int host_class_ready;\nstatic int host_window_visible;\nstatic uint32_t host_io_error;\nstatic int host_file_open;\nstatic int host_file_writable;\nstatic int host_file_len;\nstatic int host_file_pos;\nstatic unsigned char host_file_bytes[4096];\nstatic char host_file_full[1024];\n",
         memory::VM_BASE
     ));
     match file_root {
@@ -1954,19 +2252,35 @@ static int host_join_root(char* full, int cap, const char* name) {{
 }}
 static uint64_t host_create_file(Guest* g, uint64_t access, uint64_t path, uint64_t disposition) {{
   host_io_error = 0;
-  if ((access & {generic_read}ull) == 0) {{ host_io_error = {denied}; return ~0ull; }}
-  if (disposition != {open_existing}ull) {{ host_io_error = {bad}; return ~0ull; }}
+  int can_read = (access & {generic_read}ull) != 0;
+  int can_write = (access & {generic_write}ull) != 0;
+  if (!can_read && !can_write) {{ host_io_error = {denied}; return ~0ull; }}
+  if (disposition != {open_existing}ull && disposition != {create_always}ull) {{ host_io_error = {bad}; return ~0ull; }}
+  if (disposition == {create_always}ull && !can_write) {{ host_io_error = {denied}; return ~0ull; }}
   if (!host_file_root_set) {{ host_io_error = {missing_path}; return ~0ull; }}
   if (host_file_open) {{ host_io_error = {bad}; return ~0ull; }}
   char name[260];
   char full[1024];
   if (!host_simple_name(g, path, name, 260) || !host_join_root(full, 1024, name)) {{ host_io_error = {bad}; return ~0ull; }}
+  if (disposition == {create_always}ull) {{
+    FILE* created = fopen(full, "wb");
+    if (!created) {{ host_io_error = {bad}; return ~0ull; }}
+    fclose(created);
+    host_file_len = 0;
+    host_file_pos = 0;
+    host_file_writable = 1;
+    snprintf(host_file_full, 1024, "%s", full);
+    host_file_open = 1;
+    return {file_handle}ull;
+  }}
   FILE* f = fopen(full, "rb");
   if (!f) {{ host_io_error = {not_found}; return ~0ull; }}
   size_t n = fread(host_file_bytes, 1, 4096, f);
   fclose(f);
   host_file_len = (int)n;
   host_file_pos = 0;
+  host_file_writable = can_write;
+  snprintf(host_file_full, 1024, "%s", full);
   host_file_open = 1;
   return {file_handle}ull;
 }}
@@ -1982,6 +2296,32 @@ static uint64_t host_read_file(Guest* g, uint64_t handle, uint64_t dst, uint64_t
   }}
   if (!host_write_u32(g, read_ptr, (uint32_t)n)) {{ host_io_error = {bad}; return 0; }}
   host_file_pos += (int)n;
+  return 1;
+}}
+static uint64_t host_write_file(Guest* g, uint64_t handle, uint64_t src, uint64_t count, uint64_t written) {{
+  host_io_error = 0;
+  if (!host_file_open || handle != {file_handle}ull) {{ host_io_error = {bad_handle}; return 0; }}
+  if (!host_file_writable) {{ host_io_error = {denied}; return 0; }}
+  uint64_t overlapped = 1;
+  if (!host_read_u64(g, g->gpr[4] + 0x20ull, &overlapped) || overlapped != 0) {{ host_io_error = {bad}; return 0; }}
+  if (host_file_pos < 0 || host_file_pos > 4096 || count > (uint64_t)(4096 - host_file_pos)) {{ host_io_error = {bad}; return 0; }}
+  if (count > 0) {{
+    uint64_t off;
+    if (!host_range(g, src, count, &off)) {{ host_io_error = {bad}; return 0; }}
+    memcpy(host_file_bytes + host_file_pos, g->mem + off, (size_t)count);
+  }}
+  int end = host_file_pos + (int)count;
+  if (end > host_file_len) host_file_len = end;
+  host_file_pos = end;
+  FILE* f = fopen(host_file_full, "wb");
+  if (!f) {{ host_io_error = {bad}; return 0; }}
+  if (host_file_len > 0 && fwrite(host_file_bytes, 1, (size_t)host_file_len, f) != (size_t)host_file_len) {{
+    fclose(f);
+    host_io_error = {bad};
+    return 0;
+  }}
+  fclose(f);
+  if (!host_write_u32(g, written, (uint32_t)count)) {{ host_io_error = {bad}; return 0; }}
   return 1;
 }}
 static uint64_t host_close_handle(uint64_t handle) {{
@@ -2024,7 +2364,9 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
         heap_handle = HEAP_HANDLE,
         mem_release = MEM_RELEASE,
         generic_read = GENERIC_READ,
+        generic_write = GENERIC_WRITE,
         open_existing = OPEN_EXISTING,
+        create_always = CREATE_ALWAYS,
         denied = ERROR_ACCESS_DENIED,
         bad = ERROR_INVALID_PARAMETER,
         missing_path = ERROR_PATH_NOT_FOUND,
@@ -2037,6 +2379,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     ));
     out.push_str(&emit_walk_support());
     out.push_str(&emit_sync_support());
+    out.push_str(&emit_extra_support());
     out
 }
 
@@ -2480,6 +2823,200 @@ static uint64_t host_env_free(Guest* g, uint64_t block) {{
     )
 }
 
+fn emit_extra_support() -> String {
+    format!(
+        r#"static int host_read_u16(Guest* g, uint64_t va, uint16_t* outv) {{
+  uint64_t off;
+  if (!host_range(g, va, 2, &off)) return 0;
+  memcpy(outv, g->mem + off, 2);
+  return 1;
+}}
+static uint64_t host_file_type(uint64_t handle) {{
+  host_io_error = 0;
+  if (host_file_open && handle == {file_handle}ull) return 1;
+  host_io_error = {bad_handle};
+  return 0;
+}}
+static uint64_t host_temp_path(Guest* g, uint32_t nsize, uint64_t buf) {{
+  host_io_error = 0;
+  const char* text = "\\Temp\\";
+  uint32_t need = 7;
+  if (nsize < need) {{ host_io_error = {short_buf}; return need; }}
+  for (uint32_t i = 0; i < need; i++) {{
+    uint16_t unit = (i + 1u == need) ? 0 : (uint16_t)(unsigned char)text[i];
+    if (!host_write_u16(g, buf + (uint64_t)i * 2ull, unit)) {{ host_io_error = {bad}; return 0; }}
+  }}
+  return 6;
+}}
+static uint64_t host_file_attributes_ex(Guest* g, uint64_t path, uint64_t level, uint64_t buf) {{
+  host_io_error = 0;
+  if (level != 0) {{ host_io_error = {bad}; return 0; }}
+  if (!host_zero(g, buf, 36)) {{ host_io_error = {bad}; return 0; }}
+  if (!host_file_root_set) {{ host_io_error = {missing_path}; return 0; }}
+  char name[260];
+  char full[1024];
+  if (!host_simple_name(g, path, name, 260) || !host_join_root(full, 1024, name)) {{ host_io_error = {bad}; return 0; }}
+  struct stat st;
+  if (stat(full, &st) != 0) {{ host_io_error = {not_found}; return 0; }}
+  uint32_t attr = S_ISDIR(st.st_mode) ? 0x10u : 0x20u;
+  uint64_t size = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
+  if (!host_write_u32(g, buf, attr) || !host_write_u32(g, buf + 28, (uint32_t)(size >> 32)) || !host_write_u32(g, buf + 32, (uint32_t)size)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  return 1;
+}}
+static void host_civil_from_days(int64_t z, int* y, unsigned* m, unsigned* d) {{
+  z += 719468;
+  int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+  unsigned doe = (unsigned)(z - era * 146097);
+  unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  int yy = (int)yoe + (int)era * 400;
+  unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  unsigned mp = (5 * doy + 2) / 153;
+  unsigned dd = doy - (153 * mp + 2) / 5 + 1;
+  unsigned mm = mp < 10 ? mp + 3 : mp - 9;
+  *y = yy + (mm <= 2);
+  *m = mm;
+  *d = dd;
+}}
+static int64_t host_days_from_civil(int y, unsigned m, unsigned d) {{
+  y -= m <= 2;
+  int era = (y >= 0 ? y : y - 399) / 400;
+  unsigned yoe = (unsigned)(y - era * 400);
+  unsigned shifted = m > 2 ? m - 3 : m + 9;
+  unsigned doy = (153 * shifted + 2) / 5 + d - 1;
+  unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return (int64_t)era * 146097 + (int64_t)doe - 719468;
+}}
+static int host_write_system(Guest* g, uint64_t va, const uint16_t* fields) {{
+  if (!host_zero(g, va, 16)) return 0;
+  for (int i = 0; i < 8; i++) {{
+    if (!host_write_u16(g, va + (uint64_t)i * 2ull, fields[i])) return 0;
+  }}
+  return 1;
+}}
+static uint64_t host_local_time(Guest* g, uint64_t buf) {{
+  host_io_error = 0;
+  time_t now = time(0);
+  struct tm parts;
+  if (now == (time_t)-1 || gmtime_r(&now, &parts) == 0) {{ host_io_error = {bad}; return 0; }}
+  uint16_t fields[8];
+  fields[0] = (uint16_t)(parts.tm_year + 1900);
+  fields[1] = (uint16_t)(parts.tm_mon + 1);
+  fields[2] = (uint16_t)parts.tm_wday;
+  fields[3] = (uint16_t)parts.tm_mday;
+  fields[4] = (uint16_t)parts.tm_hour;
+  fields[5] = (uint16_t)parts.tm_min;
+  fields[6] = (uint16_t)parts.tm_sec;
+  fields[7] = 0;
+  if (!host_write_system(g, buf, fields)) {{ host_io_error = {bad}; return 0; }}
+  return 0;
+}}
+static int host_ticks_to_fields(uint64_t ticks, uint16_t* fields) {{
+  const uint64_t day = 864000000000ull;
+  if (ticks / day > 20000000ull) return 0;
+  int64_t unix_days = (int64_t)(ticks / day) - 134774;
+  int y;
+  unsigned m, d;
+  host_civil_from_days(unix_days, &y, &m, &d);
+  if (y < 1601 || y > 30827) return 0;
+  uint64_t rem = ticks % day;
+  fields[0] = (uint16_t)y;
+  fields[1] = (uint16_t)m;
+  int64_t dow = unix_days + 4;
+  int wd = (int)(dow % 7);
+  if (wd < 0) wd += 7;
+  fields[2] = (uint16_t)wd;
+  fields[3] = (uint16_t)d;
+  fields[4] = (uint16_t)(rem / 36000000000ull);
+  rem %= 36000000000ull;
+  fields[5] = (uint16_t)(rem / 600000000ull);
+  rem %= 600000000ull;
+  fields[6] = (uint16_t)(rem / 10000000ull);
+  fields[7] = (uint16_t)((rem % 10000000ull) / 10000ull);
+  return 1;
+}}
+static uint64_t host_file_to_system(Guest* g, uint64_t src, uint64_t dst) {{
+  host_io_error = 0;
+  uint64_t ticks = 0;
+  uint16_t fields[8];
+  if (!host_read_u64(g, src, &ticks) || !host_ticks_to_fields(ticks, fields) || !host_write_system(g, dst, fields)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  return 1;
+}}
+static uint64_t host_system_to_file(Guest* g, uint64_t src, uint64_t dst) {{
+  host_io_error = 0;
+  uint16_t fields[8];
+  for (int i = 0; i < 8; i++) {{
+    if (!host_read_u16(g, src + (uint64_t)i * 2ull, &fields[i])) {{ host_io_error = {bad}; return 0; }}
+  }}
+  if (fields[0] < 1601 || fields[0] > 30827 || fields[1] < 1 || fields[1] > 12 || fields[3] == 0) {{ host_io_error = {bad}; return 0; }}
+  if (fields[4] > 23 || fields[5] > 59 || fields[6] > 59 || fields[7] > 999) {{ host_io_error = {bad}; return 0; }}
+  int64_t unix_days = host_days_from_civil((int)fields[0], fields[1], fields[3]);
+  int y;
+  unsigned m, d;
+  host_civil_from_days(unix_days, &y, &m, &d);
+  if (y != (int)fields[0] || m != fields[1] || d != fields[3]) {{ host_io_error = {bad}; return 0; }}
+  int64_t days = unix_days + 134774;
+  if (days < 0) {{ host_io_error = {bad}; return 0; }}
+  uint64_t ticks = (uint64_t)days * 864000000000ull;
+  ticks += (uint64_t)fields[4] * 36000000000ull;
+  ticks += (uint64_t)fields[5] * 600000000ull;
+  ticks += (uint64_t)fields[6] * 10000000ull;
+  ticks += (uint64_t)fields[7] * 10000ull;
+  if (!host_write_u64(g, dst, ticks)) {{ host_io_error = {bad}; return 0; }}
+  return 1;
+}}
+static uint64_t host_virtual_query(Guest* g, uint64_t addr, uint64_t buf, uint64_t len) {{
+  host_io_error = 0;
+  if (len < 48 || !host_zero(g, buf, 48)) {{ host_io_error = {bad}; return 0; }}
+  uint64_t base = 0, alloc = 0, region = 0x10000;
+  uint32_t alloc_prot = 0, state = 0x10000u, protect = 0, kind = 0;
+  int found = 0;
+  for (int i = 0; i < host_vm_n; i++) {{
+    if (!host_vm[i].live) continue;
+    if (addr >= host_vm[i].base && addr < host_vm[i].base + host_vm[i].reserve) {{
+      base = alloc = host_vm[i].base;
+      region = host_vm[i].reserve;
+      alloc_prot = protect = host_vm[i].prot;
+      state = 0x1000u;
+      kind = 0x20000u;
+      found = 1;
+      break;
+    }}
+  }}
+  if (!found && addr >= g->mem_base && addr < g->mem_base + g->mem_size) {{
+    base = alloc = g->mem_base;
+    region = g->mem_size;
+    alloc_prot = protect = 0x20u;
+    state = 0x1000u;
+    kind = 0x1000000u;
+    found = 1;
+  }}
+  if (!found) base = addr & ~0xffffull;
+  if (!host_write_u64(g, buf, base) || !host_write_u64(g, buf + 8, alloc) || !host_write_u32(g, buf + 16, alloc_prot)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  if (!host_write_u64(g, buf + 24, region) || !host_write_u32(g, buf + 32, state) || !host_write_u32(g, buf + 36, protect) || !host_write_u32(g, buf + 40, kind)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  return 48;
+}}
+"#,
+        file_handle = FILE_HANDLE,
+        bad_handle = ERROR_INVALID_HANDLE,
+        short_buf = ERROR_INSUFFICIENT_BUFFER,
+        bad = ERROR_INVALID_PARAMETER,
+        missing_path = ERROR_PATH_NOT_FOUND,
+        not_found = ERROR_FILE_NOT_FOUND,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -2550,6 +3087,14 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "FreeEnvironmentStringsW") => HostFn::FreeEnvironmentStringsW,
         ("kernel32" | "kernelbase", "GetCurrentProcess") => HostFn::GetCurrentProcess,
         ("kernel32" | "kernelbase", "GetCurrentThread") => HostFn::GetCurrentThread,
+        ("kernel32" | "kernelbase", "WriteFile") => HostFn::WriteFile,
+        ("kernel32" | "kernelbase", "GetFileAttributesExW") => HostFn::GetFileAttributesExW,
+        ("kernel32" | "kernelbase", "GetFileType") => HostFn::GetFileType,
+        ("kernel32" | "kernelbase", "GetTempPathW") => HostFn::GetTempPathW,
+        ("kernel32" | "kernelbase", "GetLocalTime") => HostFn::GetLocalTime,
+        ("kernel32" | "kernelbase", "FileTimeToSystemTime") => HostFn::FileTimeToSystemTime,
+        ("kernel32" | "kernelbase", "SystemTimeToFileTime") => HostFn::SystemTimeToFileTime,
+        ("kernel32" | "kernelbase", "VirtualQuery") => HostFn::VirtualQuery,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -2920,6 +3465,119 @@ fn system_time(mem_base: u64, mem: &mut [u8], va: u64) -> u64 {
         teb::set_last_error(ERROR_INVALID_PARAMETER);
     }
     0
+}
+
+fn temp_path(args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+    match write_counted_wide(mem_base, mem, args.rdx, args.rcx, TEMP_PATH) {
+        WideWrite::Ok(n) => n,
+        WideWrite::Short(n) => {
+            teb::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            n
+        }
+        WideWrite::Bad => {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            0
+        }
+    }
+}
+
+fn local_time(mem_base: u64, mem: &mut [u8], va: u64) -> u64 {
+    let Some(fields) = clock::local_system_time() else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if !write_system_time(mem_base, mem, va, &fields) {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+    }
+    0
+}
+
+fn file_time_to_system(args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+    let Some(ticks) = read_u64(mem_base, mem, args.rcx) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(fields) = clock::file_time_to_system_time(ticks) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if !write_system_time(mem_base, mem, args.rdx, &fields) {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+fn system_to_file_time(args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+    let Some(fields) = read_system_time(mem_base, mem, args.rcx) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(ticks) = clock::system_time_to_file_time(&fields) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if write_u64(mem_base, mem, args.rdx, ticks).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+fn write_system_time(mem_base: u64, mem: &mut [u8], va: u64, fields: &clock::SystemTimeFields) -> bool {
+    if !zero_guest(mem_base, mem, va, 16) {
+        return false;
+    }
+    let words = [
+        fields.year,
+        fields.month,
+        fields.day_of_week,
+        fields.day,
+        fields.hour,
+        fields.minute,
+        fields.second,
+        fields.milliseconds,
+    ];
+    words.iter().enumerate().all(|(index, word)| write_u16(mem_base, mem, va + index as u64 * 2, *word).is_some())
+}
+
+fn read_system_time(mem_base: u64, mem: &[u8], va: u64) -> Option<clock::SystemTimeFields> {
+    let word = |off| read_u16(mem_base, mem, va + off);
+    Some(clock::SystemTimeFields {
+        year: word(0)?,
+        month: word(2)?,
+        day_of_week: word(4)?,
+        day: word(6)?,
+        hour: word(8)?,
+        minute: word(10)?,
+        second: word(12)?,
+        milliseconds: word(14)?,
+    })
+}
+
+fn read_u16(mem_base: u64, mem: &[u8], va: u64) -> Option<u16> {
+    let off = guest_off(mem_base, mem.len(), va, 2)?;
+    Some(u16::from_le_bytes(mem[off..off + 2].try_into().ok()?))
+}
+
+struct Mbi {
+    base: u64,
+    alloc_base: u64,
+    alloc_protect: u32,
+    region_size: u64,
+    state: u32,
+    protect: u32,
+    kind: u32,
+}
+
+fn write_mbi(mem_base: u64, mem: &mut [u8], va: u64, info: &Mbi) -> bool {
+    write_u64(mem_base, mem, va, info.base).is_some()
+        && write_u64(mem_base, mem, va + 8, info.alloc_base).is_some()
+        && write_u32(mem_base, mem, va + 16, info.alloc_protect).is_some()
+        && write_u64(mem_base, mem, va + 24, info.region_size).is_some()
+        && write_u32(mem_base, mem, va + 32, info.state).is_some()
+        && write_u32(mem_base, mem, va + 36, info.protect).is_some()
+        && write_u32(mem_base, mem, va + 40, info.kind).is_some()
 }
 
 fn write_find_data(mem_base: u64, mem: &mut [u8], va: u64, entry: &crate::files::ListedFile) -> bool {
@@ -4106,6 +4764,152 @@ fn pseudo_code() -> Vec<u8> {
     a.cmp_rax_i8(0xFE, &mut fail);
     a.call_iat(PSEUDO_IAT + 8);
     a.cmp_rax_i8(0xFE, &mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that writes `out.txt` and reads a temp path and file attributes.
+/// This is not a game binary.
+pub fn guest_program_write() -> Vec<u8> {
+    let guest = utf16_z("guest.txt");
+    let out_name = utf16_z("out.txt");
+    build_guest(
+        "KERNEL32.dll",
+        WRITE_NAMES,
+        &write_code(),
+        &[
+            (WRITE_GUEST_RVA, guest.as_slice()),
+            (WRITE_OUT_RVA, out_name.as_slice()),
+            (WRITE_BYTES_RVA, b"Yo"),
+        ],
+        &[],
+    )
+}
+
+fn write_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| WRITE_IAT + index * 8;
+
+    a.mov_imm32(false, 1, 32);
+    a.lea(0x15, WRITE_TEMP_RVA);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(6, &mut fail);
+    a.movzx_eax_word_rip(WRITE_TEMP_RVA);
+    a.bytes(&[0x83, 0xF8, b'\\']);
+    fail.push(a.jcc32(5));
+    a.movzx_eax_word_rip(WRITE_TEMP_RVA + 2);
+    a.bytes(&[0x83, 0xF8, b'T']);
+    fail.push(a.jcc32(5));
+
+    a.lea(0x0D, WRITE_GUEST_RVA);
+    a.bytes(&[0x33, 0xD2]);
+    a.lea_rex(0x4C, 0x05, WRITE_ATTR_RVA);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(WRITE_ATTR_RVA);
+    a.bytes(&[0x83, 0xF8, 0x20]);
+    fail.push(a.jcc32(5));
+    a.mov_eax_rip(WRITE_ATTR_RVA + 32);
+    a.bytes(&[0x83, 0xF8, 0x02]);
+    fail.push(a.jcc32(5));
+
+    a.lea(0x0D, WRITE_OUT_RVA);
+    a.mov_imm32(false, 2, GENERIC_WRITE as u32);
+    a.bytes(&[0x45, 0x33, 0xC0, 0x45, 0x33, 0xC9]);
+    a.mov_imm32(false, 0, CREATE_ALWAYS as u32);
+    a.store_rsp_rax(0x20);
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x28);
+    a.store_rsp_rax(0x30);
+    a.call_iat(slot(2));
+    a.cmp_rax_u64(FILE_HANDLE, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.lea(0x15, WRITE_BYTES_RVA);
+    a.mov_imm32(true, 0, 2);
+    a.lea_rex(0x4C, 0x0D, WRITE_COUNT_RVA);
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x20);
+    a.call_iat(slot(3));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(WRITE_COUNT_RVA);
+    a.bytes(&[0x83, 0xF8, 0x02]);
+    fail.push(a.jcc32(5));
+
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.call_iat(slot(4));
+    a.cmp_rax_i8(1, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.call_iat(slot(5));
+    a.cmp_rax_i8(1, &mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that converts the Unix epoch and reads the UTC year.
+/// This is not a game binary.
+pub fn guest_program_time() -> Vec<u8> {
+    let ticks = clock::UNIX_EPOCH_FILETIME.to_le_bytes();
+    build_guest("KERNEL32.dll", TIME_NAMES, &time_code(), &[], &[(TIME_FILE_RVA, &ticks)])
+}
+
+fn time_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| TIME_IAT + index * 8;
+
+    a.lea(0x0D, TIME_LOCAL_RVA);
+    a.call_iat(slot(0));
+    a.movzx_eax_word_rip(TIME_LOCAL_RVA);
+    a.mov_imm32(false, 1, 2020);
+    a.bytes(&[0x39, 0xC8]);
+    fail.push(a.jcc32(2));
+
+    a.lea(0x0D, TIME_FILE_RVA);
+    a.lea(0x15, TIME_SYS_RVA);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.movzx_eax_word_rip(TIME_SYS_RVA);
+    a.mov_imm32(false, 1, 1970);
+    a.bytes(&[0x39, 0xC8]);
+    fail.push(a.jcc32(5));
+    a.movzx_eax_word_rip(TIME_SYS_RVA + 2);
+    a.bytes(&[0x83, 0xF8, 0x01]);
+    fail.push(a.jcc32(5));
+    a.movzx_eax_word_rip(TIME_SYS_RVA + 6);
+    a.bytes(&[0x83, 0xF8, 0x01]);
+    fail.push(a.jcc32(5));
+
+    a.lea(0x0D, TIME_SYS_RVA);
+    a.lea(0x15, TIME_OUT_RVA);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_rax_rip(TIME_OUT_RVA);
+    a.cmp_rax_u64(clock::UNIX_EPOCH_FILETIME, &mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that queries the image with `VirtualQuery`. This is not a game binary.
+pub fn guest_program_query() -> Vec<u8> {
+    build_guest("KERNEL32.dll", QUERY_NAMES, &query_code(), &[], &[(QUERY_BYTE_RVA, &[1])])
+}
+
+fn query_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    a.lea(0x0D, QUERY_BYTE_RVA);
+    a.lea(0x15, QUERY_MBI_RVA);
+    a.mov_imm32(true, 0, MBI_CB as u32);
+    a.call_iat(QUERY_IAT);
+    a.cmp_rax_i8(MBI_CB as u8, &mut fail);
+    a.mov_eax_rip(QUERY_MBI_RVA + 32);
+    a.mov_imm32(false, 1, MEM_COMMIT as u32);
+    a.bytes(&[0x39, 0xC8]);
+    fail.push(a.jcc32(5));
+    a.mov_eax_rip(QUERY_MBI_RVA + 40);
+    a.mov_imm32(false, 1, MEM_IMAGE);
+    a.bytes(&[0x39, 0xC8]);
+    fail.push(a.jcc32(5));
     a.ret_42(fail)
 }
 
@@ -5310,6 +6114,217 @@ mod tests {
         assert!(c.contains("g->gpr[0] = ~0ull - 1ull;\n"));
         assert!(!c.contains("strcmp(buf, \"GetCurrentProcess\")"));
         assert!(!c.contains("strcmp(buf, \"GetCurrentThread\")"));
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn write_thunks_store_a_file_and_report_attributes() {
+        let _reset = ResetLastError;
+        let file = guest_program_write();
+        assert!(write_code().len() <= 0x400, "code {}", write_code().len());
+        assert_eq!(import_names(&file), WRITE_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, WRITE_IAT);
+
+        let root = std::env::temp_dir().join(format!("er-runtime-write-thunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Folder")).unwrap();
+        std::fs::write(root.join("guest.txt"), b"Hi").unwrap();
+
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let rsp = base + 0x3E00;
+        teb::set_last_error(7);
+        let temp = GuestArgs { rcx: 32, rdx: base + WRITE_TEMP_RVA as u64, ..GuestArgs::default() };
+        assert_eq!(table.invoke(WRITE_IAT, temp, base, &mut mem), 6);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(word_at(&mem, WRITE_TEMP_RVA as usize), u16::from(b'\\'));
+        assert_eq!(word_at(&mem, WRITE_TEMP_RVA as usize + 2), u16::from(b'T'));
+        assert_eq!(table.invoke(WRITE_IAT, GuestArgs { rcx: 0, ..temp }, base, &mut mem), 7);
+        assert_eq!(teb::get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!(table.invoke(WRITE_IAT, GuestArgs { rcx: 6, ..temp }, base, &mut mem), 7);
+        assert_eq!(teb::get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!(table.invoke(WRITE_IAT, GuestArgs { rdx: 0, ..temp }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        let attr = GuestArgs {
+            rcx: base + WRITE_GUEST_RVA as u64,
+            rdx: 0,
+            r8: base + WRITE_ATTR_RVA as u64,
+            ..GuestArgs::default()
+        };
+        assert_eq!(table.invoke(WRITE_IAT + 8, attr, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_PATH_NOT_FOUND);
+        table.set_file_root(&root);
+        assert_eq!(table.invoke(WRITE_IAT + 8, GuestArgs { rdx: 1, ..attr }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(WRITE_IAT + 8, GuestArgs { r8: base + 0x3FF0, ..attr }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(WRITE_IAT + 8, attr, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u32::from_le_bytes(mem[0x3100..0x3104].try_into().unwrap()), 0x20);
+        assert_eq!(u32::from_le_bytes(mem[0x3120..0x3124].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(mem[0x3104..0x3108].try_into().unwrap()), 0);
+        put_wstr(&mut mem, 0x2500, "Folder");
+        assert_eq!(
+            table.invoke(WRITE_IAT + 8, GuestArgs { rcx: base + 0x2500, ..attr }, base, &mut mem),
+            1
+        );
+        assert_eq!(u32::from_le_bytes(mem[0x3100..0x3104].try_into().unwrap()), 0x10);
+        assert_eq!(u32::from_le_bytes(mem[0x3120..0x3124].try_into().unwrap()), 0);
+        put_wstr(&mut mem, 0x2500, "missing.txt");
+        assert_eq!(table.invoke(WRITE_IAT + 8, GuestArgs { rcx: base + 0x2500, ..attr }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_FILE_NOT_FOUND);
+
+        mem[0x3E20..0x3E28].copy_from_slice(&OPEN_EXISTING.to_le_bytes());
+        let open = GuestArgs {
+            rcx: base + WRITE_GUEST_RVA as u64,
+            rdx: GENERIC_READ,
+            rsp,
+            ..GuestArgs::default()
+        };
+        assert_eq!(table.invoke(WRITE_IAT + 16, open, base, &mut mem), FILE_HANDLE);
+        mem[0x3E20..0x3E28].fill(0);
+        let write = GuestArgs {
+            rcx: FILE_HANDLE,
+            rdx: base + WRITE_BYTES_RVA as u64,
+            r8: 2,
+            r9: base + WRITE_COUNT_RVA as u64,
+            rsp,
+        };
+        assert_eq!(table.invoke(WRITE_IAT + 24, write, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_ACCESS_DENIED);
+        assert_eq!(table.invoke(WRITE_IAT + 32, GuestArgs { rcx: 1, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(WRITE_IAT + 32, GuestArgs { rcx: FILE_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(WRITE_IAT + 40, GuestArgs { rcx: FILE_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+
+        mem[0x3E20..0x3E28].copy_from_slice(&CREATE_ALWAYS.to_le_bytes());
+        let created = GuestArgs { rcx: base + WRITE_OUT_RVA as u64, rdx: GENERIC_WRITE, ..open };
+        assert_eq!(table.invoke(WRITE_IAT + 16, created, base, &mut mem), FILE_HANDLE);
+        mem[0x3E20..0x3E28].fill(0);
+        assert_eq!(table.invoke(WRITE_IAT + 24, write, base, &mut mem), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x3140..0x3144].try_into().unwrap()), 2);
+        assert_eq!(std::fs::read(root.join("out.txt")).unwrap(), b"Yo");
+        assert_eq!(table.invoke(WRITE_IAT + 24, GuestArgs { r8: 4095, ..write }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(std::fs::read(root.join("out.txt")).unwrap(), b"Yo");
+        assert_eq!(table.invoke(WRITE_IAT + 40, GuestArgs { rcx: FILE_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert!(table.log().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn time_thunks_convert_the_unix_epoch() {
+        let _reset = ResetLastError;
+        let file = guest_program_time();
+        assert!(time_code().len() <= 0x400, "code {}", time_code().len());
+        assert_eq!(import_names(&file), TIME_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, TIME_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        assert_eq!(table.invoke(TIME_IAT, GuestArgs::default(), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(TIME_IAT, GuestArgs { rcx: base + TIME_LOCAL_RVA as u64, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        let year = word_at(&mem, TIME_LOCAL_RVA as usize);
+        let month = word_at(&mem, TIME_LOCAL_RVA as usize + 2);
+        assert!(year >= 2020);
+        assert!((1..=12).contains(&month));
+
+        assert_eq!(
+            table.invoke(TIME_IAT + 8, GuestArgs { rcx: 0, rdx: base + TIME_SYS_RVA as u64, ..GuestArgs::default() }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        mem[0x3060..0x3068].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(
+            table.invoke(TIME_IAT + 8, GuestArgs { rcx: base + 0x3060, rdx: base + TIME_SYS_RVA as u64, ..GuestArgs::default() }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        teb::set_last_error(7);
+        let convert = GuestArgs { rcx: base + TIME_FILE_RVA as u64, rdx: base + TIME_SYS_RVA as u64, ..GuestArgs::default() };
+        assert_eq!(table.invoke(TIME_IAT + 8, convert, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(word_at(&mem, TIME_SYS_RVA as usize), 1970);
+        assert_eq!(word_at(&mem, TIME_SYS_RVA as usize + 2), 1);
+        assert_eq!(word_at(&mem, TIME_SYS_RVA as usize + 4), 4);
+        assert_eq!(word_at(&mem, TIME_SYS_RVA as usize + 6), 1);
+        assert_eq!(table.invoke(TIME_IAT + 16, GuestArgs { rcx: base + TIME_SYS_RVA as u64, rdx: base + TIME_OUT_RVA as u64, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(u64::from_le_bytes(mem[0x3050..0x3058].try_into().unwrap()), clock::UNIX_EPOCH_FILETIME);
+        assert_eq!(teb::get_last_error(), 7);
+
+        let bad = clock::SystemTimeFields {
+            year: 1970,
+            month: 2,
+            day_of_week: 0,
+            day: 31,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        assert!(write_system_time(base, &mut mem, base + 0x3080, &bad));
+        assert_eq!(
+            table.invoke(TIME_IAT + 16, GuestArgs { rcx: base + 0x3080, rdx: base + TIME_OUT_RVA as u64, ..GuestArgs::default() }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn query_thunk_describes_the_image_and_a_reservation() {
+        let _reset = ResetLastError;
+        let file = guest_program_query();
+        assert!(query_code().len() <= 0x400, "code {}", query_code().len());
+        assert_eq!(import_names(&file), QUERY_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, QUERY_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let mbi = base + QUERY_MBI_RVA as u64;
+        teb::set_last_error(7);
+        let image = GuestArgs { rcx: base + QUERY_BYTE_RVA as u64, rdx: mbi, r8: MBI_CB, ..GuestArgs::default() };
+        assert_eq!(table.invoke(QUERY_IAT, image, base, &mut mem), MBI_CB);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u32::from_le_bytes(mem[0x3120..0x3124].try_into().unwrap()), MEM_COMMIT as u32);
+        assert_eq!(u32::from_le_bytes(mem[0x3128..0x312C].try_into().unwrap()), MEM_IMAGE);
+        assert_eq!(table.invoke(QUERY_IAT, GuestArgs { r8: 47, ..image }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(QUERY_IAT, GuestArgs { rdx: 0, ..image }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        teb::set_last_error(7);
+        let free = GuestArgs { rcx: 0x1000, ..image };
+        assert_eq!(table.invoke(QUERY_IAT, free, base, &mut mem), MBI_CB);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u32::from_le_bytes(mem[0x3120..0x3124].try_into().unwrap()), MEM_FREE);
+
+        let alloc = table.vm.alloc(0x1000, true, Prot::rw()).unwrap();
+        let committed = GuestArgs { rcx: alloc, ..image };
+        assert_eq!(table.invoke(QUERY_IAT, committed, base, &mut mem), MBI_CB);
+        assert_eq!(u64::from_le_bytes(mem[0x3100..0x3108].try_into().unwrap()), alloc);
+        assert_eq!(u64::from_le_bytes(mem[0x3118..0x3120].try_into().unwrap()), 4096);
+        assert_eq!(u32::from_le_bytes(mem[0x3120..0x3124].try_into().unwrap()), MEM_COMMIT as u32);
+        assert_eq!(u32::from_le_bytes(mem[0x3124..0x3128].try_into().unwrap()), PAGE_READWRITE);
+        assert_eq!(u32::from_le_bytes(mem[0x3128..0x312C].try_into().unwrap()), MEM_PRIVATE);
+        let reserved = GuestArgs { rcx: alloc + 4096, ..image };
+        assert_eq!(table.invoke(QUERY_IAT, reserved, base, &mut mem), MBI_CB);
+        assert_eq!(u32::from_le_bytes(mem[0x3120..0x3124].try_into().unwrap()), MEM_RESERVE as u32);
+        assert_eq!(u32::from_le_bytes(mem[0x3124..0x3128].try_into().unwrap()), 0);
         assert!(table.log().is_empty());
     }
 }
