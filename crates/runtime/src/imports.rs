@@ -103,6 +103,14 @@ const CSTR_LESS_THAN: u64 = 1;
 const CSTR_EQUAL: u64 = 2;
 const CSTR_GREATER_THAN: u64 = 3;
 const LOCALE_INVARIANT: u64 = 0x007F;
+const CREATE_SUSPENDED: u64 = 4;
+const THREAD_CAP: usize = 4;
+const THREAD_HANDLE_BASE: u64 = 0x0000_0001_0000_0090;
+const THREAD_ID_BASE: u32 = 0x1001;
+const MODULE_EX_PIN: u32 = 1;
+const MODULE_EX_UNCHANGED: u32 = 2;
+const MODULE_EX_FROM_ADDRESS: u32 = 4;
+const MODULE_EX_FLAGS: u32 = MODULE_EX_PIN | MODULE_EX_UNCHANGED | MODULE_EX_FROM_ADDRESS;
 const INVALID_HANDLE: u64 = u64::MAX;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
@@ -472,6 +480,20 @@ pub const LOCALE_INFO_RVA: u32 = 0x3000;
 /// `.data` word filled by `GetStringTypeW`.
 pub const LOCALE_TYPE_RVA: u32 = 0x3020;
 
+/// IAT base of [`guest_program_thread`].
+pub const THREAD_IAT: u32 = 0x2050;
+/// KERNEL32 names imported by [`guest_program_thread`], in call order.
+pub const THREAD_NAMES: &[&str] =
+    &["InitializeCriticalSection", "TryEnterCriticalSection", "CreateThread", "GetModuleHandleExW"];
+/// `.rdata` UTF-16 module name `kernel32`.
+pub const THREAD_NAME_RVA: u32 = 0x2300;
+/// `.data` critical section in [`guest_program_thread`].
+pub const THREAD_CRIT_RVA: u32 = 0x3000;
+/// `.data` dword filled by `CreateThread`.
+pub const THREAD_ID_RVA: u32 = 0x3040;
+/// `.data` module handle filled by `GetModuleHandleExW`.
+pub const THREAD_MOD_RVA: u32 = 0x3048;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -611,6 +633,9 @@ enum HostFn {
     GetCPInfo,
     GetStringTypeW,
     CompareStringW,
+    TryEnterCriticalSection,
+    CreateThread,
+    GetModuleHandleExW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -662,6 +687,15 @@ struct EnvVar {
     value: String,
 }
 
+/// A `CreateThread` request. The start address is stored and is not called.
+#[allow(dead_code)]
+struct GuestThread {
+    start: u64,
+    param: u64,
+    suspended: bool,
+    id: u32,
+}
+
 /// One thunk per IAT slot, plus a log of imports this runtime does not implement.
 #[derive(Default)]
 pub struct ThunkTable {
@@ -683,6 +717,7 @@ pub struct ThunkTable {
     std_handles: [u64; 3],
     console_in_pos: usize,
     console_out: String,
+    threads: Vec<GuestThread>,
 }
 
 impl ThunkTable {
@@ -723,6 +758,7 @@ impl ThunkTable {
             std_handles: STD_HANDLES,
             console_in_pos: 0,
             console_out: String::new(),
+            threads: Vec::new(),
         })
     }
 
@@ -831,6 +867,9 @@ impl ThunkTable {
                 HostFn::GetCPInfo => Action::GetCPInfo,
                 HostFn::GetStringTypeW => Action::GetStringTypeW,
                 HostFn::CompareStringW => Action::CompareStringW,
+                HostFn::TryEnterCriticalSection => Action::TryEnterCriticalSection,
+                HostFn::CreateThread => Action::CreateThread,
+                HostFn::GetModuleHandleExW => Action::GetModuleHandleExW,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -966,6 +1005,9 @@ impl ThunkTable {
             Action::GetCPInfo => cp_info(args, mem_base, mem),
             Action::GetStringTypeW => string_type(args, mem_base, mem),
             Action::CompareStringW => compare_string(args, mem_base, mem),
+            Action::TryEnterCriticalSection => try_enter(mem_base, mem, args.rcx),
+            Action::CreateThread => self.create_thread(args, mem_base, mem),
+            Action::GetModuleHandleExW => module_handle_ex(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1249,6 +1291,15 @@ impl ThunkTable {
                 ),
                 HostFn::CompareStringW => out.push_str(
                     "      g->gpr[0] = host_compare_string(g, (uint32_t)g->gpr[1], (uint32_t)g->gpr[2], g->gpr[8], (int)g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::TryEnterCriticalSection => out.push_str(
+                    "      g->gpr[0] = host_try_enter(g, g->gpr[1]);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::CreateThread => out.push_str(
+                    "      g->gpr[0] = host_create_thread(g, g->gpr[1], g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetModuleHandleExW => out.push_str(
+                    "      g->gpr[0] = host_module_ex(g, (uint32_t)g->gpr[1], g->gpr[2], g->gpr[8]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -1798,6 +1849,37 @@ impl ThunkTable {
         }
         self.console_out.push_str(&chars);
         1
+    }
+
+    fn create_thread(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if args.rcx != 0 || args.r8 == 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let Some(flags) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let Some(id_ptr) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x28)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if flags != 0 && flags != CREATE_SUSPENDED {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if self.threads.len() >= THREAD_CAP {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let id = THREAD_ID_BASE + self.threads.len() as u32;
+        if id_ptr != 0 && write_u32(mem_base, mem, id_ptr, id).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let handle = THREAD_HANDLE_BASE + self.threads.len() as u64;
+        self.threads.push(GuestThread { start: args.r8, param: args.r9, suspended: flags == CREATE_SUSPENDED, id });
+        handle
     }
 
     fn create_directory(&self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
@@ -2600,6 +2682,9 @@ enum Action {
     GetCPInfo,
     GetStringTypeW,
     CompareStringW,
+    TryEnterCriticalSection,
+    CreateThread,
+    GetModuleHandleExW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -3063,6 +3148,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_transfer_support());
     out.push_str(&emit_conio_support());
     out.push_str(&emit_text_support());
+    out.push_str(&emit_thread_support());
     out
 }
 
@@ -4106,6 +4192,85 @@ static uint64_t host_compare_string(Guest* g, uint32_t locale, uint32_t flags, u
     )
 }
 
+fn emit_thread_support() -> String {
+    format!(
+        r#"static uint64_t host_thread_start[{cap}];
+static uint64_t host_thread_param[{cap}];
+static int host_thread_suspended[{cap}];
+static int host_thread_n;
+static uint64_t host_try_enter(Guest* g, uint64_t va) {{
+  host_io_error = 0;
+  uint32_t live = 0;
+  uint64_t owner = 0;
+  uint32_t recursion = 0;
+  if (!host_read_u32(g, va, &live) || live != 1u || !host_read_u64(g, va + 16ull, &owner) || !host_read_u32(g, va + 12ull, &recursion)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  if (owner == 0) {{
+    if (!host_write_u32(g, va + 8ull, 0) || !host_write_u32(g, va + 12ull, 1) || !host_write_u64(g, va + 16ull, 1)) {{
+      host_io_error = {bad};
+      return 0;
+    }}
+    return 1;
+  }}
+  if (owner != 1) return 0;
+  if (recursion == 0xffffffffu || !host_write_u32(g, va + 12ull, recursion + 1u)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  return 1;
+}}
+static uint64_t host_create_thread(Guest* g, uint64_t attr, uint64_t start, uint64_t param) {{
+  host_io_error = 0;
+  if (attr != 0 || start == 0 || host_thread_n >= {cap}) {{ host_io_error = {bad}; return 0; }}
+  uint64_t flags = 1;
+  uint64_t idp = 1;
+  if (!host_read_u64(g, g->gpr[4] + 0x20ull, &flags) || !host_read_u64(g, g->gpr[4] + 0x28ull, &idp)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  if (flags != 0 && flags != {suspended}ull) {{ host_io_error = {bad}; return 0; }}
+  uint32_t id = {id_base}u + (uint32_t)host_thread_n;
+  if (idp != 0 && !host_write_u32(g, idp, id)) {{ host_io_error = {bad}; return 0; }}
+  host_thread_start[host_thread_n] = start;
+  host_thread_param[host_thread_n] = param;
+  host_thread_suspended[host_thread_n] = flags == {suspended}ull;
+  host_thread_n++;
+  return {handle_base}ull + (uint64_t)(host_thread_n - 1);
+}}
+static uint64_t host_module_ex(Guest* g, uint32_t flags, uint64_t name, uint64_t outp) {{
+  host_io_error = 0;
+  if ((flags & ~{flag_mask}u) != 0 || outp == 0) {{ host_io_error = {bad}; return 0; }}
+  uint64_t handle = 0;
+  if ((flags & {from_address}u) != 0) {{
+    if (name >= g->mem_base && name < g->mem_base + g->mem_size) handle = g->mem_base;
+    else if (name == {kernel32}ull) handle = {kernel32}ull;
+    else if (name == {kernelbase}ull) handle = {kernelbase}ull;
+    else {{ host_io_error = {missing}; return 0; }}
+  }} else if (name == 0) {{
+    handle = g->mem_base;
+  }} else {{
+    handle = host_module(g, name, 1);
+    if (handle == 0) {{ host_io_error = {missing}; return 0; }}
+  }}
+  if (!host_write_u64(g, outp, handle)) {{ host_io_error = {bad}; return 0; }}
+  return 1;
+}}
+"#,
+        bad = ERROR_INVALID_PARAMETER,
+        cap = THREAD_CAP,
+        suspended = CREATE_SUSPENDED,
+        id_base = THREAD_ID_BASE,
+        handle_base = THREAD_HANDLE_BASE,
+        flag_mask = MODULE_EX_FLAGS,
+        from_address = MODULE_EX_FROM_ADDRESS,
+        kernel32 = MODULE_KERNEL32,
+        kernelbase = MODULE_KERNELBASE,
+        missing = ERROR_MOD_NOT_FOUND,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -4209,6 +4374,9 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "GetCPInfo") => HostFn::GetCPInfo,
         ("kernel32" | "kernelbase", "GetStringTypeW") => HostFn::GetStringTypeW,
         ("kernel32" | "kernelbase", "CompareStringW") => HostFn::CompareStringW,
+        ("kernel32" | "kernelbase", "TryEnterCriticalSection") => HostFn::TryEnterCriticalSection,
+        ("kernel32" | "kernelbase", "CreateThread") => HostFn::CreateThread,
+        ("kernel32" | "kernelbase", "GetModuleHandleExW") => HostFn::GetModuleHandleExW,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -4546,6 +4714,71 @@ fn crit_enter(mem_base: u64, mem: &mut [u8], va: u64) -> u64 {
         || write_u32(mem_base, mem, va + 12, 1).is_none()
         || write_u64(mem_base, mem, va + 16, 1).is_none()
     {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+fn try_enter(mem_base: u64, mem: &mut [u8], va: u64) -> u64 {
+    if !crit_live(mem_base, mem, va) {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(owner) = read_u64(mem_base, mem, va + 16) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if owner == 0 {
+        return crit_enter(mem_base, mem, va);
+    }
+    if owner != 1 {
+        return 0;
+    }
+    let Some(recursion) = read_u32(mem_base, mem, va + 12) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(next) = recursion.checked_add(1) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if write_u32(mem_base, mem, va + 12, next).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+fn module_handle_ex(args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+    let flags = args.rcx as u32;
+    if flags & !MODULE_EX_FLAGS != 0 {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let handle = if flags & MODULE_EX_FROM_ADDRESS != 0 {
+        if args.rdx >= mem_base && args.rdx.wrapping_sub(mem_base) < mem.len() as u64 {
+            mem_base
+        } else if args.rdx == MODULE_KERNEL32 {
+            MODULE_KERNEL32
+        } else if args.rdx == MODULE_KERNELBASE {
+            MODULE_KERNELBASE
+        } else {
+            teb::set_last_error(ERROR_MOD_NOT_FOUND);
+            return 0;
+        }
+    } else if args.rdx == 0 {
+        mem_base
+    } else {
+        match read_wstr(mem_base, mem, args.rdx).as_deref().and_then(known_module) {
+            Some(handle) => handle,
+            None => {
+                teb::set_last_error(ERROR_MOD_NOT_FOUND);
+                return 0;
+            }
+        }
+    };
+    if write_u64(mem_base, mem, args.r8, handle).is_none() {
         teb::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -6592,6 +6825,58 @@ fn locale_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// Synthetic program that tries a critical section, records a thread, and looks up `kernel32`.
+/// `CreateThread` does not run the start address.
+pub fn guest_program_thread() -> Vec<u8> {
+    let name = utf16_z("kernel32");
+    build_guest("KERNEL32.dll", THREAD_NAMES, &thread_code(), &[(THREAD_NAME_RVA, name.as_slice())], &[])
+}
+
+fn thread_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| THREAD_IAT + index * 8;
+    a.lea(0x0D, THREAD_CRIT_RVA);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(1, &mut fail);
+    a.lea(0x0D, THREAD_CRIT_RVA);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(THREAD_CRIT_RVA + 12);
+    a.bytes(&[0x83, 0xF8, 0x01]);
+    fail.push(a.jcc32(5));
+    a.lea(0x0D, THREAD_CRIT_RVA);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(THREAD_CRIT_RVA + 12);
+    a.bytes(&[0x83, 0xF8, 0x02]);
+    fail.push(a.jcc32(5));
+
+    a.mov_imm32(false, 0, CREATE_SUSPENDED as u32);
+    a.store_rsp_rax(0x20);
+    a.lea(0x0D, THREAD_ID_RVA);
+    a.bytes(&[0x48, 0x89, 0xC8]);
+    a.store_rsp_rax(0x28);
+    a.bytes(&[0x33, 0xC9, 0x33, 0xD2]);
+    a.mov_imm32(true, 0, 1);
+    a.bytes(&[0x45, 0x33, 0xC9]);
+    a.call_iat(slot(2));
+    a.cmp_rax_u64(THREAD_HANDLE_BASE, &mut fail);
+    a.mov_eax_rip(THREAD_ID_RVA);
+    a.mov_imm32(false, 1, THREAD_ID_BASE);
+    a.bytes(&[0x39, 0xC8]);
+    fail.push(a.jcc32(5));
+
+    a.mov_imm32(false, 1, MODULE_EX_UNCHANGED);
+    a.lea(0x15, THREAD_NAME_RVA);
+    a.lea_rex(0x4C, 0x05, THREAD_MOD_RVA);
+    a.call_iat(slot(3));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_rax_rip(THREAD_MOD_RVA);
+    a.cmp_rax_u64(MODULE_KERNEL32, &mut fail);
+    a.ret_42(fail)
+}
+
 fn hint_span(name: &str) -> u32 {
     let n = 2 + name.len() + 1;
     (n + (n & 1)) as u32
@@ -8570,6 +8855,111 @@ mod tests {
             CSTR_GREATER_THAN
         );
         assert_eq!(table.invoke(LOCALE_IAT + 16, GuestArgs { rsp: 0, ..cmp }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn thread_thunks_try_a_section_record_a_thread_and_find_kernel32() {
+        let _reset = ResetLastError;
+        let file = guest_program_thread();
+        assert!(thread_code().len() <= 0x400, "code {}", thread_code().len());
+        assert_eq!(import_names(&file), THREAD_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, THREAD_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let rsp = base + 0x3E00;
+        let crit = base + THREAD_CRIT_RVA as u64;
+        teb::set_last_error(7);
+        assert_eq!(
+            table.invoke(THREAD_IAT, GuestArgs { rcx: crit, ..GuestArgs::default() }, base, &mut mem),
+            1
+        );
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(THREAD_IAT + 8, GuestArgs { rcx: crit, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x300C..0x3010].try_into().unwrap()), 1);
+        assert_eq!(table.invoke(THREAD_IAT + 8, GuestArgs { rcx: crit, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x300C..0x3010].try_into().unwrap()), 2);
+        mem[0x3010..0x3018].copy_from_slice(&2u64.to_le_bytes());
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(THREAD_IAT + 8, GuestArgs { rcx: crit, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(THREAD_IAT + 8, GuestArgs { rcx: 0, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        mem[0x3E20..0x3E28].copy_from_slice(&CREATE_SUSPENDED.to_le_bytes());
+        mem[0x3E28..0x3E30].copy_from_slice(&(base + THREAD_ID_RVA as u64).to_le_bytes());
+        let made = GuestArgs { rcx: 0, rdx: 0, r8: 1, r9: 0x42, rsp };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(THREAD_IAT + 16, made, base, &mut mem), THREAD_HANDLE_BASE);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u32::from_le_bytes(mem[0x3040..0x3044].try_into().unwrap()), THREAD_ID_BASE);
+        assert_eq!(table.threads.len(), 1);
+        assert!(table.threads[0].suspended);
+        assert_eq!(table.threads[0].start, 1);
+        assert_eq!(table.threads[0].param, 0x42);
+        assert_eq!(table.threads[0].id, THREAD_ID_BASE);
+        assert_eq!(table.invoke(THREAD_IAT + 16, GuestArgs { r8: 0, ..made }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.threads.len(), 1);
+        mem[0x3E20..0x3E28].copy_from_slice(&8u64.to_le_bytes());
+        assert_eq!(table.invoke(THREAD_IAT + 16, made, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        mem[0x3E20..0x3E28].copy_from_slice(&0u64.to_le_bytes());
+        mem[0x3E28..0x3E30].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(table.invoke(THREAD_IAT + 16, GuestArgs { r9: 7, ..made }, base, &mut mem), THREAD_HANDLE_BASE + 1);
+        assert!(!table.threads[1].suspended);
+        assert_eq!(table.threads[1].param, 7);
+        for index in 2..THREAD_CAP {
+            assert_eq!(table.invoke(THREAD_IAT + 16, made, base, &mut mem), THREAD_HANDLE_BASE + index as u64);
+        }
+        assert_eq!(table.invoke(THREAD_IAT + 16, made, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        let lookup = GuestArgs {
+            rcx: u64::from(MODULE_EX_UNCHANGED),
+            rdx: base + THREAD_NAME_RVA as u64,
+            r8: base + THREAD_MOD_RVA as u64,
+            ..GuestArgs::default()
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(THREAD_IAT + 24, lookup, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u64::from_le_bytes(mem[0x3048..0x3050].try_into().unwrap()), MODULE_KERNEL32);
+        assert_eq!(table.invoke(THREAD_IAT + 24, GuestArgs { rdx: 0, ..lookup }, base, &mut mem), 1);
+        assert_eq!(u64::from_le_bytes(mem[0x3048..0x3050].try_into().unwrap()), base);
+        assert_eq!(
+            table.invoke(
+                THREAD_IAT + 24,
+                GuestArgs { rcx: u64::from(MODULE_EX_FROM_ADDRESS), rdx: base + 0x100, ..lookup },
+                base,
+                &mut mem
+            ),
+            1
+        );
+        assert_eq!(u64::from_le_bytes(mem[0x3048..0x3050].try_into().unwrap()), base);
+        assert_eq!(
+            table.invoke(
+                THREAD_IAT + 24,
+                GuestArgs { rcx: u64::from(MODULE_EX_FROM_ADDRESS), rdx: MODULE_KERNELBASE, ..lookup },
+                base,
+                &mut mem
+            ),
+            1
+        );
+        assert_eq!(u64::from_le_bytes(mem[0x3048..0x3050].try_into().unwrap()), MODULE_KERNELBASE);
+        put_wstr(&mut mem, 0x2500, "missing");
+        assert_eq!(
+            table.invoke(THREAD_IAT + 24, GuestArgs { rcx: 0, rdx: base + 0x2500, ..lookup }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_MOD_NOT_FOUND);
+        assert_eq!(table.invoke(THREAD_IAT + 24, GuestArgs { rcx: 8, ..lookup }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(THREAD_IAT + 24, GuestArgs { r8: 0, ..lookup }, base, &mut mem), 0);
         assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
         assert!(table.log().is_empty());
     }
