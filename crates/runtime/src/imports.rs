@@ -103,6 +103,15 @@ const CSTR_LESS_THAN: u64 = 1;
 const CSTR_EQUAL: u64 = 2;
 const CSTR_GREATER_THAN: u64 = 3;
 const LOCALE_INVARIANT: u64 = 0x007F;
+const LCID_INSTALLED: u32 = 1;
+const LCID_SUPPORTED: u32 = 2;
+const LOCALE_ILANGUAGE: u32 = 1;
+const LOCALE_IDEFAULTCODEPAGE: u32 = 0x0B;
+const LOCALE_SISO639LANGNAME: u32 = 0x59;
+const LOCALE_NOUSEROVERRIDE: u32 = 0x8000_0000;
+const LCMAP_LOWERCASE: u32 = 0x100;
+const LCMAP_UPPERCASE: u32 = 0x200;
+const LCMAP_LINGUISTIC_CASING: u32 = 0x0100_0000;
 const CREATE_SUSPENDED: u64 = 4;
 const THREAD_CAP: usize = 4;
 const THREAD_HANDLE_BASE: u64 = 0x0000_0001_0000_0090;
@@ -582,6 +591,17 @@ pub const HANDLE_WRITE_RVA: u32 = 0x3008;
 /// `.data` handle filled by `DuplicateHandle`.
 pub const HANDLE_DUP_RVA: u32 = 0x3010;
 
+/// IAT base of [`guest_program_map`].
+pub const MAP_IAT: u32 = 0x2048;
+/// KERNEL32 names imported by [`guest_program_map`], in call order.
+pub const MAP_NAMES: &[&str] = &["IsValidLocale", "GetLocaleInfoW", "LCMapStringW"];
+/// `.rdata` UTF-16 source `Ab` for `LCMapStringW`.
+pub const MAP_SRC_RVA: u32 = 0x2300;
+/// `.data` wide buffer filled by `GetLocaleInfoW`.
+pub const MAP_INFO_RVA: u32 = 0x3000;
+/// `.data` wide buffer filled by `LCMapStringW`.
+pub const MAP_DEST_RVA: u32 = 0x3020;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -735,6 +755,9 @@ enum HostFn {
     GetOverlappedResult,
     DuplicateHandle,
     SetHandleInformation,
+    IsValidLocale,
+    GetLocaleInfoW,
+    LCMapStringW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1005,6 +1028,9 @@ impl ThunkTable {
                 HostFn::GetOverlappedResult => Action::GetOverlappedResult,
                 HostFn::DuplicateHandle => Action::DuplicateHandle,
                 HostFn::SetHandleInformation => Action::SetHandleInformation,
+                HostFn::IsValidLocale => Action::IsValidLocale,
+                HostFn::GetLocaleInfoW => Action::GetLocaleInfoW,
+                HostFn::LCMapStringW => Action::LCMapStringW,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1154,6 +1180,9 @@ impl ThunkTable {
             Action::GetOverlappedResult => self.overlapped_result(args, mem_base, mem),
             Action::DuplicateHandle => self.duplicate(args, mem_base, mem),
             Action::SetHandleInformation => self.set_information(args.rcx, args.rdx, args.r8),
+            Action::IsValidLocale => is_valid_locale(args.rcx, args.rdx),
+            Action::GetLocaleInfoW => locale_info(args, mem_base, mem),
+            Action::LCMapStringW => map_string(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1477,6 +1506,15 @@ impl ThunkTable {
                 ),
                 HostFn::SetHandleInformation => out.push_str(
                     "      g->gpr[0] = host_set_information(g->gpr[1], (uint32_t)g->gpr[2], (uint32_t)g->gpr[8]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::IsValidLocale => out.push_str(
+                    "      g->gpr[0] = host_valid_locale((uint32_t)g->gpr[1], (uint32_t)g->gpr[2]);\n",
+                ),
+                HostFn::GetLocaleInfoW => out.push_str(
+                    "      g->gpr[0] = host_locale_info(g, (uint32_t)g->gpr[1], (uint32_t)g->gpr[2], g->gpr[8], (int)g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::LCMapStringW => out.push_str(
+                    "      g->gpr[0] = host_map_string(g, (uint32_t)g->gpr[1], (uint32_t)g->gpr[2], g->gpr[8], (int)g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -3215,6 +3253,9 @@ enum Action {
     GetOverlappedResult,
     DuplicateHandle,
     SetHandleInformation,
+    IsValidLocale,
+    GetLocaleInfoW,
+    LCMapStringW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -3685,6 +3726,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_disk_support());
     out.push_str(&emit_io_support());
     out.push_str(&emit_handle_support());
+    out.push_str(&emit_map_support());
     out
 }
 
@@ -5153,6 +5195,93 @@ static uint64_t host_set_information(uint64_t handle, uint32_t mask, uint32_t fl
     )
 }
 
+fn emit_map_support() -> String {
+    format!(
+        r#"static int host_locale_ok(uint32_t locale) {{
+  return locale == 0 || locale == {invariant}u;
+}}
+static const char* host_locale_text(uint32_t kind) {{
+  uint32_t extra = kind & 0xffff0000u;
+  if (extra != 0 && extra != {no_user}u) return 0;
+  uint32_t id = kind & 0xffffu;
+  if (id == {language}u) return "007F";
+  if (id == {codepage}u) return "65001";
+  if (id == {iso}u) return "iv";
+  return 0;
+}}
+static uint64_t host_write_units(Guest* g, uint64_t dest, int cch, const uint16_t* units, int need) {{
+  if (cch == 0) return (uint64_t)need;
+  if (cch < 0 || cch > {cap}) {{ host_io_error = {bad}; return 0; }}
+  if (cch < need) {{ host_io_error = {short_buf}; return 0; }}
+  uint64_t ignore = 0;
+  if (dest == 0 || !host_range(g, dest, (uint64_t)need * 2ull, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  for (int i = 0; i < need; i++) {{
+    if (!host_write_u16(g, dest + (uint64_t)i * 2ull, units[i])) {{ host_io_error = {bad}; return 0; }}
+  }}
+  return (uint64_t)need;
+}}
+static uint64_t host_valid_locale(uint32_t locale, uint32_t flags) {{
+  if (!host_locale_ok(locale) || (flags != {installed}u && flags != {supported}u)) return 0;
+  return 1;
+}}
+static uint64_t host_locale_info(Guest* g, uint32_t locale, uint32_t kind, uint64_t dest, int cch) {{
+  host_io_error = 0;
+  if (!host_locale_ok(locale)) {{ host_io_error = {bad}; return 0; }}
+  const char* text = host_locale_text(kind);
+  if (!text) {{ host_io_error = {bad}; return 0; }}
+  uint16_t units[8];
+  int need = 0;
+  for (int i = 0; text[i] != 0 && need < 7; i++) units[need++] = (uint16_t)(unsigned char)text[i];
+  units[need++] = 0;
+  return host_write_units(g, dest, cch, units, need);
+}}
+static uint64_t host_map_string(Guest* g, uint32_t locale, uint32_t flags, uint64_t src, int cch) {{
+  host_io_error = 0;
+  if (!host_locale_ok(locale)) {{ host_io_error = {bad}; return 0; }}
+  uint32_t body = flags & ~{linguistic}u;
+  if ((body & ~{case_mask}u) != 0) {{ host_io_error = {bad}; return 0; }}
+  int lower = (body & {lower_flag}u) != 0;
+  int upper = (body & {upper_flag}u) != 0;
+  if (lower == upper || cch == 0) {{ host_io_error = {bad}; return 0; }}
+  uint16_t chars[{cap} + 1];
+  int n = 0;
+  if (!host_read_chars(g, src, cch, chars, &n)) {{ host_io_error = {bad}; return 0; }}
+  uint64_t dest = 0;
+  uint64_t cch_dest = 0;
+  if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dest) || !host_read_u64(g, g->gpr[4] + 0x28ull, &cch_dest)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  for (int i = 0; i < n; i++) {{
+    uint16_t unit = chars[i];
+    if (upper) {{
+      if (unit >= 'a' && unit <= 'z') unit = (uint16_t)(unit - 0x20);
+    }} else if (unit >= 'A' && unit <= 'Z') {{
+      unit = (uint16_t)(unit + 0x20);
+    }}
+    chars[i] = unit;
+  }}
+  if (cch == -1) chars[n++] = 0;
+  return host_write_units(g, dest, (int)cch_dest, chars, n);
+}}
+"#,
+        invariant = LOCALE_INVARIANT,
+        no_user = LOCALE_NOUSEROVERRIDE,
+        language = LOCALE_ILANGUAGE,
+        codepage = LOCALE_IDEFAULTCODEPAGE,
+        iso = LOCALE_SISO639LANGNAME,
+        cap = NAME_CAP,
+        bad = ERROR_INVALID_PARAMETER,
+        short_buf = ERROR_INSUFFICIENT_BUFFER,
+        installed = LCID_INSTALLED,
+        supported = LCID_SUPPORTED,
+        linguistic = LCMAP_LINGUISTIC_CASING,
+        case_mask = LCMAP_LOWERCASE | LCMAP_UPPERCASE,
+        lower_flag = LCMAP_LOWERCASE,
+        upper_flag = LCMAP_UPPERCASE,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -5270,6 +5399,9 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "GetOverlappedResult") => HostFn::GetOverlappedResult,
         ("kernel32" | "kernelbase", "DuplicateHandle") => HostFn::DuplicateHandle,
         ("kernel32" | "kernelbase", "SetHandleInformation") => HostFn::SetHandleInformation,
+        ("kernel32" | "kernelbase", "IsValidLocale") => HostFn::IsValidLocale,
+        ("kernel32" | "kernelbase", "GetLocaleInfoW") => HostFn::GetLocaleInfoW,
+        ("kernel32" | "kernelbase", "LCMapStringW") => HostFn::LCMapStringW,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -5598,6 +5730,128 @@ fn compare_string(args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
         return CSTR_GREATER_THAN;
     }
     CSTR_EQUAL
+}
+
+fn accepted_locale(locale: u32) -> bool {
+    locale == 0 || u64::from(locale) == LOCALE_INVARIANT
+}
+
+fn is_valid_locale(locale: u64, flags: u64) -> u64 {
+    let flags = flags as u32;
+    let ok = accepted_locale(locale as u32) && (flags == LCID_INSTALLED || flags == LCID_SUPPORTED);
+    u64::from(ok)
+}
+
+fn locale_text(kind: u32) -> Option<&'static str> {
+    let extra = kind & 0xFFFF_0000;
+    if extra != 0 && extra != LOCALE_NOUSEROVERRIDE {
+        return None;
+    }
+    match kind & 0xFFFF {
+        LOCALE_ILANGUAGE => Some("007F"),
+        LOCALE_IDEFAULTCODEPAGE => Some("65001"),
+        LOCALE_SISO639LANGNAME => Some("iv"),
+        _ => None,
+    }
+}
+
+fn map_case(flags: u32) -> Option<bool> {
+    let body = flags & !LCMAP_LINGUISTIC_CASING;
+    if body & !(LCMAP_LOWERCASE | LCMAP_UPPERCASE) != 0 {
+        return None;
+    }
+    let lower = body & LCMAP_LOWERCASE != 0;
+    let upper = body & LCMAP_UPPERCASE != 0;
+    if lower == upper {
+        return None;
+    }
+    Some(upper)
+}
+
+fn map_ascii(unit: u16, upper: bool) -> u16 {
+    if upper {
+        if (b'a' as u16..=b'z' as u16).contains(&unit) { unit - 0x20 } else { unit }
+    } else {
+        fold_ascii(unit)
+    }
+}
+
+fn write_units(mem_base: u64, mem: &mut [u8], dest: u64, cch: i32, units: &[u16]) -> Result<u64, u32> {
+    let need = units.len();
+    if cch == 0 {
+        return Ok(need as u64);
+    }
+    if cch < 0 || cch > NAME_CAP as i32 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    if (cch as usize) < need || dest == 0 || guest_off(mem_base, mem.len(), dest, (need as u64) * 2).is_none() {
+        return Err(if (cch as usize) < need { ERROR_INSUFFICIENT_BUFFER } else { ERROR_INVALID_PARAMETER });
+    }
+    for (i, unit) in units.iter().enumerate() {
+        if write_u16(mem_base, mem, dest + (i as u64) * 2, *unit).is_none() {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+    }
+    Ok(need as u64)
+}
+
+fn locale_info(args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+    if !accepted_locale(args.rcx as u32) {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(text) = locale_text(args.rdx as u32) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    units.push(0);
+    match write_units(mem_base, mem, args.r8, args.r9 as i32, &units) {
+        Ok(n) => n,
+        Err(err) => {
+            teb::set_last_error(err);
+            0
+        }
+    }
+}
+
+fn map_string(args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+    if !accepted_locale(args.rcx as u32) {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(upper) = map_case(args.rdx as u32) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let cch = args.r9 as i32;
+    if cch == 0 {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(chars) = read_chars(mem_base, mem, args.r8, cch) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(dest) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(cch_dest) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x28)) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let mut units: Vec<u16> = chars.into_iter().map(|unit| map_ascii(unit, upper)).collect();
+    if cch == -1 {
+        units.push(0);
+    }
+    match write_units(mem_base, mem, dest, cch_dest as i32, &units) {
+        Ok(n) => n,
+        Err(err) => {
+            teb::set_last_error(err);
+            0
+        }
+    }
 }
 
 fn stack_u32(mem_base: u64, mem: &[u8], rsp: u64, disp: u64) -> Option<u32> {
@@ -7982,6 +8236,54 @@ fn handle_code() -> Vec<u8> {
     a.mov_imm32(true, 0, HANDLE_FLAG_PROTECT_FROM_CLOSE);
     a.call_iat(slot(2));
     a.cmp_rax_i8(1, &mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that accepts the invariant locale, reads its language tag, and lowercases `Ab`.
+pub fn guest_program_map() -> Vec<u8> {
+    let src = utf16_z("Ab");
+    build_guest("KERNEL32.dll", MAP_NAMES, &map_code(), &[(MAP_SRC_RVA, src.as_slice())], &[])
+}
+
+fn map_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| MAP_IAT + index * 8;
+    a.mov_imm32(false, 1, LOCALE_INVARIANT as u32);
+    a.mov_imm32(false, 2, LCID_SUPPORTED);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.mov_imm32(false, 1, LOCALE_INVARIANT as u32);
+    a.mov_imm32(false, 2, LOCALE_SISO639LANGNAME);
+    a.lea_rex(0x4C, 0x05, MAP_INFO_RVA);
+    a.mov_imm32(true, 1, 8);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(3, &mut fail);
+    a.movzx_eax_word_rip(MAP_INFO_RVA);
+    a.cmp_rax_i8(b'i', &mut fail);
+    a.movzx_eax_word_rip(MAP_INFO_RVA + 2);
+    a.cmp_rax_i8(b'v', &mut fail);
+    a.movzx_eax_word_rip(MAP_INFO_RVA + 4);
+    a.cmp_rax_i8(0, &mut fail);
+
+    a.lea(0x0D, MAP_DEST_RVA);
+    a.bytes(&[0x48, 0x89, 0xC8]);
+    a.store_rsp_rax(0x20);
+    a.mov_imm32(false, 0, 3);
+    a.store_rsp_rax(0x28);
+    a.bytes(&[0x33, 0xC9]);
+    a.mov_imm32(false, 2, LCMAP_LOWERCASE);
+    a.lea_rex(0x4C, 0x05, MAP_SRC_RVA);
+    a.mov_imm32(true, 1, 0xFFFF_FFFF);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(3, &mut fail);
+    a.movzx_eax_word_rip(MAP_DEST_RVA);
+    a.cmp_rax_i8(b'a', &mut fail);
+    a.movzx_eax_word_rip(MAP_DEST_RVA + 2);
+    a.cmp_rax_i8(b'b', &mut fail);
+    a.movzx_eax_word_rip(MAP_DEST_RVA + 4);
+    a.cmp_rax_i8(0, &mut fail);
     a.ret_42(fail)
 }
 
@@ -10580,6 +10882,144 @@ mod tests {
         assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
         assert_eq!(table.dups.len(), 4);
         assert_eq!(u64::from_le_bytes(mem[0x3038..0x3040].try_into().unwrap()), u64::MAX);
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn map_thunks_accept_the_invariant_locale_and_lowercase() {
+        let _reset = ResetLastError;
+        let file = guest_program_map();
+        assert!(map_code().len() <= 0x400, "code {}", map_code().len());
+        assert_eq!(import_names(&file), MAP_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, MAP_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let rsp = base + 0x3E00;
+
+        teb::set_last_error(7);
+        assert_eq!(
+            table.invoke(MAP_IAT, GuestArgs { rcx: 0, rdx: u64::from(LCID_INSTALLED), ..GuestArgs::default() }, base, &mut mem),
+            1
+        );
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(
+            table.invoke(MAP_IAT, GuestArgs { rcx: LOCALE_INVARIANT, rdx: u64::from(LCID_SUPPORTED), ..GuestArgs::default() }, base, &mut mem),
+            1
+        );
+        assert_eq!(
+            table.invoke(MAP_IAT, GuestArgs { rcx: 0x1_0000_007F, rdx: u64::from(LCID_INSTALLED), ..GuestArgs::default() }, base, &mut mem),
+            1
+        );
+        assert_eq!(
+            table.invoke(MAP_IAT, GuestArgs { rcx: 0x409, rdx: u64::from(LCID_INSTALLED), ..GuestArgs::default() }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(
+            table.invoke(MAP_IAT, GuestArgs { rcx: LOCALE_INVARIANT, rdx: 0, ..GuestArgs::default() }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), 7);
+
+        mem[0x3000..0x3020].fill(0xFF);
+        let info = GuestArgs {
+            rcx: LOCALE_INVARIANT,
+            rdx: u64::from(LOCALE_IDEFAULTCODEPAGE),
+            r8: base + MAP_INFO_RVA as u64,
+            r9: 0,
+            ..GuestArgs::default()
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(MAP_IAT + 8, info, base, &mut mem), 6);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(mem[0x3000], 0xFF);
+        assert_eq!(table.invoke(MAP_IAT + 8, GuestArgs { r9: 5, ..info }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!(mem[0x3000], 0xFF);
+        assert_eq!(table.invoke(MAP_IAT + 8, GuestArgs { r9: 6, ..info }, base, &mut mem), 6);
+        assert_eq!(wide_text(&mem, 0x3000), "65001");
+        assert_eq!(
+            table.invoke(
+                MAP_IAT + 8,
+                GuestArgs { rdx: u64::from(LOCALE_ILANGUAGE | LOCALE_NOUSEROVERRIDE), r9: 8, ..info },
+                base,
+                &mut mem
+            ),
+            5
+        );
+        assert_eq!(wide_text(&mem, 0x3000), "007F");
+        assert_eq!(
+            table.invoke(MAP_IAT + 8, GuestArgs { rdx: u64::from(LOCALE_SISO639LANGNAME), r9: 8, ..info }, base, &mut mem),
+            3
+        );
+        assert_eq!(wide_text(&mem, 0x3000), "iv");
+        assert_eq!(table.invoke(MAP_IAT + 8, GuestArgs { rcx: 0x409, ..info }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(MAP_IAT + 8, GuestArgs { rdx: 2, r9: 8, ..info }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(MAP_IAT + 8, GuestArgs { r8: 0, r9: 8, ..info }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(MAP_IAT + 8, GuestArgs { r9: u64::from(u32::MAX), ..info }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        put_wstr(&mut mem, 0x2500, "Ab");
+        mem[0x3020..0x3040].fill(0xFF);
+        mem[0x3E20..0x3E28].copy_from_slice(&(base + MAP_DEST_RVA as u64).to_le_bytes());
+        mem[0x3E28..0x3E30].copy_from_slice(&2u64.to_le_bytes());
+        let map = GuestArgs {
+            rcx: 0,
+            rdx: u64::from(LCMAP_LOWERCASE | LCMAP_LINGUISTIC_CASING),
+            r8: base + 0x2500,
+            r9: 2,
+            rsp,
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(MAP_IAT + 16, map, base, &mut mem), 2);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u16::from_le_bytes(mem[0x3020..0x3022].try_into().unwrap()), u16::from(b'a'));
+        assert_eq!(u16::from_le_bytes(mem[0x3022..0x3024].try_into().unwrap()), u16::from(b'b'));
+        mem[0x3020..0x3040].fill(0xFF);
+        mem[0x3E28..0x3E30].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            table.invoke(MAP_IAT + 16, GuestArgs { rdx: u64::from(LCMAP_UPPERCASE), r9: u64::from(u32::MAX), ..map }, base, &mut mem),
+            3
+        );
+        assert_eq!(mem[0x3020], 0xFF);
+        mem[0x3E28..0x3E30].copy_from_slice(&2u64.to_le_bytes());
+        assert_eq!(
+            table.invoke(MAP_IAT + 16, GuestArgs { rdx: u64::from(LCMAP_UPPERCASE), r9: u64::from(u32::MAX), ..map }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!(mem[0x3020], 0xFF);
+        mem[0x3E28..0x3E30].copy_from_slice(&3u64.to_le_bytes());
+        assert_eq!(
+            table.invoke(MAP_IAT + 16, GuestArgs { rdx: u64::from(LCMAP_UPPERCASE), r9: u64::from(u32::MAX), ..map }, base, &mut mem),
+            3
+        );
+        assert_eq!(wide_text(&mem, 0x3020), "AB");
+        assert_eq!(table.invoke(MAP_IAT + 16, GuestArgs { rcx: 0x409, ..map }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(MAP_IAT + 16, GuestArgs { rdx: 0, ..map }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(
+            table.invoke(MAP_IAT + 16, GuestArgs { rdx: u64::from(LCMAP_LOWERCASE | LCMAP_UPPERCASE), ..map }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(MAP_IAT + 16, GuestArgs { r9: 0, ..map }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        mem[0x2520] = 0x80;
+        mem[0x2521] = 0;
+        mem[0x3020..0x3040].fill(0xFF);
+        assert_eq!(table.invoke(MAP_IAT + 16, GuestArgs { r8: base + 0x2520, r9: 1, ..map }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(mem[0x3020], 0xFF);
+        assert_eq!(table.invoke(MAP_IAT + 16, GuestArgs { rsp: 0, ..map }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
         assert!(table.log().is_empty());
     }
 }
