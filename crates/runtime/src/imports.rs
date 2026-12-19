@@ -83,6 +83,9 @@ pub const STDOUT_HANDLE: u64 = 0x0000_0001_0000_0071;
 /// `GetStdHandle(STD_ERROR_HANDLE)`.
 pub const STDERR_HANDLE: u64 = 0x0000_0001_0000_0072;
 const STD_HANDLES: [u64; 3] = [STDIN_HANDLE, STDOUT_HANDLE, STDERR_HANDLE];
+const CONSOLE_INPUT: &str = "Hi";
+const CONSOLE_OUT_CAP: usize = 256;
+const CONIO_STDOUT: u64 = 0x80;
 const INVALID_HANDLE: u64 = u64::MAX;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
@@ -428,6 +431,17 @@ pub const SEARCH_PTR_RVA: u32 = 0x3000;
 /// `.data` `WIN32_FIND_DATAW`, reused as the temp-name buffer after `FindClose`.
 pub const SEARCH_DATA_RVA: u32 = 0x3100;
 
+/// IAT base of [`guest_program_conio`].
+pub const CONIO_IAT: u32 = 0x2058;
+/// KERNEL32 names imported by [`guest_program_conio`], in call order.
+pub const CONIO_NAMES: &[&str] = &["GetConsoleCP", "GetStdHandle", "ReadConsoleW", "WriteConsoleW", "SetStdHandle"];
+/// `.rdata` UTF-16 text `Yo` written by `WriteConsoleW`.
+pub const CONIO_TEXT_RVA: u32 = 0x2300;
+/// `.data` wide buffer filled by `ReadConsoleW`.
+pub const CONIO_BUF_RVA: u32 = 0x3000;
+/// `.data` dword filled by `ReadConsoleW` and `WriteConsoleW`.
+pub const CONIO_COUNT_RVA: u32 = 0x3020;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -560,6 +574,10 @@ enum HostFn {
     SetFilePointerEx,
     FindFirstFileExW,
     GetTempFileNameW,
+    GetConsoleCP,
+    SetStdHandle,
+    ReadConsoleW,
+    WriteConsoleW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -629,6 +647,9 @@ pub struct ThunkTable {
     env: Vec<EnvVar>,
     env_live: bool,
     console_mode: [u32; 3],
+    std_handles: [u64; 3],
+    console_in_pos: usize,
+    console_out: String,
 }
 
 impl ThunkTable {
@@ -666,6 +687,9 @@ impl ThunkTable {
             env: Vec::new(),
             env_live: false,
             console_mode: [CONSOLE_MODE_INPUT, CONSOLE_MODE_OUTPUT, CONSOLE_MODE_OUTPUT],
+            std_handles: STD_HANDLES,
+            console_in_pos: 0,
+            console_out: String::new(),
         })
     }
 
@@ -767,6 +791,10 @@ impl ThunkTable {
                 HostFn::SetFilePointerEx => Action::SetFilePointerEx,
                 HostFn::FindFirstFileExW => Action::FindFirstFileExW,
                 HostFn::GetTempFileNameW => Action::GetTempFileNameW,
+                HostFn::GetConsoleCP => Action::GetConsoleCP,
+                HostFn::SetStdHandle => Action::SetStdHandle,
+                HostFn::ReadConsoleW => Action::ReadConsoleW,
+                HostFn::WriteConsoleW => Action::WriteConsoleW,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -880,7 +908,7 @@ impl ThunkTable {
             Action::VirtualQuery => self.virtual_query(args, mem_base, mem),
             Action::GetACP | Action::GetOEMCP => CP_UTF8,
             Action::IsValidCodePage => u64::from(args.rcx == CP_UTF8),
-            Action::GetStdHandle => std_handle(args.rcx),
+            Action::GetStdHandle => self.get_std_handle(args.rcx),
             Action::GetConsoleMode => self.console_mode(args, mem_base, mem),
             Action::SetConsoleMode => self.set_console_mode(args.rcx, args.rdx),
             Action::CreateDirectoryW => self.create_directory(args, mem_base, mem),
@@ -895,6 +923,10 @@ impl ThunkTable {
             Action::SetFilePointerEx => self.set_file_pointer_ex(args, mem_base, mem),
             Action::FindFirstFileExW => self.find_first_ex(args, mem_base, mem),
             Action::GetTempFileNameW => self.temp_file_name(args, mem_base, mem),
+            Action::GetConsoleCP => CP_UTF8,
+            Action::SetStdHandle => self.set_std_handle(args.rcx, args.rdx),
+            Action::ReadConsoleW => self.read_console(args, mem_base, mem),
+            Action::WriteConsoleW => self.write_console(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1159,6 +1191,16 @@ impl ThunkTable {
                 ),
                 HostFn::GetTempFileNameW => out.push_str(
                     "      g->gpr[0] = host_temp_name(g, g->gpr[1], g->gpr[2], (uint32_t)g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetConsoleCP => out.push_str(&format!("      g->gpr[0] = {CP_UTF8}ull;\n")),
+                HostFn::SetStdHandle => out.push_str(
+                    "      g->gpr[0] = host_set_std_handle((uint32_t)g->gpr[1], g->gpr[2]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::ReadConsoleW => out.push_str(
+                    "      g->gpr[0] = host_read_console(g, g->gpr[1], g->gpr[2], (uint32_t)g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::WriteConsoleW => out.push_str(
+                    "      g->gpr[0] = host_write_console(g, g->gpr[1], g->gpr[2], (uint32_t)g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -1591,7 +1633,7 @@ impl ThunkTable {
     }
 
     fn console_mode(&self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
-        let Some(index) = console_slot(args.rcx) else {
+        let Some(index) = self.std_slot(args.rcx) else {
             teb::set_last_error(ERROR_INVALID_HANDLE);
             return 0;
         };
@@ -1603,11 +1645,110 @@ impl ThunkTable {
     }
 
     fn set_console_mode(&mut self, handle: u64, mode: u64) -> u64 {
-        let Some(index) = console_slot(handle) else {
+        let Some(index) = self.std_slot(handle) else {
             teb::set_last_error(ERROR_INVALID_HANDLE);
             return 0;
         };
         self.console_mode[index] = mode as u32;
+        1
+    }
+
+    fn std_slot(&self, handle: u64) -> Option<usize> {
+        self.std_handles.iter().position(|slot| *slot == handle)
+    }
+
+    fn get_std_handle(&self, id: u64) -> u64 {
+        match id as u32 {
+            STD_INPUT_HANDLE => self.std_handles[0],
+            STD_OUTPUT_HANDLE => self.std_handles[1],
+            STD_ERROR_HANDLE => self.std_handles[2],
+            _ => {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                INVALID_HANDLE
+            }
+        }
+    }
+
+    fn set_std_handle(&mut self, id: u64, handle: u64) -> u64 {
+        let index = match id as u32 {
+            STD_INPUT_HANDLE => 0,
+            STD_OUTPUT_HANDLE => 1,
+            STD_ERROR_HANDLE => 2,
+            _ => {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+        };
+        self.std_handles[index] = handle;
+        1
+    }
+
+    fn read_console(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if self.std_slot(args.rcx) != Some(0) {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let Some(control) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if control != 0 || args.r9 == 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let text = CONSOLE_INPUT.as_bytes();
+        let avail = text.len().saturating_sub(self.console_in_pos);
+        let n = (args.r8 as usize).min(avail);
+        for (i, byte) in text[self.console_in_pos..self.console_in_pos + n].iter().enumerate() {
+            if write_u16(mem_base, mem, args.rdx + (i as u64) * 2, u16::from(*byte)).is_none() {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+        }
+        if write_u32(mem_base, mem, args.r9, n as u32).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        self.console_in_pos += n;
+        1
+    }
+
+    fn write_console(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let slot = self.std_slot(args.rcx);
+        if slot != Some(1) && slot != Some(2) {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let Some(reserved) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if reserved != 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let count = args.r8 as usize;
+        if self.console_out.len().saturating_add(count) > CONSOLE_OUT_CAP {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let mut chars = String::new();
+        for i in 0..count {
+            let Some(unit) = read_u16(mem_base, mem, args.rdx + (i as u64) * 2) else {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            if unit > 0x7F {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            chars.push(char::from(unit as u8));
+        }
+        if write_u32(mem_base, mem, args.r9, count as u32).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        self.console_out.push_str(&chars);
         1
     }
 
@@ -2404,6 +2545,10 @@ enum Action {
     SetFilePointerEx,
     FindFirstFileExW,
     GetTempFileNameW,
+    GetConsoleCP,
+    SetStdHandle,
+    ReadConsoleW,
+    WriteConsoleW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -2865,6 +3010,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_extra_support());
     out.push_str(&emit_locale_support());
     out.push_str(&emit_transfer_support());
+    out.push_str(&emit_conio_support());
     out
 }
 
@@ -3506,19 +3652,33 @@ fn emit_locale_support() -> String {
     format!(
         r#"#include <errno.h>
 static uint32_t host_con_mode[3] = {{ {mode_in}, {mode_out}, {mode_out} }};
+static uint64_t host_std_value[3] = {{ {stdin_handle}ull, {stdout_handle}ull, {stderr_handle}ull }};
+static int host_con_in_pos;
+static char host_con_out[{out_cap}];
+static int host_con_out_n;
 static uint64_t host_std_handle(uint32_t id) {{
   host_io_error = 0;
-  if (id == {std_in}u) return {stdin_handle}ull;
-  if (id == {std_out}u) return {stdout_handle}ull;
-  if (id == {std_err}u) return {stderr_handle}ull;
+  if (id == {std_in}u) return host_std_value[0];
+  if (id == {std_out}u) return host_std_value[1];
+  if (id == {std_err}u) return host_std_value[2];
   host_io_error = {bad};
   return ~0ull;
 }}
 static int host_con_slot(uint64_t handle) {{
-  if (handle == {stdin_handle}ull) return 0;
-  if (handle == {stdout_handle}ull) return 1;
-  if (handle == {stderr_handle}ull) return 2;
+  if (handle == host_std_value[0]) return 0;
+  if (handle == host_std_value[1]) return 1;
+  if (handle == host_std_value[2]) return 2;
   return -1;
+}}
+static uint64_t host_set_std_handle(uint32_t id, uint64_t handle) {{
+  host_io_error = 0;
+  int slot = -1;
+  if (id == {std_in}u) slot = 0;
+  else if (id == {std_out}u) slot = 1;
+  else if (id == {std_err}u) slot = 2;
+  if (slot < 0) {{ host_io_error = {bad}; return 0; }}
+  host_std_value[slot] = handle;
+  return 1;
 }}
 static uint64_t host_console_mode(Guest* g, uint64_t handle, uint64_t buf) {{
   host_io_error = 0;
@@ -3593,6 +3753,7 @@ static uint64_t host_delete_file(Guest* g, uint64_t path) {{
         not_dir = ERROR_DIRECTORY,
         not_found = ERROR_FILE_NOT_FOUND,
         denied = ERROR_ACCESS_DENIED,
+        out_cap = CONSOLE_OUT_CAP,
     )
 }
 
@@ -3738,6 +3899,48 @@ static uint64_t host_temp_name(Guest* g, uint64_t path, uint64_t prefix, uint32_
     )
 }
 
+fn emit_conio_support() -> String {
+    format!(
+        r#"static uint64_t host_read_console(Guest* g, uint64_t handle, uint64_t buf, uint32_t count, uint64_t read_ptr) {{
+  host_io_error = 0;
+  if (host_con_slot(handle) != 0) {{ host_io_error = {bad_handle}; return 0; }}
+  uint64_t control = 1;
+  if (!host_read_u64(g, g->gpr[4] + 0x20ull, &control) || control != 0 || read_ptr == 0) {{ host_io_error = {bad}; return 0; }}
+  const char* text = "{input}";
+  int avail = (int)strlen(text) - host_con_in_pos;
+  if (avail < 0) avail = 0;
+  int n = (int)count < avail ? (int)count : avail;
+  for (int i = 0; i < n; i++) {{
+    if (!host_write_u16(g, buf + (uint64_t)i * 2ull, (uint16_t)(unsigned char)text[host_con_in_pos + i])) {{ host_io_error = {bad}; return 0; }}
+  }}
+  if (!host_write_u32(g, read_ptr, (uint32_t)n)) {{ host_io_error = {bad}; return 0; }}
+  host_con_in_pos += n;
+  return 1;
+}}
+static uint64_t host_write_console(Guest* g, uint64_t handle, uint64_t buf, uint32_t count, uint64_t written) {{
+  host_io_error = 0;
+  int slot = host_con_slot(handle);
+  if (slot != 1 && slot != 2) {{ host_io_error = {bad_handle}; return 0; }}
+  uint64_t reserved = 1;
+  if (!host_read_u64(g, g->gpr[4] + 0x20ull, &reserved) || reserved != 0) {{ host_io_error = {bad}; return 0; }}
+  if (host_con_out_n < 0 || count > (uint32_t)({out_cap} - host_con_out_n)) {{ host_io_error = {bad}; return 0; }}
+  for (uint32_t i = 0; i < count; i++) {{
+    uint16_t unit = 0;
+    if (!host_read_u16(g, buf + (uint64_t)i * 2ull, &unit) || unit > 0x7fu) {{ host_io_error = {bad}; return 0; }}
+    host_con_out[host_con_out_n + (int)i] = (char)unit;
+  }}
+  if (!host_write_u32(g, written, count)) {{ host_io_error = {bad}; return 0; }}
+  host_con_out_n += (int)count;
+  return 1;
+}}
+"#,
+        bad_handle = ERROR_INVALID_HANDLE,
+        bad = ERROR_INVALID_PARAMETER,
+        input = CONSOLE_INPUT,
+        out_cap = CONSOLE_OUT_CAP,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -3834,6 +4037,10 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "SetFilePointerEx") => HostFn::SetFilePointerEx,
         ("kernel32" | "kernelbase", "FindFirstFileExW") => HostFn::FindFirstFileExW,
         ("kernel32" | "kernelbase", "GetTempFileNameW") => HostFn::GetTempFileNameW,
+        ("kernel32" | "kernelbase", "GetConsoleCP") => HostFn::GetConsoleCP,
+        ("kernel32" | "kernelbase", "SetStdHandle") => HostFn::SetStdHandle,
+        ("kernel32" | "kernelbase", "ReadConsoleW") => HostFn::ReadConsoleW,
+        ("kernel32" | "kernelbase", "WriteConsoleW") => HostFn::WriteConsoleW,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -4189,22 +4396,6 @@ fn module_file_name(args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
         return nsize as u64;
     }
     (units - 1) as u64
-}
-
-fn std_handle(id: u64) -> u64 {
-    match id as u32 {
-        STD_INPUT_HANDLE => STDIN_HANDLE,
-        STD_OUTPUT_HANDLE => STDOUT_HANDLE,
-        STD_ERROR_HANDLE => STDERR_HANDLE,
-        _ => {
-            teb::set_last_error(ERROR_INVALID_PARAMETER);
-            INVALID_HANDLE
-        }
-    }
-}
-
-fn console_slot(handle: u64) -> Option<usize> {
-    STD_HANDLES.iter().position(|slot| *slot == handle)
 }
 
 fn transfer_error(err: &io::Error, copy: bool) -> u32 {
@@ -5946,6 +6137,67 @@ fn search_code() -> Vec<u8> {
     a.movzx_eax_word_rip(SEARCH_DATA_RVA);
     a.bytes(&[0x83, 0xF8, b'\\']);
     fail.push(a.jcc32(5));
+    a.ret_42(fail)
+}
+
+/// Synthetic program that reads and writes the console. This is not a game binary.
+pub fn guest_program_conio() -> Vec<u8> {
+    let text = utf16_z("Yo");
+    build_guest("KERNEL32.dll", CONIO_NAMES, &conio_code(), &[(CONIO_TEXT_RVA, text.as_slice())], &[])
+}
+
+fn conio_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| CONIO_IAT + index * 8;
+    a.call_iat(slot(0));
+    a.cmp_rax_u64(CP_UTF8, &mut fail);
+
+    a.mov_imm32(false, 1, STD_INPUT_HANDLE);
+    a.call_iat(slot(1));
+    a.cmp_rax_u64(STDIN_HANDLE, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.lea(0x15, CONIO_BUF_RVA);
+    a.mov_imm32(true, 0, 2);
+    a.lea_rex(0x4C, 0x0D, CONIO_COUNT_RVA);
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x20);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(CONIO_COUNT_RVA);
+    a.bytes(&[0x83, 0xF8, 0x02]);
+    fail.push(a.jcc32(5));
+    a.movzx_eax_word_rip(CONIO_BUF_RVA);
+    a.bytes(&[0x83, 0xF8, b'H']);
+    fail.push(a.jcc32(5));
+    a.movzx_eax_word_rip(CONIO_BUF_RVA + 2);
+    a.bytes(&[0x83, 0xF8, b'i']);
+    fail.push(a.jcc32(5));
+
+    a.mov_imm32(false, 1, STD_OUTPUT_HANDLE);
+    a.call_iat(slot(1));
+    a.cmp_rax_u64(STDOUT_HANDLE, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.lea(0x15, CONIO_TEXT_RVA);
+    a.mov_imm32(true, 0, 2);
+    a.lea_rex(0x4C, 0x0D, CONIO_COUNT_RVA);
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x20);
+    a.call_iat(slot(3));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(CONIO_COUNT_RVA);
+    a.bytes(&[0x83, 0xF8, 0x02]);
+    fail.push(a.jcc32(5));
+
+    a.mov_imm32(false, 1, STD_OUTPUT_HANDLE);
+    a.mov_imm32(false, 2, CONIO_STDOUT as u32);
+    a.call_iat(slot(4));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_imm32(false, 1, STD_OUTPUT_HANDLE);
+    a.call_iat(slot(1));
+    a.cmp_rax_u64(CONIO_STDOUT, &mut fail);
     a.ret_42(fail)
 }
 
@@ -7718,5 +7970,98 @@ mod tests {
         assert!(!root.join("Game").join("too0002.TMP").exists());
         assert!(table.log().is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conio_thunks_read_write_and_replace_stdout() {
+        let _reset = ResetLastError;
+        let file = guest_program_conio();
+        assert!(conio_code().len() <= 0x400, "code {}", conio_code().len());
+        assert_eq!(import_names(&file), CONIO_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, CONIO_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let rsp = base + 0x3E00;
+        mem[0x3E20..0x3E28].copy_from_slice(&0u64.to_le_bytes());
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(CONIO_IAT, GuestArgs::default(), base, &mut mem), CP_UTF8);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(
+            table.invoke(CONIO_IAT + 8, GuestArgs { rcx: u64::from(STD_INPUT_HANDLE), ..GuestArgs::default() }, base, &mut mem),
+            STDIN_HANDLE
+        );
+        let read = GuestArgs {
+            rcx: STDIN_HANDLE,
+            rdx: base + CONIO_BUF_RVA as u64,
+            r8: 2,
+            r9: base + CONIO_COUNT_RVA as u64,
+            rsp,
+            ..GuestArgs::default()
+        };
+        assert_eq!(table.invoke(CONIO_IAT + 16, read, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u32::from_le_bytes(mem[0x3020..0x3024].try_into().unwrap()), 2);
+        assert_eq!(wide_text(&mem, CONIO_BUF_RVA as usize), "Hi");
+        assert_eq!(table.invoke(CONIO_IAT + 16, read, base, &mut mem), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x3020..0x3024].try_into().unwrap()), 0);
+        assert_eq!(table.invoke(CONIO_IAT + 16, GuestArgs { rcx: STDOUT_HANDLE, ..read }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        mem[0x3E20..0x3E28].copy_from_slice(&1u64.to_le_bytes());
+        assert_eq!(table.invoke(CONIO_IAT + 16, read, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        mem[0x3E20..0x3E28].copy_from_slice(&0u64.to_le_bytes());
+
+        let write = GuestArgs {
+            rcx: STDOUT_HANDLE,
+            rdx: base + CONIO_TEXT_RVA as u64,
+            r8: 2,
+            r9: base + CONIO_COUNT_RVA as u64,
+            rsp,
+            ..GuestArgs::default()
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(CONIO_IAT + 24, write, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.console_out, "Yo");
+        assert_eq!(table.invoke(CONIO_IAT + 24, GuestArgs { rcx: STDERR_HANDLE, ..write }, base, &mut mem), 1);
+        assert_eq!(table.console_out, "YoYo");
+        assert_eq!(table.invoke(CONIO_IAT + 24, GuestArgs { rcx: STDIN_HANDLE, ..write }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        mem[0x3E20..0x3E28].copy_from_slice(&1u64.to_le_bytes());
+        assert_eq!(table.invoke(CONIO_IAT + 24, write, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.console_out, "YoYo");
+        mem[0x3E20..0x3E28].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            table.invoke(CONIO_IAT + 32, GuestArgs { rcx: 0, rdx: CONIO_STDOUT, ..GuestArgs::default() }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        teb::set_last_error(7);
+        assert_eq!(
+            table.invoke(
+                CONIO_IAT + 32,
+                GuestArgs { rcx: u64::from(STD_OUTPUT_HANDLE), rdx: CONIO_STDOUT, ..GuestArgs::default() },
+                base,
+                &mut mem
+            ),
+            1
+        );
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(
+            table.invoke(CONIO_IAT + 8, GuestArgs { rcx: u64::from(STD_OUTPUT_HANDLE), ..GuestArgs::default() }, base, &mut mem),
+            CONIO_STDOUT
+        );
+        assert_eq!(table.invoke(CONIO_IAT + 24, write, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        let replaced = GuestArgs { rcx: CONIO_STDOUT, rdx: base + CONIO_COUNT_RVA as u64, ..GuestArgs::default() };
+        assert_eq!(table.console_mode(replaced, base, &mut mem), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x3020..0x3024].try_into().unwrap()), CONSOLE_MODE_OUTPUT);
+        assert_eq!(table.console_mode(GuestArgs { rcx: STDOUT_HANDLE, ..replaced }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert!(table.log().is_empty());
     }
 }
