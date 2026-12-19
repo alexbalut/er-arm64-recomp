@@ -120,6 +120,14 @@ const DRIVE_NO_ROOT_DIR: u64 = 1;
 const DRIVE_FIXED: u64 = 3;
 const DISK_FREE: u64 = 0x4000_0000;
 const DISK_TOTAL: u64 = 0x8000_0000;
+const SECTORS_PER_CLUSTER: u32 = 8;
+const BYTES_PER_SECTOR: u32 = 512;
+const FREE_CLUSTERS: u32 = 0x4_0000;
+const TOTAL_CLUSTERS: u32 = 0x8_0000;
+const ERROR_OPERATION_ABORTED: u32 = 995;
+const ERROR_IO_INCOMPLETE: u32 = 996;
+const OVERLAPPED_CB: u64 = 32;
+const CANCEL_CAP: usize = 8;
 const INVALID_HANDLE: u64 = u64::MAX;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
@@ -533,6 +541,27 @@ pub const DISK_TOTAL_RVA: u32 = 0x3038;
 /// `.data` total-free count filled by `GetDiskFreeSpaceExW`.
 pub const DISK_TOTAL_FREE_RVA: u32 = 0x3040;
 
+/// IAT base of [`guest_program_io`].
+pub const IO_IAT: u32 = 0x2050;
+/// KERNEL32 names imported by [`guest_program_io`], in call order.
+pub const IO_NAMES: &[&str] = &["CreatePipe", "GetDiskFreeSpaceW", "CancelIo", "GetOverlappedResult"];
+/// `.data` read handle filled by `CreatePipe` in [`guest_program_io`].
+pub const IO_READ_RVA: u32 = 0x3000;
+/// `.data` write handle filled by `CreatePipe` in [`guest_program_io`].
+pub const IO_WRITE_RVA: u32 = 0x3008;
+/// `.data` sectors-per-cluster dword filled by `GetDiskFreeSpaceW`.
+pub const IO_SECTORS_RVA: u32 = 0x3010;
+/// `.data` bytes-per-sector dword filled by `GetDiskFreeSpaceW`.
+pub const IO_BYTES_RVA: u32 = 0x3014;
+/// `.data` free-cluster dword filled by `GetDiskFreeSpaceW`.
+pub const IO_FREE_RVA: u32 = 0x3018;
+/// `.data` total-cluster dword filled by `GetDiskFreeSpaceW`.
+pub const IO_TOTAL_RVA: u32 = 0x301C;
+/// `.data` `OVERLAPPED` passed to `GetOverlappedResult`. It is not completed.
+pub const IO_OVERLAPPED_RVA: u32 = 0x3020;
+/// `.data` byte-count dword. `GetOverlappedResult` leaves it unchanged.
+pub const IO_TRANSFERRED_RVA: u32 = 0x3040;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -681,6 +710,9 @@ enum HostFn {
     PeekNamedPipe,
     GetDriveTypeW,
     GetDiskFreeSpaceExW,
+    GetDiskFreeSpaceW,
+    CancelIo,
+    GetOverlappedResult,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -773,6 +805,7 @@ pub struct ThunkTable {
     threads: Vec<GuestThread>,
     ctrl_handlers: Vec<u64>,
     pipes: Vec<GuestPipe>,
+    cancelled: Vec<u64>,
 }
 
 impl ThunkTable {
@@ -816,6 +849,7 @@ impl ThunkTable {
             threads: Vec::new(),
             ctrl_handlers: Vec::new(),
             pipes: Vec::new(),
+            cancelled: Vec::new(),
         })
     }
 
@@ -933,6 +967,9 @@ impl ThunkTable {
                 HostFn::PeekNamedPipe => Action::PeekNamedPipe,
                 HostFn::GetDriveTypeW => Action::GetDriveTypeW,
                 HostFn::GetDiskFreeSpaceExW => Action::GetDiskFreeSpaceExW,
+                HostFn::GetDiskFreeSpaceW => Action::GetDiskFreeSpaceW,
+                HostFn::CancelIo => Action::CancelIo,
+                HostFn::GetOverlappedResult => Action::GetOverlappedResult,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1077,6 +1114,9 @@ impl ThunkTable {
             Action::PeekNamedPipe => self.peek_pipe(args, mem_base, mem),
             Action::GetDriveTypeW => self.drive_type(args, mem_base, mem),
             Action::GetDiskFreeSpaceExW => self.disk_space(args, mem_base, mem),
+            Action::GetDiskFreeSpaceW => self.disk_free(args, mem_base, mem),
+            Action::CancelIo => self.cancel_io(args.rcx),
+            Action::GetOverlappedResult => self.overlapped_result(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1385,6 +1425,15 @@ impl ThunkTable {
                 HostFn::GetDriveTypeW => out.push_str("      g->gpr[0] = host_drive_type(g, g->gpr[1]);\n"),
                 HostFn::GetDiskFreeSpaceExW => out.push_str(
                     "      g->gpr[0] = host_disk_space(g, g->gpr[1], g->gpr[2], g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetDiskFreeSpaceW => out.push_str(
+                    "      g->gpr[0] = host_disk_free(g, g->gpr[1], g->gpr[2], g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::CancelIo => out.push_str(
+                    "      g->gpr[0] = host_cancel_io(g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetOverlappedResult => out.push_str(
+                    "      g->gpr[0] = host_overlapped(g, g->gpr[1], g->gpr[2], g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -2120,6 +2169,88 @@ impl ThunkTable {
             }
         }
         1
+    }
+
+    fn disk_free(&self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let Some(root) = self.file_root.as_deref() else {
+            teb::set_last_error(ERROR_PATH_NOT_FOUND);
+            return 0;
+        };
+        if args.rcx != 0 {
+            let Some(text) = read_wstr(mem_base, mem, args.rcx) else {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            if !text.is_empty() && !drive_root(&text) {
+                if let Err(err) = crate::files::dir_under(root, &text) {
+                    teb::set_last_error(dir_edit_error(&err, false));
+                    return 0;
+                }
+            }
+        }
+        let Some(total) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let slots = [
+            (args.rdx, SECTORS_PER_CLUSTER),
+            (args.r8, BYTES_PER_SECTOR),
+            (args.r9, FREE_CLUSTERS),
+            (total, TOTAL_CLUSTERS),
+        ];
+        if slots.iter().any(|(ptr, _)| *ptr != 0 && guest_off(mem_base, mem.len(), *ptr, 4).is_none()) {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        for (ptr, value) in slots {
+            if ptr != 0 && write_u32(mem_base, mem, ptr, value).is_none() {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+        }
+        1
+    }
+
+    fn io_handle(&self, handle: u64) -> bool {
+        (self.open_file.is_some() && handle == FILE_HANDLE) || self.is_pipe(handle)
+    }
+
+    fn cancel_io(&mut self, handle: u64) -> u64 {
+        if !self.io_handle(handle) {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if self.cancelled.contains(&handle) {
+            return 1;
+        }
+        if self.cancelled.len() >= CANCEL_CAP {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        self.cancelled.push(handle);
+        1
+    }
+
+    /// No overlapped operation is started. `bWait` does not block.
+    /// A cancelled handle reports `ERROR_OPERATION_ABORTED`. Any other live
+    /// file or pipe handle reports `ERROR_IO_INCOMPLETE`. The byte count is not written.
+    fn overlapped_result(&self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
+        if !self.io_handle(args.rcx) {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let overlapped_ok = args.rdx != 0 && guest_off(mem_base, mem.len(), args.rdx, OVERLAPPED_CB).is_some();
+        let count_ok = args.r8 != 0 && guest_off(mem_base, mem.len(), args.r8, 4).is_some();
+        if !overlapped_ok || !count_ok {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        teb::set_last_error(if self.cancelled.contains(&args.rcx) {
+            ERROR_OPERATION_ABORTED
+        } else {
+            ERROR_IO_INCOMPLETE
+        });
+        0
     }
 
     fn create_directory(&self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
@@ -2931,6 +3062,9 @@ enum Action {
     PeekNamedPipe,
     GetDriveTypeW,
     GetDiskFreeSpaceExW,
+    GetDiskFreeSpaceW,
+    CancelIo,
+    GetOverlappedResult,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -3397,6 +3531,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_thread_support());
     out.push_str(&emit_pipe_support());
     out.push_str(&emit_disk_support());
+    out.push_str(&emit_io_support());
     out
 }
 
@@ -4685,6 +4820,93 @@ static uint64_t host_disk_space(Guest* g, uint64_t path, uint64_t free_ptr, uint
     )
 }
 
+fn emit_io_support() -> String {
+    format!(
+        r#"static uint64_t host_cancelled[8];
+static int host_cancelled_n;
+static int host_io_handle(uint64_t handle) {{
+  if (host_file_open && handle == {file_handle}ull) return 1;
+  return host_is_pipe(handle);
+}}
+static int host_was_cancelled(uint64_t handle) {{
+  for (int i = 0; i < host_cancelled_n; i++) if (host_cancelled[i] == handle) return 1;
+  return 0;
+}}
+static uint64_t host_disk_free(Guest* g, uint64_t path, uint64_t sectors_ptr, uint64_t bytes_ptr, uint64_t free_ptr) {{
+  host_io_error = 0;
+  if (!host_file_root_set) {{ host_io_error = {missing_path}; return 0; }}
+  int named = 0;
+  if (path != 0) {{
+    uint16_t first = 1;
+    if (!host_read_u16(g, path, &first)) {{ host_io_error = {bad}; return 0; }}
+    if (first != 0) {{
+      char shown[260];
+      if (!host_wide_text(g, path, shown, 260)) {{ host_io_error = {bad}; return 0; }}
+      if (!host_drive_root_text(shown)) {{
+        char name[260];
+        char full[1024];
+        if (!host_simple_name(g, path, name, 260) || !host_join_root(full, 1024, name)) {{ host_io_error = {bad}; return 0; }}
+        struct stat st;
+        if (stat(full, &st) != 0) {{ host_io_error = {missing_path}; return 0; }}
+        if (!S_ISDIR(st.st_mode)) {{ host_io_error = {not_dir}; return 0; }}
+        named = 1;
+      }}
+    }}
+  }}
+  if (!named) {{
+    struct stat st;
+    if (stat(host_file_root, &st) != 0 || !S_ISDIR(st.st_mode)) {{ host_io_error = {missing_path}; return 0; }}
+  }}
+  uint64_t total_ptr = 1;
+  if (!host_read_u64(g, g->gpr[4] + 0x20ull, &total_ptr)) {{ host_io_error = {bad}; return 0; }}
+  uint64_t ptrs[4] = {{ sectors_ptr, bytes_ptr, free_ptr, total_ptr }};
+  uint32_t vals[4] = {{ {sectors}u, {bytes}u, {free_clusters}u, {total_clusters}u }};
+  uint64_t ignore = 0;
+  for (int i = 0; i < 4; i++) {{
+    if (ptrs[i] != 0 && !host_range(g, ptrs[i], 4, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  }}
+  for (int i = 0; i < 4; i++) {{
+    if (ptrs[i] != 0 && !host_write_u32(g, ptrs[i], vals[i])) {{ host_io_error = {bad}; return 0; }}
+  }}
+  return 1;
+}}
+static uint64_t host_cancel_io(uint64_t handle) {{
+  host_io_error = 0;
+  if (!host_io_handle(handle)) {{ host_io_error = {bad_handle}; return 0; }}
+  if (host_was_cancelled(handle)) return 1;
+  if (host_cancelled_n >= {cancel_cap}) {{ host_io_error = {bad}; return 0; }}
+  host_cancelled[host_cancelled_n++] = handle;
+  return 1;
+}}
+static uint64_t host_overlapped(Guest* g, uint64_t handle, uint64_t overlapped, uint64_t count_ptr, uint64_t wait_flag) {{
+  host_io_error = 0;
+  (void)wait_flag;
+  if (!host_io_handle(handle)) {{ host_io_error = {bad_handle}; return 0; }}
+  uint64_t ignore = 0;
+  if (overlapped == 0 || !host_range(g, overlapped, {overlapped_cb}ull, &ignore) || count_ptr == 0 || !host_range(g, count_ptr, 4, &ignore)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  host_io_error = host_was_cancelled(handle) ? {aborted}u : {incomplete}u;
+  return 0;
+}}
+"#,
+        file_handle = FILE_HANDLE,
+        missing_path = ERROR_PATH_NOT_FOUND,
+        bad = ERROR_INVALID_PARAMETER,
+        not_dir = ERROR_DIRECTORY,
+        sectors = SECTORS_PER_CLUSTER,
+        bytes = BYTES_PER_SECTOR,
+        free_clusters = FREE_CLUSTERS,
+        total_clusters = TOTAL_CLUSTERS,
+        bad_handle = ERROR_INVALID_HANDLE,
+        cancel_cap = CANCEL_CAP,
+        overlapped_cb = OVERLAPPED_CB,
+        aborted = ERROR_OPERATION_ABORTED,
+        incomplete = ERROR_IO_INCOMPLETE,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -4797,6 +5019,9 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "PeekNamedPipe") => HostFn::PeekNamedPipe,
         ("kernel32" | "kernelbase", "GetDriveTypeW") => HostFn::GetDriveTypeW,
         ("kernel32" | "kernelbase", "GetDiskFreeSpaceExW") => HostFn::GetDiskFreeSpaceExW,
+        ("kernel32" | "kernelbase", "GetDiskFreeSpaceW") => HostFn::GetDiskFreeSpaceW,
+        ("kernel32" | "kernelbase", "CancelIo") => HostFn::CancelIo,
+        ("kernel32" | "kernelbase", "GetOverlappedResult") => HostFn::GetOverlappedResult,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -7412,6 +7637,65 @@ fn disk_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// Synthetic program that reads cluster counts and records a cancelled pipe.
+/// `GetOverlappedResult` does not complete an operation.
+pub fn guest_program_io() -> Vec<u8> {
+    build_guest("KERNEL32.dll", IO_NAMES, &io_code(), &[], &[])
+}
+
+fn io_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| IO_IAT + index * 8;
+    a.lea(0x0D, IO_READ_RVA);
+    a.lea(0x15, IO_WRITE_RVA);
+    a.bytes(&[0x45, 0x33, 0xC0, 0x45, 0x33, 0xC9]);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_rax_rip(IO_READ_RVA);
+    a.cmp_rax_u64(PIPE_READ_BASE, &mut fail);
+
+    a.lea(0x0D, IO_TOTAL_RVA);
+    a.bytes(&[0x48, 0x89, 0xC8]);
+    a.store_rsp_rax(0x20);
+    a.bytes(&[0x33, 0xC9]);
+    a.lea(0x15, IO_SECTORS_RVA);
+    a.lea_rex(0x4C, 0x05, IO_BYTES_RVA);
+    a.lea_rex(0x4C, 0x0D, IO_FREE_RVA);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(IO_SECTORS_RVA);
+    a.cmp_rax_i8(SECTORS_PER_CLUSTER as u8, &mut fail);
+    a.mov_eax_rip(IO_BYTES_RVA);
+    a.mov_imm32(false, 1, BYTES_PER_SECTOR);
+    a.bytes(&[0x39, 0xC8]);
+    fail.push(a.jcc32(5));
+    a.mov_eax_rip(IO_FREE_RVA);
+    a.mov_imm32(false, 1, FREE_CLUSTERS);
+    a.bytes(&[0x39, 0xC8]);
+    fail.push(a.jcc32(5));
+    a.mov_eax_rip(IO_TOTAL_RVA);
+    a.mov_imm32(false, 1, TOTAL_CLUSTERS);
+    a.bytes(&[0x39, 0xC8]);
+    fail.push(a.jcc32(5));
+
+    a.mov_rax_rip(IO_READ_RVA);
+    a.bytes(&[0x48, 0x89, 0xC1]);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.mov_rax_rip(IO_READ_RVA);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+    a.lea(0x15, IO_OVERLAPPED_RVA);
+    a.lea_rex(0x4C, 0x05, IO_TRANSFERRED_RVA);
+    a.bytes(&[0x45, 0x33, 0xC9, 0x48, 0x89, 0xD9]);
+    a.call_iat(slot(3));
+    a.fail_if_rax_nonzero(&mut fail);
+    a.mov_eax_rip(IO_TRANSFERRED_RVA);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.ret_42(fail)
+}
+
 fn hint_span(name: &str) -> u32 {
     let n = 2 + name.len() + 1;
     (n + (n & 1)) as u32
@@ -9695,6 +9979,151 @@ mod tests {
         assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
         assert_eq!(table.invoke(DISK_IAT + 24, GuestArgs { rdx: 1, ..space }, base, &mut mem), 0);
         assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(table.log().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn io_thunks_report_clusters_and_reject_overlapped_io() {
+        let _reset = ResetLastError;
+        assert_eq!(
+            u64::from(SECTORS_PER_CLUSTER) * u64::from(BYTES_PER_SECTOR) * u64::from(FREE_CLUSTERS),
+            DISK_FREE
+        );
+        assert_eq!(
+            u64::from(SECTORS_PER_CLUSTER) * u64::from(BYTES_PER_SECTOR) * u64::from(TOTAL_CLUSTERS),
+            DISK_TOTAL
+        );
+        let file = guest_program_io();
+        assert!(io_code().len() <= 0x400, "code {}", io_code().len());
+        assert_eq!(import_names(&file), IO_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, IO_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let rsp = base + 0x3E00;
+        mem[0x3E20..0x3E28].copy_from_slice(&0u64.to_le_bytes());
+        let free = GuestArgs {
+            rcx: 0,
+            rdx: base + IO_SECTORS_RVA as u64,
+            r8: base + IO_BYTES_RVA as u64,
+            r9: base + IO_FREE_RVA as u64,
+            rsp,
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(IO_IAT + 8, free, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_PATH_NOT_FOUND);
+
+        let root = std::env::temp_dir().join(format!("er-runtime-io-thunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        table.set_file_root(&root);
+        let opened = GuestArgs {
+            rcx: base + IO_READ_RVA as u64,
+            rdx: base + IO_WRITE_RVA as u64,
+            ..GuestArgs::default()
+        };
+        assert_eq!(table.invoke(IO_IAT, opened, base, &mut mem), 1);
+        assert_eq!(u64::from_le_bytes(mem[0x3000..0x3008].try_into().unwrap()), PIPE_READ_BASE);
+
+        for off in [0x3010usize, 0x3014, 0x3018, 0x301C] {
+            mem[off..off + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        }
+        mem[0x3E20..0x3E28].copy_from_slice(&(base + IO_TOTAL_RVA as u64).to_le_bytes());
+        assert_eq!(table.invoke(IO_IAT + 8, GuestArgs { rdx: 1, ..free }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(u32::from_le_bytes(mem[0x3014..0x3018].try_into().unwrap()), 0xFFFF_FFFF);
+        assert_eq!(u32::from_le_bytes(mem[0x301C..0x3020].try_into().unwrap()), 0xFFFF_FFFF);
+
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(IO_IAT + 8, free, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u32::from_le_bytes(mem[0x3010..0x3014].try_into().unwrap()), SECTORS_PER_CLUSTER);
+        assert_eq!(u32::from_le_bytes(mem[0x3014..0x3018].try_into().unwrap()), BYTES_PER_SECTOR);
+        assert_eq!(u32::from_le_bytes(mem[0x3018..0x301C].try_into().unwrap()), FREE_CLUSTERS);
+        assert_eq!(u32::from_le_bytes(mem[0x301C..0x3020].try_into().unwrap()), TOTAL_CLUSTERS);
+        mem[0x3E20..0x3E28].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            table.invoke(IO_IAT + 8, GuestArgs { rdx: 0, r8: 0, r9: 0, rsp, ..GuestArgs::default() }, base, &mut mem),
+            1
+        );
+
+        put_wstr(&mut mem, 0x2500, "Game");
+        assert_eq!(table.invoke(IO_IAT + 8, GuestArgs { rcx: base + 0x2500, ..free }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_PATH_NOT_FOUND);
+        std::fs::create_dir(root.join("Game")).unwrap();
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(IO_IAT + 8, GuestArgs { rcx: base + 0x2500, ..free }, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        put_wstr(&mut mem, 0x2520, r"C:\");
+        assert_eq!(table.invoke(IO_IAT + 8, GuestArgs { rcx: base + 0x2520, ..free }, base, &mut mem), 1);
+        std::fs::write(root.join("note.txt"), b"Hi").unwrap();
+        put_wstr(&mut mem, 0x2540, "note.txt");
+        assert_eq!(table.invoke(IO_IAT + 8, GuestArgs { rcx: base + 0x2540, ..free }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_DIRECTORY);
+        put_wstr(&mut mem, 0x2560, "Missing");
+        assert_eq!(table.invoke(IO_IAT + 8, GuestArgs { rcx: base + 0x2560, ..free }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_PATH_NOT_FOUND);
+        put_wstr(&mut mem, 0x2580, r"..\..");
+        assert_eq!(table.invoke(IO_IAT + 8, GuestArgs { rcx: base + 0x2580, ..free }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(IO_IAT + 8, GuestArgs { rsp: 0, ..free }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        mem[0x3040..0x3044].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let result = GuestArgs {
+            rcx: PIPE_READ_BASE,
+            rdx: base + IO_OVERLAPPED_RVA as u64,
+            r8: base + IO_TRANSFERRED_RVA as u64,
+            r9: 0,
+            ..GuestArgs::default()
+        };
+        assert_eq!(table.invoke(IO_IAT + 24, result, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_IO_INCOMPLETE);
+        assert_eq!(u32::from_le_bytes(mem[0x3040..0x3044].try_into().unwrap()), 0xFFFF_FFFF);
+        assert_eq!(
+            table.invoke(IO_IAT + 16, GuestArgs { rcx: STDOUT_HANDLE, ..GuestArgs::default() }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.invoke(IO_IAT + 24, GuestArgs { rcx: STDOUT_HANDLE, ..result }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.invoke(IO_IAT + 24, GuestArgs { rdx: 0, ..result }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(IO_IAT + 24, GuestArgs { r8: 0, ..result }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(u32::from_le_bytes(mem[0x3040..0x3044].try_into().unwrap()), 0xFFFF_FFFF);
+
+        teb::set_last_error(7);
+        assert_eq!(
+            table.invoke(IO_IAT + 16, GuestArgs { rcx: PIPE_READ_BASE, ..GuestArgs::default() }, base, &mut mem),
+            1
+        );
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.cancelled, vec![PIPE_READ_BASE]);
+        assert_eq!(
+            table.invoke(IO_IAT + 16, GuestArgs { rcx: PIPE_READ_BASE, ..GuestArgs::default() }, base, &mut mem),
+            1
+        );
+        assert_eq!(table.cancelled, vec![PIPE_READ_BASE]);
+        assert_eq!(table.invoke(IO_IAT + 24, GuestArgs { r9: 1, ..result }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_OPERATION_ABORTED);
+        assert_eq!(u32::from_le_bytes(mem[0x3040..0x3044].try_into().unwrap()), 0xFFFF_FFFF);
+        assert_eq!(table.invoke(IO_IAT + 24, GuestArgs { rcx: PIPE_READ_BASE + 1, ..result }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_IO_INCOMPLETE);
+
+        table.open_file = Some(OpenFile { bytes: Vec::new(), pos: 0, writable: false, path: root.join("unused") });
+        assert_eq!(table.invoke(IO_IAT + 16, GuestArgs { rcx: FILE_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert!(table.cancelled.contains(&FILE_HANDLE));
+        assert_eq!(table.invoke(IO_IAT + 24, GuestArgs { rcx: FILE_HANDLE, ..result }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_OPERATION_ABORTED);
+        table.open_file = None;
+        assert_eq!(table.invoke(IO_IAT + 16, GuestArgs { rcx: FILE_HANDLE, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.invoke(IO_IAT + 24, GuestArgs { rcx: FILE_HANDLE, ..result }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
         assert!(table.log().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
