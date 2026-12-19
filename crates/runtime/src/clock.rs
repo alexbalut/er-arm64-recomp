@@ -28,6 +28,20 @@ pub fn get_tick_count() -> u32 {
     get_tick_count64() as u32
 }
 
+/// 100-nanosecond intervals since 1601-01-01 UTC. This is a Win32 `FILETIME`.
+pub fn system_time_as_file_time() -> u64 {
+    let dur = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let ticks = dur.as_secs().saturating_mul(10_000_000).saturating_add(u64::from(dur.subsec_nanos() / 100));
+    ticks.saturating_add(116_444_736_000_000_000)
+}
+
+pub fn sleep_ms(ms: u32) {
+    if ms == 0 {
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(u64::from(ms)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

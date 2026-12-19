@@ -43,6 +43,69 @@ pub fn attributes_under(root: &Path, win_path: &str) -> io::Result<u32> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedFile {
+    pub name: String,
+    pub directory: bool,
+    pub size: u64,
+}
+
+/// Names under `win_path`. `*`, `*.*`, and a trailing `\*` list that directory.
+/// A path to one file returns that file. Results are sorted case-insensitively.
+pub fn list_under(root: &Path, win_path: &str) -> io::Result<Vec<ListedFile>> {
+    let slash = win_path.replace('\\', "/");
+    let bare = slash.trim().trim_end_matches('/');
+    if bare.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
+    }
+    if bare == "*" || bare == "*.*" {
+        return list_dir(root);
+    }
+    let (dir_text, listing) = if let Some(dir) = bare.strip_suffix("/*.*") {
+        (dir, true)
+    } else if let Some(dir) = bare.strip_suffix("/*") {
+        (dir, true)
+    } else {
+        (bare, false)
+    };
+    if listing {
+        if dir_text.is_empty() {
+            return list_dir(root);
+        }
+        let path = lookup_under(root, dir_text)?;
+        if !std::fs::metadata(&path)?.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a directory"));
+        }
+        return list_dir(&path);
+    }
+    let path = lookup_under(root, dir_text)?;
+    let meta = std::fs::metadata(&path)?;
+    if meta.is_dir() {
+        return list_dir(&path);
+    }
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    if name.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty name"));
+    }
+    Ok(vec![ListedFile { name, directory: false, size: meta.len() }])
+}
+
+fn list_dir(dir: &Path) -> io::Result<Vec<ListedFile>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "." || name == ".." {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        let directory = meta.is_dir();
+        out.push(ListedFile { name, directory, size: if directory { 0 } else { meta.len() } });
+    }
+    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    Ok(out)
+}
+
 fn lookup_under(root: &Path, win_path: &str) -> io::Result<PathBuf> {
     let rel = normalize_win_path(win_path);
     if rel.is_empty() {
@@ -56,19 +119,19 @@ fn lookup_under(root: &Path, win_path: &str) -> io::Result<PathBuf> {
 }
 
 fn match_component(dir: &Path, name: &str) -> io::Result<PathBuf> {
-    let exact = dir.join(name);
-    if exact.exists() {
-        return Ok(exact);
-    }
-    let want = name.to_ascii_lowercase();
-    let entries = std::fs::read_dir(dir)?;
-    for entry in entries {
+    let mut found = None;
+    for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_name().to_string_lossy().eq_ignore_ascii_case(&want) {
-            return Ok(entry.path());
+        let file_name = entry.file_name();
+        let text = file_name.to_string_lossy();
+        if text.eq_ignore_ascii_case(name) {
+            if text == name {
+                return Ok(entry.path());
+            }
+            found = Some(entry.path());
         }
     }
-    Err(io::Error::new(io::ErrorKind::NotFound, name.to_string()))
+    found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_string()))
 }
 
 #[cfg(test)]
@@ -86,6 +149,16 @@ mod tests {
         assert_eq!(bytes, b"slot");
         assert_eq!(attributes_under(&root, r"game\save.dat").unwrap(), 0x20);
         assert_eq!(attributes_under(&root, "Game").unwrap(), 0x10);
+        let listed = list_under(&root, "*").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "Game");
+        assert!(listed[0].directory);
+        let saved = list_under(&root, r"Game\*").unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "Save.DAT");
+        assert_eq!(saved[0].size, 4);
+        let one = list_under(&root, r"game\save.dat").unwrap();
+        assert_eq!(one[0].name, "Save.DAT");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

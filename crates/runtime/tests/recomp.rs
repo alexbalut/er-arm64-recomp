@@ -6,11 +6,13 @@ use std::process::Command;
 use lifter::ir::Ir;
 use lifter::{emit_suite, function_map, lift_image, map_flat, Case};
 use runtime::imports::{
-    guest_program, guest_program_crt, guest_program_file, guest_program_message, guest_program_os, guest_program_startup,
-    guest_program_steam, guest_program_tick, guest_program_window, CRT_IAT, CRT_NAMES, FILE_IAT, FILE_NAMES, GUEST_ENTRY_RVA,
+    guest_program, guest_program_crt, guest_program_dir, guest_program_file, guest_program_message, guest_program_os,
+    guest_program_path, guest_program_proc, guest_program_startup, guest_program_steam, guest_program_tick,
+    guest_program_window, CRT_IAT, CRT_NAMES, DIR_IAT, DIR_NAMES, FILE_IAT, FILE_NAMES, GUEST_ENTRY_RVA,
     GUEST_IAT_DOES_NOT_EXIST, GUEST_IAT_GET_LAST_ERROR, GUEST_IAT_SET_LAST_ERROR, MSG_IAT, MSG_NAMES, OS_FREQ_RVA,
     OS_IAT_GET_MODULE_HANDLE_A, OS_IAT_GET_PROC_ADDRESS, OS_IAT_LOAD_LIBRARY_A, OS_IAT_QPC, OS_IAT_QPF, OS_IAT_VIRTUAL_ALLOC,
-    STARTUP_IAT, STARTUP_NAMES, STEAM_IAT, STEAM_NAMES, TICK_IAT, TICK_NAMES, WINDOW_IAT, WINDOW_NAMES, ThunkTable,
+    PATH_IAT, PATH_NAMES, PROC_IAT, PROC_NAMES, STARTUP_IAT, STARTUP_NAMES, STEAM_IAT, STEAM_NAMES, TICK_IAT, TICK_NAMES,
+    WINDOW_IAT, WINDOW_NAMES, ThunkTable,
 };
 
 #[test]
@@ -267,4 +269,35 @@ fn tick_guest_recompiles_and_compares_two_counts() {
 #[test]
 fn message_guest_recompiles_and_checks_the_queue() {
     recomp_returns_42("message", guest_program_message(), &slots(MSG_IAT, MSG_NAMES));
+}
+
+#[test]
+fn dir_guest_recompiles_and_lists_the_root() {
+    let root = std::env::temp_dir().join(format!("er-recomp-dir-root-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("guest.txt"), b"Hi").unwrap();
+    std::fs::write(root.join("Note.dat"), b"ab").unwrap();
+    let names = slots(DIR_IAT, DIR_NAMES);
+    let imports = [names[0], names[1], names[2], names[2], names[3], names[4], names[5], names[5], names[6]];
+    recomp_with_root("dir", guest_program_dir(), &imports, Some(&root));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn path_guest_recompiles_and_changes_directory() {
+    let root = std::env::temp_dir().join(format!("er-recomp-path-root-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("Game")).unwrap();
+    let names = slots(PATH_IAT, PATH_NAMES);
+    let imports = [names[0], names[1], names[0], names[2], names[1], names[0]];
+    recomp_with_root("path", guest_program_path(), &imports, Some(&root));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn proc_guest_recompiles_and_checks_ids() {
+    let names = slots(PROC_IAT, PROC_NAMES);
+    let imports = [names[0], names[0], names[1], names[1], names[2], names[2], names[3]];
+    recomp_returns_42("proc", guest_program_proc(), &imports);
 }

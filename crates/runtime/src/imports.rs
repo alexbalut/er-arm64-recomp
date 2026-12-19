@@ -3,7 +3,8 @@
 //! The table is built from the PE import directories. Implemented names call
 //! host code: last-error, timing, the process heap, TLS, critical sections,
 //! virtual memory, command line and startup info, narrow/wide conversion,
-//! a USER32 window and a short message loop, one read-only file, module
+//! a USER32 window and a short message loop, one read-only file, a directory
+//! walk, the process current directory, process and thread ids, module
 //! lookup, and the offline Steam exports. Everything else is logged and
 //! returns 0. Guest bytes are not executed.
 
@@ -30,6 +31,7 @@ const MEM_RELEASE: u64 = 0x8000;
 const PAGE_READWRITE: u32 = 0x04;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -42,6 +44,12 @@ const GENERIC_READ: u64 = 0x8000_0000;
 const OPEN_EXISTING: u64 = 3;
 const INVALID_HANDLE: u64 = u64::MAX;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
+const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
+const FIND_DATA_CB: u64 = 592;
+const FIND_NAME_OFF: u64 = 44;
+const FILE_BEGIN: u32 = 0;
+const FILE_CURRENT: u32 = 1;
+const FILE_END: u32 = 2;
 const FILE_READ_CAP: usize = 4096;
 const NAME_CAP: usize = 259;
 const HEAP_ALIGN: u64 = 16;
@@ -66,6 +74,8 @@ pub const CLASS_ATOM: u64 = 0xC001;
 pub const HWND_GUEST: u64 = 0x0000_0001_0000_0030;
 /// `CreateFileW` handle for the one open read-only file.
 pub const FILE_HANDLE: u64 = 0x0000_0001_0000_0040;
+/// `FindFirstFileW` handle for the one live directory search.
+pub const FIND_HANDLE: u64 = 0x0000_0001_0000_0050;
 /// RVA of the UTF-16 command line in [`guest_program_startup`].
 pub const CMDLINE_RVA: u32 = 0x3100;
 /// Command line `GetCommandLineW` points at when that RVA is inside the image.
@@ -189,6 +199,57 @@ pub const FILE_READ_RVA: u32 = 0x3020;
 /// `.data` wide buffer filled by `GetModuleFileNameW`.
 pub const FILE_NAME_RVA: u32 = 0x3040;
 
+/// IAT base of [`guest_program_dir`].
+pub const DIR_IAT: u32 = 0x2068;
+/// IAT base of [`guest_program_path`].
+pub const PATH_IAT: u32 = 0x2048;
+/// IAT base of [`guest_program_proc`].
+pub const PROC_IAT: u32 = 0x2050;
+
+/// KERNEL32 names imported by [`guest_program_dir`], in call order.
+pub const DIR_NAMES: &[&str] = &[
+    "CreateFileW",
+    "GetFileSizeEx",
+    "SetFilePointer",
+    "CloseHandle",
+    "FindFirstFileW",
+    "FindNextFileW",
+    "FindClose",
+];
+/// KERNEL32 names imported by [`guest_program_path`], in call order.
+pub const PATH_NAMES: &[&str] = &["GetCurrentDirectoryW", "SetCurrentDirectoryW", "GetFullPathNameW"];
+/// KERNEL32 names imported by [`guest_program_proc`], in call order.
+pub const PROC_NAMES: &[&str] = &[
+    "GetCurrentProcessId",
+    "GetCurrentThreadId",
+    "GetSystemTimeAsFileTime",
+    "Sleep",
+];
+
+/// `.rdata` UTF-16 `guest.txt` in [`guest_program_dir`].
+pub const DIR_PATH_RVA: u32 = 0x2300;
+/// `.rdata` UTF-16 pattern `*`.
+pub const DIR_STAR_RVA: u32 = 0x2320;
+/// `.data` `WIN32_FIND_DATAW`.
+pub const DIR_FIND_RVA: u32 = 0x3000;
+/// `.data` qword written by `GetFileSizeEx`.
+pub const DIR_SIZE_RVA: u32 = 0x3280;
+
+/// `.rdata` directory name `Game` in [`guest_program_path`].
+pub const PATH_GAME_RVA: u32 = 0x2300;
+/// `.rdata` UTF-16 `..`.
+pub const PATH_DOTDOT_RVA: u32 = 0x2320;
+/// `.rdata` file name `Save.DAT`.
+pub const PATH_FILE_RVA: u32 = 0x2340;
+/// `.data` buffer for `GetCurrentDirectoryW`.
+pub const PATH_CWD_RVA: u32 = 0x3000;
+/// `.data` buffer for `GetFullPathNameW`.
+pub const PATH_FULL_RVA: u32 = 0x3100;
+/// `.data` pointer written through `lpFilePart`.
+pub const PATH_PART_RVA: u32 = 0x3200;
+/// `.data` `FILETIME` in [`guest_program_proc`].
+pub const PROC_TIME_RVA: u32 = 0x3000;
+
 /// `.data` critical section in [`guest_program_crt`].
 pub const CRT_CRIT_RVA: u32 = 0x3000;
 /// `.data` dword that receives the old page protection.
@@ -263,6 +324,18 @@ enum HostFn {
     CloseHandle,
     GetFileAttributesW,
     GetModuleFileNameW,
+    GetFileSizeEx,
+    SetFilePointer,
+    FindFirstFileW,
+    FindNextFileW,
+    FindClose,
+    GetCurrentDirectoryW,
+    SetCurrentDirectoryW,
+    GetFullPathNameW,
+    GetCurrentProcessId,
+    GetCurrentThreadId,
+    GetSystemTimeAsFileTime,
+    Sleep,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -297,6 +370,11 @@ struct OpenFile {
     pos: usize,
 }
 
+struct FindCursor {
+    entries: Vec<crate::files::ListedFile>,
+    pos: usize,
+}
+
 /// One thunk per IAT slot, plus a log of imports this runtime does not implement.
 #[derive(Default)]
 pub struct ThunkTable {
@@ -309,6 +387,8 @@ pub struct ThunkTable {
     window_visible: bool,
     file_root: Option<PathBuf>,
     open_file: Option<OpenFile>,
+    find: Option<FindCursor>,
+    cwd: String,
 }
 
 impl ThunkTable {
@@ -340,6 +420,8 @@ impl ThunkTable {
             window_visible: false,
             file_root: None,
             open_file: None,
+            find: None,
+            cwd: String::new(),
         })
     }
 
@@ -393,6 +475,18 @@ impl ThunkTable {
                 HostFn::CloseHandle => Action::CloseHandle,
                 HostFn::GetFileAttributesW => Action::GetFileAttributesW,
                 HostFn::GetModuleFileNameW => Action::GetModuleFileNameW,
+                HostFn::GetFileSizeEx => Action::GetFileSizeEx,
+                HostFn::SetFilePointer => Action::SetFilePointer,
+                HostFn::FindFirstFileW => Action::FindFirstFileW,
+                HostFn::FindNextFileW => Action::FindNextFileW,
+                HostFn::FindClose => Action::FindClose,
+                HostFn::GetCurrentDirectoryW => Action::GetCurrentDirectoryW,
+                HostFn::SetCurrentDirectoryW => Action::SetCurrentDirectoryW,
+                HostFn::GetFullPathNameW => Action::GetFullPathNameW,
+                HostFn::GetCurrentProcessId => Action::GetCurrentProcessId,
+                HostFn::GetCurrentThreadId => Action::GetCurrentThreadId,
+                HostFn::GetSystemTimeAsFileTime => Action::GetSystemTimeAsFileTime,
+                HostFn::Sleep => Action::Sleep,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -471,6 +565,21 @@ impl ThunkTable {
             Action::CloseHandle => self.close_handle(args.rcx),
             Action::GetFileAttributesW => self.file_attributes(args, mem_base, mem),
             Action::GetModuleFileNameW => module_file_name(args, mem_base, mem),
+            Action::GetFileSizeEx => self.file_size_ex(args, mem_base, mem),
+            Action::SetFilePointer => self.set_file_pointer(args, mem_base, mem),
+            Action::FindFirstFileW => self.find_first(args, mem_base, mem),
+            Action::FindNextFileW => self.find_next(args, mem_base, mem),
+            Action::FindClose => self.find_close(args.rcx),
+            Action::GetCurrentDirectoryW => self.current_directory(args, mem_base, mem),
+            Action::SetCurrentDirectoryW => self.set_directory(args, mem_base, mem),
+            Action::GetFullPathNameW => self.full_path(args, mem_base, mem),
+            Action::GetCurrentProcessId => u64::from(std::process::id()),
+            Action::GetCurrentThreadId => u64::from(teb::current_thread_id()),
+            Action::GetSystemTimeAsFileTime => system_time(mem_base, mem, args.rcx),
+            Action::Sleep => {
+                clock::sleep_ms(args.rcx as u32);
+                0
+            }
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -604,6 +713,38 @@ impl ThunkTable {
                 ),
                 HostFn::GetModuleFileNameW => out.push_str(
                     "      g->gpr[0] = host_module_file_name(g, g->gpr[1], g->gpr[2], (uint32_t)g->gpr[8]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetFileSizeEx => out.push_str(
+                    "      g->gpr[0] = host_file_size(g, g->gpr[1], g->gpr[2]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::SetFilePointer => out.push_str(
+                    "      g->gpr[0] = host_set_pointer(g, g->gpr[1], g->gpr[2], g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0xffffffffull) host_last_error = host_io_error;\n",
+                ),
+                HostFn::FindFirstFileW => out.push_str(
+                    "      g->gpr[0] = host_find_first(g, g->gpr[1], g->gpr[2]);\n      if (g->gpr[0] == ~0ull) host_last_error = host_io_error;\n",
+                ),
+                HostFn::FindNextFileW => out.push_str(
+                    "      g->gpr[0] = host_find_next(g, g->gpr[1], g->gpr[2]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::FindClose => out.push_str(
+                    "      g->gpr[0] = host_find_close(g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetCurrentDirectoryW => out.push_str(
+                    "      g->gpr[0] = host_get_cwd(g, (uint32_t)g->gpr[1], g->gpr[2]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::SetCurrentDirectoryW => out.push_str(
+                    "      g->gpr[0] = host_set_cwd(g, g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetFullPathNameW => out.push_str(
+                    "      g->gpr[0] = host_full_path(g, g->gpr[1], (uint32_t)g->gpr[2], g->gpr[8], g->gpr[9]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetCurrentProcessId => out.push_str("      g->gpr[0] = (uint64_t)getpid();\n"),
+                HostFn::GetCurrentThreadId => out.push_str("      g->gpr[0] = 1ull;\n"),
+                HostFn::GetSystemTimeAsFileTime => out.push_str(&format!(
+                    "      if (!host_write_u64(g, g->gpr[1], host_filetime_now())) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = 0;\n"
+                )),
+                HostFn::Sleep => out.push_str(
+                    "      if (g->gpr[1] != 0) { struct timespec req; req.tv_sec = (time_t)(g->gpr[1] / 1000ull); req.tv_nsec = (long)((g->gpr[1] % 1000ull) * 1000000ull); nanosleep(&req, 0); }\n      g->gpr[0] = 0;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -918,6 +1059,213 @@ impl ThunkTable {
         }
     }
 
+    fn file_size_ex(&self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let Some(file) = &self.open_file else {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        if args.rcx != FILE_HANDLE {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if write_u64(mem_base, mem, args.rdx, file.bytes.len() as u64).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        1
+    }
+
+    fn set_file_pointer(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let fail = |code| {
+            teb::set_last_error(code);
+            INVALID_SET_FILE_POINTER
+        };
+        let Some(file) = self.open_file.as_mut() else {
+            return fail(ERROR_INVALID_HANDLE);
+        };
+        if args.rcx != FILE_HANDLE {
+            return fail(ERROR_INVALID_HANDLE);
+        }
+        let delta = if args.r8 == 0 {
+            args.rdx as i32 as i64
+        } else {
+            let Some(high) = read_u32(mem_base, mem, args.r8) else {
+                return fail(ERROR_INVALID_PARAMETER);
+            };
+            let bits = (u64::from(high) << 32) | u64::from(args.rdx as u32);
+            bits as i64
+        };
+        let origin = match args.r9 as u32 {
+            FILE_BEGIN => 0,
+            FILE_CURRENT => file.pos as i64,
+            FILE_END => file.bytes.len() as i64,
+            _ => return fail(ERROR_INVALID_PARAMETER),
+        };
+        let next = origin + delta;
+        if next < 0 || next > file.bytes.len() as i64 {
+            return fail(ERROR_INVALID_PARAMETER);
+        }
+        file.pos = next as usize;
+        if args.r8 != 0 && write_u32(mem_base, mem, args.r8, (next >> 32) as u32).is_none() {
+            return fail(ERROR_INVALID_PARAMETER);
+        }
+        next as u32 as u64
+    }
+
+    fn find_first(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if self.find.is_some() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return INVALID_HANDLE;
+        }
+        let Some(root) = self.file_root.clone() else {
+            teb::set_last_error(ERROR_PATH_NOT_FOUND);
+            return INVALID_HANDLE;
+        };
+        let Some(pattern) = read_wstr(mem_base, mem, args.rcx) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return INVALID_HANDLE;
+        };
+        if guest_off(mem_base, mem.len(), args.rdx, FIND_DATA_CB).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return INVALID_HANDLE;
+        }
+        let entries = match crate::files::list_under(&root, &pattern) {
+            Ok(entries) if entries.is_empty() => {
+                teb::set_last_error(ERROR_FILE_NOT_FOUND);
+                return INVALID_HANDLE;
+            }
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                teb::set_last_error(ERROR_FILE_NOT_FOUND);
+                return INVALID_HANDLE;
+            }
+            Err(err) => {
+                teb::set_last_error(io_error(&err));
+                return INVALID_HANDLE;
+            }
+        };
+        if !write_find_data(mem_base, mem, args.rdx, &entries[0]) {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return INVALID_HANDLE;
+        }
+        self.find = Some(FindCursor { entries, pos: 1 });
+        FIND_HANDLE
+    }
+
+    fn find_next(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if self.find.is_none() || args.rcx != FIND_HANDLE {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let pos = self.find.as_ref().expect("find").pos;
+        let len = self.find.as_ref().expect("find").entries.len();
+        if pos >= len {
+            teb::set_last_error(ERROR_NO_MORE_FILES);
+            return 0;
+        }
+        let entry = self.find.as_ref().expect("find").entries[pos].clone();
+        if !write_find_data(mem_base, mem, args.rdx, &entry) {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        self.find.as_mut().expect("find").pos = pos + 1;
+        1
+    }
+
+    fn find_close(&mut self, handle: u64) -> u64 {
+        if handle == FIND_HANDLE && self.find.take().is_some() {
+            return 1;
+        }
+        teb::set_last_error(ERROR_INVALID_HANDLE);
+        0
+    }
+
+    fn current_directory(&self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        match write_counted_wide(mem_base, mem, args.rdx, args.rcx, &display_path(&self.cwd)) {
+            WideWrite::Ok(n) => n,
+            WideWrite::Short(n) => {
+                teb::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                n
+            }
+            WideWrite::Bad => {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                0
+            }
+        }
+    }
+
+    fn set_directory(&mut self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
+        let Some(root) = self.file_root.clone() else {
+            teb::set_last_error(ERROR_PATH_NOT_FOUND);
+            return 0;
+        };
+        let Some(text) = read_wstr(mem_base, mem, args.rcx) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if text.is_empty() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let rel = normalize_cwd(&self.cwd, &text);
+        let is_dir = if rel.is_empty() {
+            std::fs::metadata(&root).map(|meta| meta.is_dir()).unwrap_or(false)
+        } else {
+            match crate::files::attributes_under(&root, &rel) {
+                Ok(attr) => attr == 0x10,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                Err(_) => {
+                    teb::set_last_error(ERROR_INVALID_PARAMETER);
+                    return 0;
+                }
+            }
+        };
+        if !is_dir {
+            teb::set_last_error(ERROR_PATH_NOT_FOUND);
+            return 0;
+        }
+        self.cwd = rel;
+        1
+    }
+
+    fn full_path(&self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let Some(text) = read_wstr(mem_base, mem, args.rcx) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if text.is_empty() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let rel = normalize_cwd(&self.cwd, &text);
+        let display = display_path(&rel);
+        match write_counted_wide(mem_base, mem, args.r8, args.rdx, &display) {
+            WideWrite::Ok(n) => {
+                if args.r9 != 0 {
+                    let part = if rel.is_empty() {
+                        0
+                    } else {
+                        let index = display.rfind('\\').map(|at| at + 1).unwrap_or(0) as u64;
+                        args.r8.wrapping_add(index.wrapping_mul(2))
+                    };
+                    if write_u64(mem_base, mem, args.r9, part).is_none() {
+                        teb::set_last_error(ERROR_INVALID_PARAMETER);
+                        return 0;
+                    }
+                }
+                n
+            }
+            WideWrite::Short(n) => {
+                teb::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                n
+            }
+            WideWrite::Bad => {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                0
+            }
+        }
+    }
+
     fn proc_address(&self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
         let unknown_module = args.rcx != MODULE_KERNEL32 && args.rcx != MODULE_KERNELBASE;
         if unknown_module || args.rdx <= 0xFFFF {
@@ -972,6 +1320,18 @@ enum Action {
     CloseHandle,
     GetFileAttributesW,
     GetModuleFileNameW,
+    GetFileSizeEx,
+    SetFilePointer,
+    FindFirstFileW,
+    FindNextFileW,
+    FindClose,
+    GetCurrentDirectoryW,
+    SetCurrentDirectoryW,
+    GetFullPathNameW,
+    GetCurrentProcessId,
+    GetCurrentThreadId,
+    GetSystemTimeAsFileTime,
+    Sleep,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1384,7 +1744,264 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
         short_buf = ERROR_INSUFFICIENT_BUFFER,
         module_name = CMDLINE_TEXT,
     ));
+    out.push_str(&emit_walk_support());
     out
+}
+
+fn emit_walk_support() -> String {
+    format!(
+        r#"#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+static char host_find_name[64][260];
+static int host_find_dir[64];
+static uint64_t host_find_size[64];
+static int host_find_n;
+static int host_find_pos;
+static int host_find_open;
+static char host_cwd[260];
+static uint64_t host_filetime_now(void) {{
+  struct timespec ts;
+  if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+  return (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100ull + 116444736000000000ull;
+}}
+static int host_wide_text(Guest* g, uint64_t va, char* buf, int cap) {{
+  if (va == 0 || cap < 2) return 0;
+  int n = 0;
+  while (n + 1 < cap) {{
+    uint64_t off;
+    if (!host_range(g, va + (uint64_t)n * 2ull, 2, &off)) return 0;
+    unsigned char lo = g->mem[off];
+    unsigned char hi = g->mem[off + 1];
+    if (lo == 0 && hi == 0) {{ buf[n] = 0; return n > 0; }}
+    if (hi != 0 || lo < 0x20 || lo >= 0x80) return 0;
+    buf[n++] = (char)lo;
+  }}
+  return 0;
+}}
+static int host_norm(const char* in, char* out, int cap) {{
+  char parts[32][260];
+  int n = 0;
+  const char* p = in;
+  if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':') p += 2;
+  while (*p == '/' || *p == '\\') p++;
+  while (*p) {{
+    char comp[260];
+    int k = 0;
+    while (*p && *p != '/' && *p != '\\') {{ if (k + 1 < 260) comp[k++] = *p; p++; }}
+    comp[k] = 0;
+    while (*p == '/' || *p == '\\') p++;
+    if (k == 0 || strcmp(comp, ".") == 0) continue;
+    if (strcmp(comp, "..") == 0) {{ if (n > 0) n--; continue; }}
+    if (n >= 32) return 0;
+    snprintf(parts[n], 260, "%s", comp);
+    n++;
+  }}
+  out[0] = 0;
+  for (int i = 0; i < n; i++) {{
+    if (i && (int)strlen(out) + 1 < cap) strcat(out, "/");
+    if ((int)strlen(out) + (int)strlen(parts[i]) < cap) strcat(out, parts[i]);
+  }}
+  return 1;
+}}
+static void host_display(const char* rel, char* out, int cap) {{
+  if (rel[0] == 0) {{ snprintf(out, (size_t)cap, "\\"); return; }}
+  snprintf(out, (size_t)cap, "\\%s", rel);
+  for (char* p = out; *p; ++p) if (*p == '/') *p = '\\';
+}}
+static void host_sort_find(void) {{
+  for (int i = 1; i < host_find_n; i++) {{
+    char name[260];
+    int dir = host_find_dir[i];
+    uint64_t size = host_find_size[i];
+    memcpy(name, host_find_name[i], 260);
+    int j = i;
+    while (j > 0 && strcasecmp(host_find_name[j - 1], name) > 0) {{
+      memcpy(host_find_name[j], host_find_name[j - 1], 260);
+      host_find_dir[j] = host_find_dir[j - 1];
+      host_find_size[j] = host_find_size[j - 1];
+      j--;
+    }}
+    memcpy(host_find_name[j], name, 260);
+    host_find_dir[j] = dir;
+    host_find_size[j] = size;
+  }}
+}}
+static int host_add_dir(const char* dirpath) {{
+  DIR* d = opendir(dirpath);
+  if (!d) return 0;
+  struct dirent* ent;
+  while ((ent = readdir(d)) != 0) {{
+    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+    if (host_find_n >= 64) break;
+    char full[1024];
+    snprintf(full, sizeof(full), "%s/%s", dirpath, ent->d_name);
+    struct stat st;
+    int is_dir = 0;
+    uint64_t size = 0;
+    if (stat(full, &st) == 0) {{ is_dir = S_ISDIR(st.st_mode) ? 1 : 0; if (!is_dir) size = (uint64_t)st.st_size; }}
+    snprintf(host_find_name[host_find_n], 260, "%s", ent->d_name);
+    host_find_dir[host_find_n] = is_dir;
+    host_find_size[host_find_n] = size;
+    host_find_n++;
+  }}
+  closedir(d);
+  host_sort_find();
+  return 1;
+}}
+static int host_write_find(Guest* g, uint64_t va, int index) {{
+  if (!host_zero(g, va, 592)) return 0;
+  if (!host_write_u32(g, va, host_find_dir[index] ? 0x10u : 0x20u)) return 0;
+  if (!host_write_u32(g, va + 28, (uint32_t)(host_find_size[index] >> 32))) return 0;
+  if (!host_write_u32(g, va + 32, (uint32_t)host_find_size[index])) return 0;
+  const char* name = host_find_name[index];
+  for (int i = 0; name[i] && i < 259; i++) {{
+    if (!host_write_u16(g, va + 44 + (uint64_t)i * 2ull, (uint16_t)(unsigned char)name[i])) return 0;
+  }}
+  return 1;
+}}
+static int host_list_star(const char* text) {{
+  host_find_n = 0;
+  if (strcmp(text, "*") == 0 || strcmp(text, "*.*") == 0) return host_add_dir(host_file_root);
+  char norm[260];
+  char copy[260];
+  snprintf(copy, sizeof(copy), "%s", text);
+  size_t n = strlen(copy);
+  if (n >= 4 && strcmp(copy + n - 4, "\\*.*") == 0) copy[n - 4] = 0;
+  else if (n >= 4 && strcmp(copy + n - 4, "/*.*") == 0) copy[n - 4] = 0;
+  else if (n >= 2 && strcmp(copy + n - 2, "\\*") == 0) copy[n - 2] = 0;
+  else if (n >= 2 && strcmp(copy + n - 2, "/*") == 0) copy[n - 2] = 0;
+  if (!host_norm(copy, norm, 260)) return 0;
+  char full[1024];
+  if (norm[0] == 0) snprintf(full, sizeof(full), "%s", host_file_root);
+  else snprintf(full, sizeof(full), "%s/%s", host_file_root, norm);
+  struct stat st;
+  if (stat(full, &st) != 0) return 0;
+  if (S_ISDIR(st.st_mode)) return host_add_dir(full);
+  const char* slash = strrchr(norm, '/');
+  const char* base = slash ? slash + 1 : norm;
+  snprintf(host_find_name[0], 260, "%s", base);
+  host_find_dir[0] = 0;
+  host_find_size[0] = (uint64_t)st.st_size;
+  host_find_n = 1;
+  return 1;
+}}
+static uint64_t host_find_first(Guest* g, uint64_t path, uint64_t data) {{
+  host_io_error = 0;
+  if (host_find_open) {{ host_io_error = {bad}; return ~0ull; }}
+  if (!host_file_root_set) {{ host_io_error = {missing_path}; return ~0ull; }}
+  char text[260];
+  if (!host_wide_text(g, path, text, 260)) {{ host_io_error = {bad}; return ~0ull; }}
+  if (!host_list_star(text) || host_find_n == 0) {{ host_io_error = {not_found}; return ~0ull; }}
+  if (!host_write_find(g, data, 0)) {{ host_io_error = {bad}; return ~0ull; }}
+  host_find_pos = 1;
+  host_find_open = 1;
+  return {find_handle}ull;
+}}
+static uint64_t host_find_next(Guest* g, uint64_t handle, uint64_t data) {{
+  host_io_error = 0;
+  if (!host_find_open || handle != {find_handle}ull) {{ host_io_error = {bad_handle}; return 0; }}
+  if (host_find_pos >= host_find_n) {{ host_io_error = {no_more}; return 0; }}
+  if (!host_write_find(g, data, host_find_pos)) {{ host_io_error = {bad}; return 0; }}
+  host_find_pos++;
+  return 1;
+}}
+static uint64_t host_find_close(uint64_t handle) {{
+  host_io_error = 0;
+  if (host_find_open && handle == {find_handle}ull) {{ host_find_open = 0; host_find_n = 0; host_find_pos = 0; return 1; }}
+  host_io_error = {bad_handle};
+  return 0;
+}}
+static uint64_t host_file_size(Guest* g, uint64_t handle, uint64_t ptr) {{
+  host_io_error = 0;
+  if (!host_file_open || handle != {file_handle}ull) {{ host_io_error = {bad_handle}; return 0; }}
+  if (!host_write_u64(g, ptr, (uint64_t)host_file_len)) {{ host_io_error = {bad}; return 0; }}
+  return 1;
+}}
+static uint64_t host_set_pointer(Guest* g, uint64_t handle, uint64_t low, uint64_t high_ptr, uint64_t method) {{
+  host_io_error = 0;
+  if (!host_file_open || handle != {file_handle}ull) {{ host_io_error = {bad_handle}; return 0xffffffffull; }}
+  int64_t delta = (int32_t)low;
+  if (high_ptr != 0) {{
+    uint32_t high = 0;
+    if (!host_read_u32(g, high_ptr, &high)) {{ host_io_error = {bad}; return 0xffffffffull; }}
+    delta = ((int64_t)(int32_t)high << 32) | (uint32_t)low;
+  }}
+  int64_t origin = 0;
+  if (method == 0) origin = 0;
+  else if (method == 1) origin = host_file_pos;
+  else if (method == 2) origin = host_file_len;
+  else {{ host_io_error = {bad}; return 0xffffffffull; }}
+  int64_t next = origin + delta;
+  if (next < 0 || next > host_file_len) {{ host_io_error = {bad}; return 0xffffffffull; }}
+  host_file_pos = (int)next;
+  if (high_ptr != 0 && !host_write_u32(g, high_ptr, (uint32_t)((uint64_t)next >> 32))) {{ host_io_error = {bad}; return 0xffffffffull; }}
+  return (uint64_t)(uint32_t)next;
+}}
+static int host_join_cwd(const char* text, char* rel, int cap) {{
+  char joined[520];
+  int absolute = text[0] == '/' || text[0] == '\\' || (((text[0] >= 'A' && text[0] <= 'Z') || (text[0] >= 'a' && text[0] <= 'z')) && text[1] == ':');
+  if (absolute || host_cwd[0] == 0) snprintf(joined, sizeof(joined), "%s", text);
+  else snprintf(joined, sizeof(joined), "%s/%s", host_cwd, text);
+  return host_norm(joined, rel, cap);
+}}
+static uint64_t host_write_display(Guest* g, uint64_t buf, uint32_t cap, const char* text) {{
+  uint32_t n = (uint32_t)strlen(text);
+  if (cap < n + 1) {{ host_io_error = {short_buf}; return (uint64_t)n + 1ull; }}
+  for (uint32_t i = 0; i <= n; i++) {{
+    uint16_t unit = i == n ? 0 : (uint16_t)(unsigned char)text[i];
+    if (!host_write_u16(g, buf + (uint64_t)i * 2ull, unit)) {{ host_io_error = {bad}; return 0; }}
+  }}
+  return n;
+}}
+static uint64_t host_get_cwd(Guest* g, uint32_t cap, uint64_t buf) {{
+  host_io_error = 0;
+  char text[260];
+  host_display(host_cwd, text, 260);
+  return host_write_display(g, buf, cap, text);
+}}
+static uint64_t host_set_cwd(Guest* g, uint64_t path) {{
+  host_io_error = 0;
+  if (!host_file_root_set) {{ host_io_error = {missing_path}; return 0; }}
+  char text[260];
+  char rel[260];
+  if (!host_wide_text(g, path, text, 260) || !host_join_cwd(text, rel, 260)) {{ host_io_error = {bad}; return 0; }}
+  char full[1024];
+  if (rel[0] == 0) snprintf(full, sizeof(full), "%s", host_file_root);
+  else snprintf(full, sizeof(full), "%s/%s", host_file_root, rel);
+  struct stat st;
+  if (stat(full, &st) != 0 || !S_ISDIR(st.st_mode)) {{ host_io_error = {missing_path}; return 0; }}
+  snprintf(host_cwd, sizeof(host_cwd), "%s", rel);
+  return 1;
+}}
+static uint64_t host_full_path(Guest* g, uint64_t name, uint32_t cap, uint64_t buf, uint64_t part_ptr) {{
+  host_io_error = 0;
+  char text[260];
+  char rel[260];
+  if (!host_wide_text(g, name, text, 260) || !host_join_cwd(text, rel, 260)) {{ host_io_error = {bad}; return 0; }}
+  char shown[260];
+  host_display(rel, shown, 260);
+  uint64_t n = host_write_display(g, buf, cap, shown);
+  if (host_io_error != 0) return n;
+  if (part_ptr != 0) {{
+    int slash = -1;
+    for (int i = 0; shown[i]; i++) if (shown[i] == '\\') slash = i;
+    uint64_t part = 0;
+    if (slash >= 0 && shown[slash + 1]) part = buf + (uint64_t)(slash + 1) * 2ull;
+    if (!host_write_u64(g, part_ptr, part)) {{ host_io_error = {bad}; return 0; }}
+  }}
+  return n;
+}}
+"#,
+        bad = ERROR_INVALID_PARAMETER,
+        missing_path = ERROR_PATH_NOT_FOUND,
+        not_found = ERROR_FILE_NOT_FOUND,
+        bad_handle = ERROR_INVALID_HANDLE,
+        no_more = ERROR_NO_MORE_FILES,
+        short_buf = ERROR_INSUFFICIENT_BUFFER,
+        find_handle = FIND_HANDLE,
+        file_handle = FILE_HANDLE,
+    )
 }
 
 fn convert_case(to_wide: bool) -> String {
@@ -1435,6 +2052,18 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "CloseHandle") => HostFn::CloseHandle,
         ("kernel32" | "kernelbase", "GetFileAttributesW") => HostFn::GetFileAttributesW,
         ("kernel32" | "kernelbase", "GetModuleFileNameW") => HostFn::GetModuleFileNameW,
+        ("kernel32" | "kernelbase", "GetFileSizeEx") => HostFn::GetFileSizeEx,
+        ("kernel32" | "kernelbase", "SetFilePointer") => HostFn::SetFilePointer,
+        ("kernel32" | "kernelbase", "FindFirstFileW") => HostFn::FindFirstFileW,
+        ("kernel32" | "kernelbase", "FindNextFileW") => HostFn::FindNextFileW,
+        ("kernel32" | "kernelbase", "FindClose") => HostFn::FindClose,
+        ("kernel32" | "kernelbase", "GetCurrentDirectoryW") => HostFn::GetCurrentDirectoryW,
+        ("kernel32" | "kernelbase", "SetCurrentDirectoryW") => HostFn::SetCurrentDirectoryW,
+        ("kernel32" | "kernelbase", "GetFullPathNameW") => HostFn::GetFullPathNameW,
+        ("kernel32" | "kernelbase", "GetCurrentProcessId") => HostFn::GetCurrentProcessId,
+        ("kernel32" | "kernelbase", "GetCurrentThreadId") => HostFn::GetCurrentThreadId,
+        ("kernel32" | "kernelbase", "GetSystemTimeAsFileTime") => HostFn::GetSystemTimeAsFileTime,
+        ("kernel32" | "kernelbase", "Sleep") => HostFn::Sleep,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -1798,6 +2427,71 @@ fn io_error(err: &io::Error) -> u32 {
         io::ErrorKind::PermissionDenied => ERROR_ACCESS_DENIED,
         _ => ERROR_INVALID_PARAMETER,
     }
+}
+
+fn system_time(mem_base: u64, mem: &mut [u8], va: u64) -> u64 {
+    if write_u64(mem_base, mem, va, clock::system_time_as_file_time()).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+    }
+    0
+}
+
+fn write_find_data(mem_base: u64, mem: &mut [u8], va: u64, entry: &crate::files::ListedFile) -> bool {
+    if !zero_guest(mem_base, mem, va, FIND_DATA_CB) {
+        return false;
+    }
+    let attr = if entry.directory { 0x10u32 } else { 0x20 };
+    if write_u32(mem_base, mem, va, attr).is_none()
+        || write_u32(mem_base, mem, va + 28, (entry.size >> 32) as u32).is_none()
+        || write_u32(mem_base, mem, va + 32, entry.size as u32).is_none()
+    {
+        return false;
+    }
+    let wide = utf16_z(&entry.name);
+    if wide.len() > 520 {
+        return false;
+    }
+    let Some(off) = guest_off(mem_base, mem.len(), va + FIND_NAME_OFF, wide.len() as u64) else {
+        return false;
+    };
+    mem[off..off + wide.len()].copy_from_slice(&wide);
+    true
+}
+
+enum WideWrite {
+    Ok(u64),
+    Short(u64),
+    Bad,
+}
+
+fn write_counted_wide(mem_base: u64, mem: &mut [u8], buf: u64, cap_chars: u64, text: &str) -> WideWrite {
+    let units = text.encode_utf16().count() as u64;
+    let need = units + 1;
+    if cap_chars < need {
+        return WideWrite::Short(need);
+    }
+    let wide = utf16_z(text);
+    let Some(off) = guest_off(mem_base, mem.len(), buf, wide.len() as u64) else {
+        return WideWrite::Bad;
+    };
+    mem[off..off + wide.len()].copy_from_slice(&wide);
+    WideWrite::Ok(units)
+}
+
+fn display_path(rel: &str) -> String {
+    if rel.is_empty() {
+        "\\".to_string()
+    } else {
+        format!("\\{}", rel.replace('/', "\\"))
+    }
+}
+
+fn normalize_cwd(cwd: &str, text: &str) -> String {
+    let slash = text.replace('\\', "/");
+    let absolute = slash.starts_with('/')
+        || (slash.len() >= 2 && slash.as_bytes()[1] == b':' && slash.as_bytes()[0].is_ascii_alphabetic());
+    let joined = if absolute || cwd.is_empty() { slash } else { format!("{cwd}/{slash}") };
+    crate::files::normalize_win_path(&joined)
 }
 
 fn utf16_z(text: &str) -> Vec<u8> {
@@ -2569,6 +3263,191 @@ fn message_code() -> Vec<u8> {
     a.fail_if_rax_nonzero(&mut fail);
     a.bytes(&[0x33, 0xC9]);
     a.call_iat(slot(5));
+    a.fail_if_rax_nonzero(&mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that sizes `guest.txt` and lists the root. This is not a game binary.
+pub fn guest_program_dir() -> Vec<u8> {
+    let path = utf16_z("guest.txt");
+    let star = utf16_z("*");
+    build_guest(
+        "KERNEL32.dll",
+        DIR_NAMES,
+        &dir_code(),
+        &[(DIR_PATH_RVA, path.as_slice()), (DIR_STAR_RVA, star.as_slice())],
+        &[],
+    )
+}
+
+fn dir_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| DIR_IAT + index * 8;
+
+    a.lea(0x0D, DIR_PATH_RVA);
+    a.mov_imm32(false, 2, GENERIC_READ as u32);
+    a.bytes(&[0x45, 0x33, 0xC0, 0x45, 0x33, 0xC9]);
+    a.mov_imm32(false, 0, OPEN_EXISTING as u32);
+    a.store_rsp_rax(0x20);
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x28);
+    a.store_rsp_rax(0x30);
+    a.call_iat(slot(0));
+    a.cmp_rax_u64(FILE_HANDLE, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.lea(0x15, DIR_SIZE_RVA);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_rax_rip(DIR_SIZE_RVA);
+    a.cmp_rax_i8(2, &mut fail);
+
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.mov_imm32(false, 2, 1);
+    a.bytes(&[0x45, 0x33, 0xC0, 0x45, 0x33, 0xC9]);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.bytes(&[0x33, 0xD2, 0x45, 0x33, 0xC0]);
+    a.mov_imm32(true, 1, FILE_END);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(2, &mut fail);
+
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.call_iat(slot(3));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.lea(0x0D, DIR_STAR_RVA);
+    a.lea(0x15, DIR_FIND_RVA);
+    a.call_iat(slot(4));
+    a.cmp_rax_u64(FIND_HANDLE, &mut fail);
+    a.movzx_eax_word_rip(DIR_FIND_RVA + FIND_NAME_OFF as u32);
+    a.bytes(&[0x83, 0xF8, b'g']);
+    fail.push(a.jcc32(5));
+
+    a.mov_rcx_u64(FIND_HANDLE);
+    a.lea(0x15, DIR_FIND_RVA);
+    a.call_iat(slot(5));
+    a.cmp_rax_i8(1, &mut fail);
+    a.movzx_eax_word_rip(DIR_FIND_RVA + FIND_NAME_OFF as u32);
+    a.bytes(&[0x83, 0xF8, b'N']);
+    fail.push(a.jcc32(5));
+
+    a.mov_rcx_u64(FIND_HANDLE);
+    a.lea(0x15, DIR_FIND_RVA);
+    a.call_iat(slot(5));
+    a.fail_if_rax_nonzero(&mut fail);
+
+    a.mov_rcx_u64(FIND_HANDLE);
+    a.call_iat(slot(6));
+    a.cmp_rax_i8(1, &mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that changes the current directory. This is not a game binary.
+pub fn guest_program_path() -> Vec<u8> {
+    let game = utf16_z("Game");
+    let up = utf16_z("..");
+    let file = utf16_z("Save.DAT");
+    build_guest(
+        "KERNEL32.dll",
+        PATH_NAMES,
+        &path_code(),
+        &[
+            (PATH_GAME_RVA, game.as_slice()),
+            (PATH_DOTDOT_RVA, up.as_slice()),
+            (PATH_FILE_RVA, file.as_slice()),
+        ],
+        &[],
+    )
+}
+
+fn path_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| PATH_IAT + index * 8;
+
+    a.mov_imm32(false, 1, 16);
+    a.lea(0x15, PATH_CWD_RVA);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(1, &mut fail);
+    a.movzx_eax_word_rip(PATH_CWD_RVA);
+    a.bytes(&[0x83, 0xF8, b'\\']);
+    fail.push(a.jcc32(5));
+
+    a.lea(0x0D, PATH_GAME_RVA);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.mov_imm32(false, 1, 16);
+    a.lea(0x15, PATH_CWD_RVA);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(5, &mut fail);
+    a.movzx_eax_word_rip(PATH_CWD_RVA + 2);
+    a.bytes(&[0x83, 0xF8, b'G']);
+    fail.push(a.jcc32(5));
+
+    a.lea(0x0D, PATH_FILE_RVA);
+    a.mov_imm32(false, 2, 32);
+    a.lea_rex(0x4C, 0x05, PATH_FULL_RVA);
+    a.lea_rex(0x4C, 0x0D, PATH_PART_RVA);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(14, &mut fail);
+    a.mov_rax_rip(PATH_PART_RVA);
+    a.cmp_rax_u64(GUEST_IMAGE_BASE + PATH_FULL_RVA as u64 + 12, &mut fail);
+
+    a.lea(0x0D, PATH_DOTDOT_RVA);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.mov_imm32(false, 1, 16);
+    a.lea(0x15, PATH_CWD_RVA);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(1, &mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that checks the process id, the thread id, the file time, and `Sleep(0)`.
+/// This is not a game binary.
+pub fn guest_program_proc() -> Vec<u8> {
+    build_guest("KERNEL32.dll", PROC_NAMES, &proc_code(), &[], &[])
+}
+
+fn proc_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| PROC_IAT + index * 8;
+
+    a.call_iat(slot(0));
+    a.fail_if_rax_zero(&mut fail);
+    a.bytes(&[0x89, 0xC3]);
+    a.call_iat(slot(0));
+    a.bytes(&[0x39, 0xD8]);
+    fail.push(a.jcc32(5));
+
+    a.call_iat(slot(1));
+    a.fail_if_rax_zero(&mut fail);
+    a.bytes(&[0x89, 0xC3]);
+    a.call_iat(slot(1));
+    a.bytes(&[0x39, 0xD8]);
+    fail.push(a.jcc32(5));
+
+    a.lea(0x0D, PROC_TIME_RVA);
+    a.call_iat(slot(2));
+    a.mov_rax_rip(PROC_TIME_RVA);
+    a.fail_if_rax_zero(&mut fail);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+    a.lea(0x0D, PROC_TIME_RVA);
+    a.call_iat(slot(2));
+    a.mov_rax_rip(PROC_TIME_RVA);
+    a.bytes(&[0x48, 0x39, 0xD8]);
+    fail.push(a.jcc32(2));
+
+    a.bytes(&[0x33, 0xC9]);
+    a.call_iat(slot(3));
     a.fail_if_rax_nonzero(&mut fail);
     a.ret_42(fail)
 }
@@ -3346,6 +4225,246 @@ mod tests {
         teb::set_last_error(7);
         assert_eq!(table.invoke(MSG_IAT + 40, GuestArgs::default(), base, &mut mem), 0);
         assert_eq!(teb::get_last_error(), 7);
+        assert!(table.log().is_empty());
+    }
+
+    fn word_at(mem: &[u8], rva: usize) -> u16 {
+        u16::from_le_bytes(mem[rva..rva + 2].try_into().unwrap())
+    }
+
+    #[test]
+    fn dir_thunks_size_seek_and_list_the_root() {
+        let _reset = ResetLastError;
+        let file = guest_program_dir();
+        assert_eq!(file.len(), 0x1000);
+        assert!(dir_code().len() <= 0x400, "code {}", dir_code().len());
+        assert_eq!(import_names(&file), DIR_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, DIR_IAT);
+
+        let root = std::env::temp_dir().join(format!("er-runtime-dir-thunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("guest.txt"), b"Hi").unwrap();
+        std::fs::write(root.join("Note.dat"), b"ab").unwrap();
+
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let find = GuestArgs { rcx: base + DIR_STAR_RVA as u64, rdx: base + DIR_FIND_RVA as u64, ..GuestArgs::default() };
+        assert_eq!(table.invoke(DIR_IAT + 32, find, base, &mut mem), INVALID_HANDLE);
+        assert_eq!(teb::get_last_error(), ERROR_PATH_NOT_FOUND);
+
+        table.set_file_root(&root);
+        let rsp = base + 0x3E00;
+        mem[0x3E20..0x3E28].copy_from_slice(&OPEN_EXISTING.to_le_bytes());
+        let open = GuestArgs { rcx: base + DIR_PATH_RVA as u64, rdx: GENERIC_READ, rsp, ..GuestArgs::default() };
+        assert_eq!(table.invoke(DIR_IAT, open, base, &mut mem), FILE_HANDLE);
+        let size = GuestArgs { rcx: FILE_HANDLE, rdx: base + DIR_SIZE_RVA as u64, ..GuestArgs::default() };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(DIR_IAT + 8, size, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u64::from_le_bytes(mem[0x3280..0x3288].try_into().unwrap()), 2);
+        assert_eq!(table.invoke(DIR_IAT + 8, GuestArgs { rcx: 1, ..size }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.invoke(DIR_IAT + 8, GuestArgs { rdx: 0, ..size }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        let begin = GuestArgs { rcx: FILE_HANDLE, rdx: 1, r8: 0, r9: u64::from(FILE_BEGIN), ..GuestArgs::default() };
+        assert_eq!(table.invoke(DIR_IAT + 16, begin, base, &mut mem), 1);
+        let end = GuestArgs { rcx: FILE_HANDLE, rdx: 0, r9: u64::from(FILE_END), ..begin };
+        assert_eq!(table.invoke(DIR_IAT + 16, end, base, &mut mem), 2);
+        let back = GuestArgs { rdx: u64::from(u32::MAX), r9: u64::from(FILE_BEGIN), ..begin };
+        assert_eq!(table.invoke(DIR_IAT + 16, back, base, &mut mem), INVALID_SET_FILE_POINTER);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        let bad_method = GuestArgs { rdx: 0, r9: 9, ..begin };
+        assert_eq!(table.invoke(DIR_IAT + 16, bad_method, base, &mut mem), INVALID_SET_FILE_POINTER);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        let high_va = base + 0x3300;
+        mem[0x3300..0x3304].copy_from_slice(&u32::MAX.to_le_bytes());
+        mem[0x3304..0x3308].fill(0);
+        let from_end = GuestArgs { rcx: FILE_HANDLE, rdx: u64::from(u32::MAX), r8: high_va, r9: u64::from(FILE_END), ..GuestArgs::default() };
+        assert_eq!(table.invoke(DIR_IAT + 16, from_end, base, &mut mem), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x3300..0x3304].try_into().unwrap()), 0);
+        assert_eq!(
+            table.invoke(DIR_IAT + 16, GuestArgs { rcx: 1, ..from_end }, base, &mut mem),
+            INVALID_SET_FILE_POINTER
+        );
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.invoke(DIR_IAT + 24, GuestArgs { rcx: FILE_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+
+        assert_eq!(table.invoke(DIR_IAT + 32, find, base, &mut mem), FIND_HANDLE);
+        assert_eq!(word_at(&mem, 0x3000 + FIND_NAME_OFF as usize), u16::from(b'g'));
+        assert_eq!(u32::from_le_bytes(mem[0x3000..0x3004].try_into().unwrap()), 0x20);
+        assert_eq!(table.invoke(DIR_IAT + 32, find, base, &mut mem), INVALID_HANDLE);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        let next = GuestArgs { rcx: FIND_HANDLE, rdx: base + DIR_FIND_RVA as u64, ..GuestArgs::default() };
+        assert_eq!(table.invoke(DIR_IAT + 40, next, base, &mut mem), 1);
+        assert_eq!(word_at(&mem, 0x3000 + FIND_NAME_OFF as usize), u16::from(b'N'));
+        assert_eq!(table.invoke(DIR_IAT + 40, next, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_NO_MORE_FILES);
+        assert_eq!(table.invoke(DIR_IAT + 24, GuestArgs { rcx: FIND_HANDLE, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.invoke(DIR_IAT + 48, GuestArgs { rcx: FIND_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.invoke(DIR_IAT + 48, GuestArgs { rcx: FIND_HANDLE, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+
+        std::fs::create_dir_all(root.join("Game")).unwrap();
+        put_wstr(&mut mem, 0x2500, r"Game\*");
+        let game = GuestArgs { rcx: base + 0x2500, rdx: base + DIR_FIND_RVA as u64, ..GuestArgs::default() };
+        assert_eq!(table.invoke(DIR_IAT + 32, game, base, &mut mem), INVALID_HANDLE);
+        assert_eq!(teb::get_last_error(), ERROR_FILE_NOT_FOUND);
+        std::fs::write(root.join("Game").join("Save.DAT"), b"slot").unwrap();
+        assert_eq!(table.invoke(DIR_IAT + 32, game, base, &mut mem), FIND_HANDLE);
+        assert_eq!(word_at(&mem, 0x3000 + FIND_NAME_OFF as usize), u16::from(b'S'));
+        assert_eq!(table.invoke(DIR_IAT + 48, GuestArgs { rcx: FIND_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+
+        put_wstr(&mut mem, 0x2500, "guest.txt");
+        let one = GuestArgs { rcx: base + 0x2500, rdx: base + DIR_FIND_RVA as u64, ..GuestArgs::default() };
+        assert_eq!(table.invoke(DIR_IAT + 32, one, base, &mut mem), FIND_HANDLE);
+        assert_eq!(u32::from_le_bytes(mem[0x3020..0x3024].try_into().unwrap()), 2);
+        assert_eq!(table.invoke(DIR_IAT + 48, GuestArgs { rcx: FIND_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+
+        put_wstr(&mut mem, 0x2500, "missing.dat");
+        assert_eq!(table.invoke(DIR_IAT + 32, one, base, &mut mem), INVALID_HANDLE);
+        assert_eq!(teb::get_last_error(), ERROR_FILE_NOT_FOUND);
+        put_wstr(&mut mem, 0x2500, r"guest.txt\*");
+        assert_eq!(table.invoke(DIR_IAT + 32, one, base, &mut mem), INVALID_HANDLE);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        put_wstr(&mut mem, 0x2500, "");
+        assert_eq!(table.invoke(DIR_IAT + 32, one, base, &mut mem), INVALID_HANDLE);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(table.log().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn path_thunks_join_the_current_directory() {
+        let _reset = ResetLastError;
+        let file = guest_program_path();
+        assert!(path_code().len() <= 0x400, "code {}", path_code().len());
+        assert_eq!(import_names(&file), PATH_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, PATH_IAT);
+
+        let root = std::env::temp_dir().join(format!("er-runtime-path-thunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Game").join("Folder")).unwrap();
+        std::fs::write(root.join("Game").join("Save.DAT"), b"slot").unwrap();
+
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let cwd = GuestArgs { rcx: 16, rdx: base + PATH_CWD_RVA as u64, ..GuestArgs::default() };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(PATH_IAT, cwd, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(word_at(&mem, 0x3000), u16::from(b'\\'));
+        assert_eq!(table.invoke(PATH_IAT, GuestArgs { rcx: 0, ..cwd }, base, &mut mem), 2);
+        assert_eq!(teb::get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!(table.invoke(PATH_IAT, GuestArgs { rcx: 16, rdx: 0, ..cwd }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(
+            table.invoke(PATH_IAT + 8, GuestArgs { rcx: base + PATH_GAME_RVA as u64, ..GuestArgs::default() }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_PATH_NOT_FOUND);
+
+        table.set_file_root(&root);
+        assert_eq!(
+            table.invoke(PATH_IAT + 8, GuestArgs { rcx: base + PATH_GAME_RVA as u64, ..GuestArgs::default() }, base, &mut mem),
+            1
+        );
+        assert_eq!(table.invoke(PATH_IAT, cwd, base, &mut mem), 5);
+        assert_eq!(word_at(&mem, 0x3002), u16::from(b'G'));
+        assert_eq!(table.invoke(PATH_IAT, GuestArgs { rcx: 2, ..cwd }, base, &mut mem), 6);
+        assert_eq!(teb::get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+
+        put_wstr(&mut mem, 0x2500, "Folder");
+        assert_eq!(table.invoke(PATH_IAT + 8, GuestArgs { rcx: base + 0x2500, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.invoke(PATH_IAT, cwd, base, &mut mem), 12);
+        put_wstr(&mut mem, 0x2500, "..");
+        assert_eq!(table.invoke(PATH_IAT + 8, GuestArgs { rcx: base + 0x2500, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.invoke(PATH_IAT, cwd, base, &mut mem), 5);
+
+        let full = GuestArgs {
+            rcx: base + PATH_FILE_RVA as u64,
+            rdx: 32,
+            r8: base + PATH_FULL_RVA as u64,
+            r9: 0,
+            ..GuestArgs::default()
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(PATH_IAT + 16, full, base, &mut mem), 14);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(word_at(&mem, 0x3100 + 12), u16::from(b'S'));
+        let with_part = GuestArgs { r9: base + PATH_PART_RVA as u64, ..full };
+        assert_eq!(table.invoke(PATH_IAT + 16, with_part, base, &mut mem), 14);
+        assert_eq!(u64::from_le_bytes(mem[0x3200..0x3208].try_into().unwrap()), base + PATH_FULL_RVA as u64 + 12);
+        assert_eq!(table.invoke(PATH_IAT + 16, GuestArgs { rdx: 4, ..full }, base, &mut mem), 15);
+        assert_eq!(teb::get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+
+        put_wstr(&mut mem, 0x2500, "Save.DAT");
+        assert_eq!(table.invoke(PATH_IAT + 8, GuestArgs { rcx: base + 0x2500, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_PATH_NOT_FOUND);
+        put_wstr(&mut mem, 0x2500, "");
+        assert_eq!(table.invoke(PATH_IAT + 8, GuestArgs { rcx: base + 0x2500, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(PATH_IAT + 8, GuestArgs { rcx: base + PATH_DOTDOT_RVA as u64, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.invoke(PATH_IAT, cwd, base, &mut mem), 1);
+        assert_eq!(table.invoke(PATH_IAT + 8, GuestArgs { rcx: base + PATH_DOTDOT_RVA as u64, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.invoke(PATH_IAT, cwd, base, &mut mem), 1);
+        assert!(table.log().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proc_thunks_report_ids_filetime_and_sleep() {
+        let _reset = ResetLastError;
+        let file = guest_program_proc();
+        assert!(proc_code().len() <= 0x400, "code {}", proc_code().len());
+        assert_eq!(import_names(&file), PROC_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, PROC_IAT);
+
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let pid = table.invoke(PROC_IAT, GuestArgs::default(), base, &mut mem);
+        assert_eq!(pid, u64::from(std::process::id()));
+        assert_eq!(pid >> 32, 0);
+        assert_ne!(pid, 0);
+        assert_eq!(table.invoke(PROC_IAT, GuestArgs::default(), base, &mut mem), pid);
+        let tid = table.invoke(PROC_IAT + 8, GuestArgs::default(), base, &mut mem);
+        assert_ne!(tid, 0);
+        assert_eq!(tid, u64::from(teb::current_thread_id()));
+        assert_eq!(table.invoke(PROC_IAT + 8, GuestArgs::default(), base, &mut mem), tid);
+
+        let when = GuestArgs { rcx: base + PROC_TIME_RVA as u64, ..GuestArgs::default() };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(PROC_IAT + 16, when, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        let first = u64::from_le_bytes(mem[0x3000..0x3008].try_into().unwrap());
+        assert_ne!(first, 0);
+        assert_eq!(table.invoke(PROC_IAT + 16, when, base, &mut mem), 0);
+        let second = u64::from_le_bytes(mem[0x3000..0x3008].try_into().unwrap());
+        assert!(second >= first);
+        assert_eq!(table.invoke(PROC_IAT + 16, GuestArgs::default(), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(PROC_IAT + 24, GuestArgs { rcx: 0, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        let c = table.emit_host_import();
+        assert!(c.contains("getpid()"));
+        assert!(!c.contains("strcmp(buf, \"GetCurrentProcessId\")"));
+        assert!(!c.contains("strcmp(buf, \"GetCurrentThreadId\")"));
+        assert!(!c.contains("strcmp(buf, \"GetSystemTimeAsFileTime\")"));
+        assert!(!c.contains("strcmp(buf, \"Sleep\")"));
+        assert!(c.contains("strcmp(buf, \"GetProcAddress\")"));
         assert!(table.log().is_empty());
     }
 }

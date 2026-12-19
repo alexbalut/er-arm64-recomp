@@ -91,6 +91,15 @@ pub fn set_last_error(code: u32) {
     with_current_mut(|teb| teb.set_last_error(code));
 }
 
+/// Non-zero id of this host thread. Stable for the life of the thread-local TEB.
+pub fn current_thread_id() -> u32 {
+    with_current(|teb| {
+        let id = teb.self_va.wrapping_sub(SELF_BASE) / SELF_STRIDE;
+        let id = id as u32;
+        if id == 0 { 1 } else { id }
+    })
+}
+
 const TLS_LIMIT: usize = 64;
 pub const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 
