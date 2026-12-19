@@ -133,6 +133,10 @@ const EXCEPTION_NONCONTINUABLE: u32 = 0x1;
 const EXCEPTION_MAXIMUM_PARAMETERS: u32 = 15;
 const VEH_CAP: usize = 4;
 const VEH_HANDLE_BASE: u64 = 0xC0;
+const CONTEXT_AMD64_CB: u64 = 0x4D0;
+const CONTEXT_FLAGS_OFF: u64 = 0x30;
+const CONTEXT_RIP_OFF: u64 = 0xF8;
+const CONTEXT_AMD64: u32 = 0x0010_0000;
 const CREATE_SUSPENDED: u64 = 4;
 const THREAD_CAP: usize = 4;
 const THREAD_HANDLE_BASE: u64 = 0x0000_0001_0000_0090;
@@ -714,6 +718,19 @@ pub const EXC_RECORD_RVA: u32 = 0x3020;
 /// Exception code the synthetic filter guest raises.
 pub const EXC_CODE: u32 = 0xC000_0005;
 
+/// IAT base of [`guest_program_rtl`].
+pub const RTL_IAT: u32 = 0x2048;
+/// KERNEL32 names imported by [`guest_program_rtl`], in call order.
+pub const RTL_NAMES: &[&str] = &[
+    "RtlCaptureContext",
+    "RtlLookupFunctionEntry",
+    "RtlPcToFileHeader",
+];
+/// `.data` `CONTEXT` filled by `RtlCaptureContext`.
+pub const RTL_CTX_RVA: u32 = 0x3000;
+/// `.data` image-base qword filled by the lookup thunks.
+pub const RTL_BASE_RVA: u32 = 0x3500;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -892,6 +909,9 @@ enum HostFn {
     UnhandledExceptionFilter,
     AddVectoredExceptionHandler,
     RemoveVectoredExceptionHandler,
+    RtlCaptureContext,
+    RtlLookupFunctionEntry,
+    RtlPcToFileHeader,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1198,6 +1218,9 @@ impl ThunkTable {
                 HostFn::UnhandledExceptionFilter => Action::UnhandledExceptionFilter,
                 HostFn::AddVectoredExceptionHandler => Action::AddVectoredExceptionHandler,
                 HostFn::RemoveVectoredExceptionHandler => Action::RemoveVectoredExceptionHandler,
+                HostFn::RtlCaptureContext => Action::RtlCaptureContext,
+                HostFn::RtlLookupFunctionEntry => Action::RtlLookupFunctionEntry,
+                HostFn::RtlPcToFileHeader => Action::RtlPcToFileHeader,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1369,6 +1392,9 @@ impl ThunkTable {
             Action::UnhandledExceptionFilter => self.unhandled_exception(args.rcx, mem_base, mem),
             Action::AddVectoredExceptionHandler => self.add_vectored(args.rcx, args.rdx),
             Action::RemoveVectoredExceptionHandler => self.remove_vectored(args.rcx),
+            Action::RtlCaptureContext => capture_context(mem_base, mem, args.rcx),
+            Action::RtlLookupFunctionEntry => lookup_function(mem_base, mem, args.rcx, args.rdx, args.r8),
+            Action::RtlPcToFileHeader => pc_to_file_header(mem_base, mem, args.rcx, args.rdx),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1756,6 +1782,15 @@ impl ThunkTable {
                 ),
                 HostFn::RemoveVectoredExceptionHandler => out.push_str(
                     "      g->gpr[0] = host_remove_veh(g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::RtlCaptureContext => out.push_str(
+                    "      g->gpr[0] = host_capture(g, g->gpr[1]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::RtlLookupFunctionEntry => out.push_str(
+                    "      g->gpr[0] = host_lookup(g, g->gpr[1], g->gpr[2], g->gpr[8]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::RtlPcToFileHeader => out.push_str(
+                    "      g->gpr[0] = host_pc_header(g, g->gpr[1], g->gpr[2]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -3604,6 +3639,9 @@ enum Action {
     UnhandledExceptionFilter,
     AddVectoredExceptionHandler,
     RemoveVectoredExceptionHandler,
+    RtlCaptureContext,
+    RtlLookupFunctionEntry,
+    RtlPcToFileHeader,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -4080,6 +4118,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_debug_support());
     out.push_str(&emit_zone_support());
     out.push_str(&emit_exc_support());
+    out.push_str(&emit_rtl_support());
     out
 }
 
@@ -6010,6 +6049,46 @@ static uint64_t host_remove_veh(uint64_t handle) {{
     )
 }
 
+fn emit_rtl_support() -> String {
+    format!(
+        r#"static uint64_t host_capture(Guest* g, uint64_t dest) {{
+  host_io_error = 0;
+  if (!host_zero(g, dest, {cb}ull) || !host_write_u32(g, dest + {flags_off}ull, {flags}u)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  return 0;
+}}
+static uint64_t host_pc_base(Guest* g, uint64_t pc) {{
+  if (pc >= g->mem_base && pc < g->mem_base + g->mem_size) return g->mem_base;
+  return 0;
+}}
+static uint64_t host_lookup(Guest* g, uint64_t pc, uint64_t image_base, uint64_t history) {{
+  host_io_error = 0;
+  if (history != 0) {{
+    uint64_t ignore = 0;
+    if (!host_range(g, history, 8, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  }}
+  if (image_base != 0 && !host_write_u64(g, image_base, host_pc_base(g, pc))) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  return 0;
+}}
+static uint64_t host_pc_header(Guest* g, uint64_t pc, uint64_t base_ptr) {{
+  host_io_error = 0;
+  uint64_t base = host_pc_base(g, pc);
+  if (!host_write_u64(g, base_ptr, base)) {{ host_io_error = {bad}; return 0; }}
+  return base;
+}}
+"#,
+        cb = CONTEXT_AMD64_CB,
+        flags_off = CONTEXT_FLAGS_OFF,
+        flags = CONTEXT_AMD64,
+        bad = ERROR_INVALID_PARAMETER,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -6152,6 +6231,9 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "UnhandledExceptionFilter") => HostFn::UnhandledExceptionFilter,
         ("kernel32" | "kernelbase", "AddVectoredExceptionHandler") => HostFn::AddVectoredExceptionHandler,
         ("kernel32" | "kernelbase", "RemoveVectoredExceptionHandler") => HostFn::RemoveVectoredExceptionHandler,
+        ("kernel32" | "kernelbase", "RtlCaptureContext") => HostFn::RtlCaptureContext,
+        ("kernel32" | "kernelbase", "RtlLookupFunctionEntry") => HostFn::RtlLookupFunctionEntry,
+        ("kernel32" | "kernelbase", "RtlPcToFileHeader") => HostFn::RtlPcToFileHeader,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -6905,6 +6987,43 @@ fn local_time_from_zone(args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
         return 0;
     }
     1
+}
+
+fn image_base_for_pc(mem_base: u64, mem_len: usize, pc: u64) -> u64 {
+    let end = mem_base.saturating_add(mem_len as u64);
+    if pc >= mem_base && pc < end { mem_base } else { 0 }
+}
+
+/// Zeros an AMD64 `CONTEXT` and sets `ContextFlags` to `CONTEXT_AMD64`. No guest registers are captured.
+fn capture_context(mem_base: u64, mem: &mut [u8], dest: u64) -> u64 {
+    if !zero_guest(mem_base, mem, dest, CONTEXT_AMD64_CB) || write_u32(mem_base, mem, dest + CONTEXT_FLAGS_OFF, CONTEXT_AMD64).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    0
+}
+
+/// There is no `.xdata`. A PC inside the guest image stores that image base and still returns NULL.
+fn lookup_function(mem_base: u64, mem: &mut [u8], pc: u64, image_base: u64, history: u64) -> u64 {
+    if history != 0 && guest_off(mem_base, mem.len(), history, 8).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let base = image_base_for_pc(mem_base, mem.len(), pc);
+    if image_base != 0 && write_u64(mem_base, mem, image_base, base).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    0
+}
+
+fn pc_to_file_header(mem_base: u64, mem: &mut [u8], pc: u64, base_ptr: u64) -> u64 {
+    let base = image_base_for_pc(mem_base, mem.len(), pc);
+    if write_u64(mem_base, mem, base_ptr, base).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    base
 }
 
 fn stack_u32(mem_base: u64, mem: &[u8], rsp: u64, disp: u64) -> Option<u32> {
@@ -9603,6 +9722,37 @@ fn exc_code() -> Vec<u8> {
     a.bytes(&[0x48, 0x89, 0xC3, 0x48, 0x89, 0xD9]);
     a.call_iat(EXC_IAT + 32);
     a.cmp_rax_i8(1, &mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that captures an empty context and finds no unwind entry.
+pub fn guest_program_rtl() -> Vec<u8> {
+    build_guest("KERNEL32.dll", RTL_NAMES, &rtl_code(), &[], &[])
+}
+
+fn rtl_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    a.lea(0x0D, RTL_CTX_RVA);
+    a.call_iat(RTL_IAT);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.mov_eax_rip(RTL_CTX_RVA + CONTEXT_FLAGS_OFF as u32);
+    a.mov_imm32(false, 1, CONTEXT_AMD64);
+    a.bytes(&[0x39, 0xC8]);
+    fail.push(a.jcc32(5));
+    a.mov_eax_rip(RTL_CTX_RVA + CONTEXT_RIP_OFF as u32);
+    a.cmp_rax_i8(0, &mut fail);
+    a.mov_rcx_u64(GUEST_IMAGE_BASE);
+    a.lea(0x15, RTL_BASE_RVA);
+    a.bytes(&[0x45, 0x33, 0xC0]);
+    a.call_iat(RTL_IAT + 8);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.mov_rax_rip(RTL_BASE_RVA);
+    a.cmp_rax_u64(GUEST_IMAGE_BASE, &mut fail);
+    a.mov_rcx_u64(GUEST_IMAGE_BASE);
+    a.lea(0x15, RTL_BASE_RVA);
+    a.call_iat(RTL_IAT + 16);
+    a.cmp_rax_u64(GUEST_IMAGE_BASE, &mut fail);
     a.ret_42(fail)
 }
 
@@ -12834,5 +12984,67 @@ mod tests {
         assert_eq!(table.invoke(EXC_IAT + 24, GuestArgs { rcx: 0, rdx: 0x66, ..GuestArgs::default() }, base, &mut mem), VEH_HANDLE_BASE + 4);
         assert_eq!(table.invoke(EXC_IAT + 32, GuestArgs { rcx: VEH_HANDLE_BASE + 1, ..GuestArgs::default() }, base, &mut mem), 1);
         assert_eq!(table.log().iter().filter(|line| line.starts_with("unimplemented")).count(), 0);
+    }
+
+    #[test]
+    fn rtl_thunks_capture_an_empty_context_and_find_no_entry() {
+        let _reset = ResetLastError;
+        let file = guest_program_rtl();
+        assert!(rtl_code().len() <= 0x400, "code {}", rtl_code().len());
+        assert_eq!(import_names(&file), RTL_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, RTL_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let ctx = base + RTL_CTX_RVA as u64;
+        mem[0x3000..0x3000 + CONTEXT_AMD64_CB as usize].fill(0xFF);
+        assert_eq!(table.invoke(RTL_IAT, GuestArgs { rcx: 0, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(mem[0x3000], 0xFF);
+        assert_eq!(table.invoke(RTL_IAT, GuestArgs { rcx: base + 0x3F00, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(RTL_IAT, GuestArgs { rcx: ctx, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u32(base, &mem, ctx + CONTEXT_FLAGS_OFF), Some(CONTEXT_AMD64));
+        assert_eq!(read_u64(base, &mem, ctx + CONTEXT_RIP_OFF), Some(0));
+        assert!(mem[0x3000..0x3030].iter().all(|byte| *byte == 0));
+        assert!(mem[0x3034..0x3000 + CONTEXT_AMD64_CB as usize].iter().all(|byte| *byte == 0));
+
+        let out = base + RTL_BASE_RVA as u64;
+        mem[0x3500..0x3508].fill(0xFF);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(RTL_IAT + 8, GuestArgs { rcx: base, rdx: 0, r8: 0, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(mem[0x3500], 0xFF);
+        assert_eq!(table.invoke(RTL_IAT + 8, GuestArgs { rcx: base, rdx: out, r8: base + 0x3FFC, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(mem[0x3500], 0xFF);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(RTL_IAT + 8, GuestArgs { rcx: base + 0x3FFF, rdx: out, r8: 0, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u64(base, &mem, out), Some(base));
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(RTL_IAT + 8, GuestArgs { rcx: base + 0x4000, rdx: out, r8: 0, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u64(base, &mem, out), Some(0));
+        assert_eq!(table.invoke(RTL_IAT + 8, GuestArgs { rcx: base, rdx: base + 0x3FFC, r8: 0, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        mem[0x3500..0x3508].fill(0xFF);
+        assert_eq!(table.invoke(RTL_IAT + 16, GuestArgs { rcx: base, rdx: 0, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(mem[0x3500], 0xFF);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(RTL_IAT + 16, GuestArgs { rcx: 1, rdx: out, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u64(base, &mem, out), Some(0));
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(RTL_IAT + 16, GuestArgs { rcx: base + 0x1000, rdx: out, ..GuestArgs::default() }, base, &mut mem), base);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u64(base, &mem, out), Some(base));
+        assert!(table.log().is_empty());
     }
 }
