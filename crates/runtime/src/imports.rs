@@ -1,9 +1,10 @@
 //! Import thunks for recompiled calls through the IAT.
 //!
 //! The table is built from the PE import directories. Implemented names call
-//! host code: last-error, the tick count, the performance counter, VirtualAlloc,
-//! and module lookup. Everything else is logged and returns 0. Guest bytes
-//! are not executed.
+//! host code: last-error, timing, the process heap, TLS, critical sections,
+//! virtual memory, command line and startup info, narrow/wide conversion,
+//! a USER32 window on the AppKit host, module lookup, and the offline Steam
+//! exports. Everything else is logged and returns 0. Guest bytes are not executed.
 
 use std::collections::BTreeMap;
 
@@ -16,14 +17,26 @@ use pe64::{
 
 use crate::clock;
 use crate::memory::{self, Prot, VirtMap};
+use crate::steam::OfflineSteam;
 use crate::teb;
+use crate::window;
 
 const MEM_COMMIT: u64 = 0x1000;
 const MEM_RESERVE: u64 = 0x2000;
+const MEM_RELEASE: u64 = 0x8000;
+const PAGE_READWRITE: u32 = 0x04;
+const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
+const ERROR_CANNOT_FIND_WND_CLASS: u32 = 1407;
 const NAME_CAP: usize = 259;
+const HEAP_ALIGN: u64 = 16;
+const CS_SIZE: u64 = 40;
+const STARTUPINFO_CB: u32 = 104;
+const WNDCLASSEX_CB: u32 = 80;
+const CP_UTF8: u64 = 65001;
 
 /// Fake `HMODULE` for `kernel32`. The same value is emitted into the C thunk.
 pub const MODULE_KERNEL32: u64 = 0x0000_0001_0000_0001;
@@ -31,6 +44,18 @@ pub const MODULE_KERNEL32: u64 = 0x0000_0001_0000_0001;
 pub const MODULE_KERNELBASE: u64 = 0x0000_0001_0000_0002;
 /// `GetProcAddress` cookie for `QueryPerformanceFrequency`. Not a guest code address.
 pub const PROC_QUERY_PERFORMANCE_FREQUENCY: u64 = 0x1_0005;
+/// `GetProcessHeap` handle. Stable across the Rust thunk and the emitted C copy.
+pub const HEAP_HANDLE: u64 = 0x0000_0001_0000_0010;
+/// First `HeapAlloc` address in a fresh thunk table. The guest must not dereference it.
+pub const HEAP_BASE: u64 = 0x0000_0003_0000_0000;
+/// `RegisterClassExW` atom.
+pub const CLASS_ATOM: u64 = 0xC001;
+/// `CreateWindowExW` handle returned after the AppKit window has been shown.
+pub const HWND_GUEST: u64 = 0x0000_0001_0000_0030;
+/// RVA of the UTF-16 command line in [`guest_program_startup`].
+pub const CMDLINE_RVA: u32 = 0x3100;
+/// Command line `GetCommandLineW` points at when that RVA is inside the image.
+pub const CMDLINE_TEXT: &str = "guest.exe";
 
 const EXPORTS: &[(&str, u64)] = &[
     ("GetLastError", 0x1_0001),
@@ -73,13 +98,75 @@ pub const GUEST_IAT_DOES_NOT_EXIST: u32 = 0x2060;
 /// IAT slot for `KERNEL32.dll!GetTickCount64`. The guest does not call it.
 pub const GUEST_IAT_GET_TICK_COUNT64: u32 = 0x2068;
 
-/// The first four integer arguments of the Windows x64 calling convention.
+/// IAT base of [`guest_program_crt`]. The fifteen names in [`CRT_NAMES`] follow, 8 bytes apart.
+pub const CRT_IAT: u32 = 0x20A8;
+/// IAT base of [`guest_program_startup`].
+pub const STARTUP_IAT: u32 = 0x2050;
+/// IAT base of [`guest_program_window`].
+pub const WINDOW_IAT: u32 = 0x2048;
+/// IAT base of [`guest_program_steam`].
+pub const STEAM_IAT: u32 = 0x2040;
+
+/// KERNEL32 names imported by [`guest_program_crt`], in call order.
+pub const CRT_NAMES: &[&str] = &[
+    "GetProcessHeap",
+    "HeapAlloc",
+    "HeapReAlloc",
+    "HeapFree",
+    "TlsAlloc",
+    "TlsSetValue",
+    "TlsGetValue",
+    "TlsFree",
+    "InitializeCriticalSection",
+    "EnterCriticalSection",
+    "LeaveCriticalSection",
+    "DeleteCriticalSection",
+    "VirtualAlloc",
+    "VirtualProtect",
+    "VirtualFree",
+];
+/// KERNEL32 names imported by [`guest_program_startup`], in call order.
+pub const STARTUP_NAMES: &[&str] = &[
+    "GetStartupInfoW",
+    "GetCommandLineW",
+    "MultiByteToWideChar",
+    "WideCharToMultiByte",
+];
+/// USER32 names imported by [`guest_program_window`], in call order.
+pub const WINDOW_NAMES: &[&str] = &["RegisterClassExW", "CreateWindowExW", "PeekMessageW"];
+/// steam_api64 names imported by [`guest_program_steam`], in call order.
+pub const STEAM_NAMES: &[&str] = &["SteamAPI_Init", "SteamAPI_RestartAppIfNecessary"];
+
+/// `.data` critical section in [`guest_program_crt`].
+pub const CRT_CRIT_RVA: u32 = 0x3000;
+/// `.data` dword that receives the old page protection.
+pub const CRT_OLD_PROT_RVA: u32 = 0x3040;
+/// `.data` `STARTUPINFOW` in [`guest_program_startup`].
+pub const STARTUPINFO_RVA: u32 = 0x3000;
+/// `.data` wide-character output buffer.
+pub const WIDE_OUT_RVA: u32 = 0x3180;
+/// `.data` narrow output buffer.
+pub const NARROW_OUT_RVA: u32 = 0x31A0;
+/// `.rdata` narrow source `"Hi"`.
+pub const NARROW_SRC_RVA: u32 = 0x2300;
+/// `.data` `WNDCLASSEXW` in [`guest_program_window`].
+pub const WNDCLASS_RVA: u32 = 0x3000;
+/// `.data` `MSG` buffer.
+pub const MSG_RVA: u32 = 0x3080;
+/// `.rdata` UTF-16 class name and window title.
+pub const CLASS_NAME_RVA: u32 = 0x2300;
+
+/// The integer arguments of the Windows x64 calling convention.
+///
+/// `rsp` is the guest stack pointer at the call. An import call does not push
+/// a return address, so argument 5 is at `rsp + 0x20` and argument 6 at `rsp + 0x28`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GuestArgs {
     pub rcx: u64,
     pub rdx: u64,
     pub r8: u64,
     pub r9: u64,
+    pub rsp: u64,
 }
 
 #[derive(Debug)]
@@ -100,7 +187,47 @@ enum HostFn {
     LoadLibraryA,
     LoadLibraryW,
     GetProcAddress,
+    GetProcessHeap,
+    HeapAlloc,
+    HeapFree,
+    HeapReAlloc,
+    TlsAlloc,
+    TlsGetValue,
+    TlsSetValue,
+    TlsFree,
+    InitializeCriticalSection,
+    EnterCriticalSection,
+    LeaveCriticalSection,
+    DeleteCriticalSection,
+    VirtualFree,
+    VirtualProtect,
+    GetCommandLineW,
+    GetStartupInfoW,
+    MultiByteToWideChar,
+    WideCharToMultiByte,
+    RegisterClassExW,
+    CreateWindowExW,
+    PeekMessageW,
+    SteamAPIInit,
+    SteamAPIRestartAppIfNecessary,
     Unimplemented,
+}
+
+#[derive(Default)]
+struct HeapState {
+    next: u64,
+    blocks: Vec<HeapBlock>,
+}
+
+impl HeapState {
+    fn fresh() -> Self {
+        Self { next: HEAP_BASE, blocks: Vec::new() }
+    }
+}
+
+struct HeapBlock {
+    ptr: u64,
+    live: bool,
 }
 
 /// One thunk per IAT slot, plus a log of imports this runtime does not implement.
@@ -109,6 +236,9 @@ pub struct ThunkTable {
     slots: BTreeMap<u32, Slot>,
     log: Vec<String>,
     vm: VirtMap,
+    heap: HeapState,
+    steam: OfflineSteam,
+    class_ready: bool,
 }
 
 impl ThunkTable {
@@ -130,7 +260,14 @@ impl ThunkTable {
                 }
             }
         }
-        Ok(Self { slots, log: Vec::new(), vm: VirtMap::new() })
+        Ok(Self {
+            slots,
+            log: Vec::new(),
+            vm: VirtMap::new(),
+            heap: HeapState::fresh(),
+            steam: OfflineSteam::new(0),
+            class_ready: false,
+        })
     }
 
     /// Call the host implementation of `iat_rva`.
@@ -153,6 +290,29 @@ impl ThunkTable {
                 HostFn::LoadLibraryA => Action::Module { wide: false, null_is_exe: false },
                 HostFn::LoadLibraryW => Action::Module { wide: true, null_is_exe: false },
                 HostFn::GetProcAddress => Action::GetProcAddress,
+                HostFn::GetProcessHeap => Action::GetProcessHeap,
+                HostFn::HeapAlloc => Action::HeapAlloc,
+                HostFn::HeapFree => Action::HeapFree,
+                HostFn::HeapReAlloc => Action::HeapReAlloc,
+                HostFn::TlsAlloc => Action::TlsAlloc,
+                HostFn::TlsGetValue => Action::TlsGetValue,
+                HostFn::TlsSetValue => Action::TlsSetValue,
+                HostFn::TlsFree => Action::TlsFree,
+                HostFn::InitializeCriticalSection => Action::InitializeCriticalSection,
+                HostFn::EnterCriticalSection => Action::EnterCriticalSection,
+                HostFn::LeaveCriticalSection => Action::LeaveCriticalSection,
+                HostFn::DeleteCriticalSection => Action::DeleteCriticalSection,
+                HostFn::VirtualFree => Action::VirtualFree,
+                HostFn::VirtualProtect => Action::VirtualProtect,
+                HostFn::GetCommandLineW => Action::GetCommandLineW,
+                HostFn::GetStartupInfoW => Action::GetStartupInfoW,
+                HostFn::MultiByteToWideChar => Action::MultiByteToWideChar,
+                HostFn::WideCharToMultiByte => Action::WideCharToMultiByte,
+                HostFn::RegisterClassExW => Action::RegisterClassExW,
+                HostFn::CreateWindowExW => Action::CreateWindowExW,
+                HostFn::PeekMessageW => Action::PeekMessageW,
+                HostFn::SteamAPIInit => Action::SteamAPIInit,
+                HostFn::SteamAPIRestartAppIfNecessary => Action::SteamAPIRestartAppIfNecessary,
                 HostFn::Unimplemented => Action::Log(unimplemented_line(&slot.dll, &slot.symbol)),
             },
         };
@@ -169,6 +329,64 @@ impl ThunkTable {
             Action::VirtualAlloc => self.virtual_alloc(args),
             Action::Module { wide, null_is_exe } => open_module(args.rcx, mem_base, mem, wide, null_is_exe),
             Action::GetProcAddress => self.proc_address(args, mem_base, mem),
+            Action::GetProcessHeap => HEAP_HANDLE,
+            Action::HeapAlloc => self.heap_alloc(args.rcx, args.r8),
+            Action::HeapFree => self.heap_free(args.rcx, args.r8),
+            Action::HeapReAlloc => self.heap_realloc(args.rcx, args.r8, args.r9),
+            Action::TlsAlloc => {
+                let index = teb::tls_alloc();
+                if index == teb::TLS_OUT_OF_INDEXES {
+                    teb::set_last_error(ERROR_INVALID_PARAMETER);
+                }
+                index as u64
+            }
+            Action::TlsGetValue => match teb::tls_get(args.rcx as u32) {
+                Some(value) => {
+                    teb::set_last_error(0);
+                    value
+                }
+                None => {
+                    teb::set_last_error(ERROR_INVALID_PARAMETER);
+                    0
+                }
+            },
+            Action::TlsSetValue => {
+                if teb::tls_set(args.rcx as u32, args.rdx) {
+                    1
+                } else {
+                    teb::set_last_error(ERROR_INVALID_PARAMETER);
+                    0
+                }
+            }
+            Action::TlsFree => {
+                if teb::tls_free(args.rcx as u32) {
+                    1
+                } else {
+                    teb::set_last_error(ERROR_INVALID_PARAMETER);
+                    0
+                }
+            }
+            Action::InitializeCriticalSection => crit_init(mem_base, mem, args.rcx),
+            Action::EnterCriticalSection => crit_enter(mem_base, mem, args.rcx),
+            Action::LeaveCriticalSection => crit_leave(mem_base, mem, args.rcx),
+            Action::DeleteCriticalSection => crit_delete(mem_base, mem, args.rcx),
+            Action::VirtualFree => self.virtual_free(args),
+            Action::VirtualProtect => self.virtual_protect(args, mem_base, mem),
+            Action::GetCommandLineW => command_line(mem_base, mem),
+            Action::GetStartupInfoW => startup_info(mem_base, mem, args.rcx),
+            Action::MultiByteToWideChar => convert_narrow(args, mem_base, mem, true),
+            Action::WideCharToMultiByte => convert_narrow(args, mem_base, mem, false),
+            Action::RegisterClassExW => self.register_class(args, mem_base, mem),
+            Action::CreateWindowExW => self.create_window(args, mem_base, mem),
+            Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
+            Action::SteamAPIInit => {
+                self.steam.api_init();
+                1
+            }
+            Action::SteamAPIRestartAppIfNecessary => {
+                let _ = self.steam.restart_app_if_necessary(args.rcx as u32);
+                0
+            }
             Action::Log(line) => self.record(line),
         }
     }
@@ -212,9 +430,73 @@ impl ThunkTable {
                 }
                 HostFn::VirtualAlloc => {
                     out.push_str(
-                        "      uint64_t base = host_virtual_alloc(g->gpr[2], g->gpr[8]);\n      if (base == 0) host_last_error = 87;\n      g->gpr[0] = base;\n",
+                        "      uint64_t base = host_virtual_alloc(g->gpr[2], g->gpr[8], (uint32_t)g->gpr[9]);\n      if (base == 0) host_last_error = 87;\n      g->gpr[0] = base;\n",
                     );
                 }
+                HostFn::GetProcessHeap => {
+                    out.push_str(&format!("      g->gpr[0] = {HEAP_HANDLE}ull;\n"));
+                }
+                HostFn::HeapAlloc => out.push_str(&format!(
+                    "      g->gpr[0] = host_heap_alloc(g->gpr[1], g->gpr[8]);\n      if (g->gpr[0] == 0) host_last_error = g->gpr[1] == {HEAP_HANDLE}ull ? {ERROR_INVALID_PARAMETER} : {ERROR_INVALID_HANDLE};\n"
+                )),
+                HostFn::HeapFree => out.push_str(&format!(
+                    "      g->gpr[0] = host_heap_free(g->gpr[1], g->gpr[8]);\n      if (g->gpr[0] == 0) host_last_error = g->gpr[1] == {HEAP_HANDLE}ull ? {ERROR_INVALID_PARAMETER} : {ERROR_INVALID_HANDLE};\n"
+                )),
+                HostFn::HeapReAlloc => out.push_str(&format!(
+                    "      g->gpr[0] = host_heap_realloc(g->gpr[1], g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0 && g->gpr[9] != 0) host_last_error = g->gpr[1] == {HEAP_HANDLE}ull ? {ERROR_INVALID_PARAMETER} : {ERROR_INVALID_HANDLE};\n"
+                )),
+                HostFn::TlsAlloc => out.push_str(&format!(
+                    "      g->gpr[0] = host_tls_alloc();\n      if (g->gpr[0] == 0xffffffffull) host_last_error = {ERROR_INVALID_PARAMETER};\n"
+                )),
+                HostFn::TlsGetValue => out.push_str(&format!(
+                    "      if (g->gpr[1] >= 64 || !host_tls_used[g->gpr[1]]) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      host_last_error = 0;\n      g->gpr[0] = host_tls_value[g->gpr[1]];\n"
+                )),
+                HostFn::TlsSetValue => out.push_str(&format!(
+                    "      if (g->gpr[1] >= 64 || !host_tls_used[g->gpr[1]]) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      host_tls_value[g->gpr[1]] = g->gpr[2];\n      g->gpr[0] = 1;\n"
+                )),
+                HostFn::TlsFree => out.push_str(&format!(
+                    "      if (g->gpr[1] >= 64 || !host_tls_used[g->gpr[1]]) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      host_tls_used[g->gpr[1]] = 0;\n      host_tls_value[g->gpr[1]] = 0;\n      g->gpr[0] = 1;\n"
+                )),
+                HostFn::InitializeCriticalSection => out.push_str(&format!(
+                    "      g->gpr[0] = host_crit_init(g, g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
+                )),
+                HostFn::EnterCriticalSection => out.push_str(&format!(
+                    "      g->gpr[0] = host_crit_enter(g, g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
+                )),
+                HostFn::LeaveCriticalSection => out.push_str(&format!(
+                    "      g->gpr[0] = host_crit_leave(g, g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
+                )),
+                HostFn::DeleteCriticalSection => out.push_str(&format!(
+                    "      g->gpr[0] = host_crit_delete(g, g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
+                )),
+                HostFn::VirtualFree => out.push_str(&format!(
+                    "      g->gpr[0] = host_virtual_free(g->gpr[1], g->gpr[2], g->gpr[8]);\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
+                )),
+                HostFn::VirtualProtect => out.push_str(&format!(
+                    "      g->gpr[0] = host_virtual_protect(g, g->gpr[1], g->gpr[2], (uint32_t)g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
+                )),
+                HostFn::GetCommandLineW => out.push_str(&format!(
+                    "      if (g->mem_size < {}ull + {}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = g->mem_base + {}ull;\n",
+                    CMDLINE_RVA,
+                    utf16_z(CMDLINE_TEXT).len(),
+                    CMDLINE_RVA
+                )),
+                HostFn::GetStartupInfoW => out.push_str(&format!(
+                    "      g->gpr[0] = host_startup_info(g, g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
+                )),
+                HostFn::MultiByteToWideChar => out.push_str(&convert_case(true)),
+                HostFn::WideCharToMultiByte => out.push_str(&convert_case(false)),
+                HostFn::RegisterClassExW => out.push_str(&format!(
+                    "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
+                )),
+                HostFn::CreateWindowExW => out.push_str(&format!(
+                    "      if (!host_class_ready) {{ host_last_error = {ERROR_CANNOT_FIND_WND_CLASS}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != {CLASS_ATOM}ull && g->gpr[2] <= 0xffffull) {{ host_last_error = {ERROR_CANNOT_FIND_WND_CLASS}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = {HWND_GUEST}ull;\n"
+                )),
+                HostFn::PeekMessageW => out.push_str(&format!(
+                    "      if (!host_zero(g, g->gpr[1], 48)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = 0;\n"
+                )),
+                HostFn::SteamAPIInit => out.push_str("      g->gpr[0] = 1;\n"),
+                HostFn::SteamAPIRestartAppIfNecessary => out.push_str("      g->gpr[0] = 0;\n"),
                 HostFn::GetModuleHandleA => out.push_str(&module_case(false, true)),
                 HostFn::GetModuleHandleW => out.push_str(&module_case(true, true)),
                 HostFn::LoadLibraryA => out.push_str(&module_case(false, false)),
@@ -259,6 +541,139 @@ impl ThunkTable {
         }
     }
 
+    fn heap_alloc(&mut self, heap: u64, size: u64) -> u64 {
+        let ptr = self.heap_alloc_raw(heap, size);
+        if ptr == 0 {
+            teb::set_last_error(heap_error(heap));
+        }
+        ptr
+    }
+
+    fn heap_free(&mut self, heap: u64, ptr: u64) -> u64 {
+        let ok = self.heap_free_raw(heap, ptr);
+        if ok == 0 {
+            teb::set_last_error(heap_error(heap));
+        }
+        ok
+    }
+
+    fn heap_realloc(&mut self, heap: u64, ptr: u64, size: u64) -> u64 {
+        let next = self.heap_realloc_raw(heap, ptr, size);
+        if next == 0 && size != 0 {
+            teb::set_last_error(heap_error(heap));
+        }
+        next
+    }
+
+    fn heap_alloc_raw(&mut self, heap: u64, size: u64) -> u64 {
+        if heap != HEAP_HANDLE || size == 0 || self.heap.blocks.len() >= 64 {
+            return 0;
+        }
+        let Some(bytes) = size.checked_add(HEAP_ALIGN - 1).map(|n| n & !(HEAP_ALIGN - 1)) else {
+            return 0;
+        };
+        let ptr = self.heap.next;
+        let Some(next) = ptr.checked_add(bytes) else {
+            return 0;
+        };
+        self.heap.next = next;
+        self.heap.blocks.push(HeapBlock { ptr, live: true });
+        ptr
+    }
+
+    fn heap_free_raw(&mut self, heap: u64, ptr: u64) -> u64 {
+        if heap != HEAP_HANDLE {
+            return 0;
+        }
+        let Some(block) = self.heap.blocks.iter_mut().find(|block| block.live && block.ptr == ptr) else {
+            return 0;
+        };
+        block.live = false;
+        1
+    }
+
+    fn heap_realloc_raw(&mut self, heap: u64, ptr: u64, size: u64) -> u64 {
+        if ptr == 0 {
+            return self.heap_alloc_raw(heap, size);
+        }
+        if self.heap_free_raw(heap, ptr) == 0 {
+            return 0;
+        }
+        if size == 0 {
+            return 0;
+        }
+        self.heap_alloc_raw(heap, size)
+    }
+
+    fn virtual_free(&mut self, args: GuestArgs) -> u64 {
+        if args.r8 != MEM_RELEASE || args.rdx != 0 || self.vm.free(args.rcx).is_err() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        1
+    }
+
+    fn virtual_protect(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let fail = || {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            0
+        };
+        if args.rdx == 0 {
+            return fail();
+        }
+        let is_base = self.vm.region(args.rcx).map(|region| region.base) == Some(args.rcx);
+        if !is_base {
+            return fail();
+        }
+        let Some(old) = self.vm.page_prot(args.rcx) else {
+            return fail();
+        };
+        if write_u32(mem_base, mem, args.r9, page_from_prot(old)).is_none() {
+            return fail();
+        }
+        if self.vm.protect(args.rcx, args.rdx, prot_from_page(args.r8 as u32)).is_err() {
+            return fail();
+        }
+        1
+    }
+
+    /// `lpszClassName` is the pointer at offset 64 of `WNDCLASSEXW`.
+    fn register_class(&mut self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
+        let va = args.rcx;
+        if read_u32(mem_base, mem, va) != Some(WNDCLASSEX_CB) {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let Some(name) = read_u64(mem_base, mem, va + 64) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if read_wstr(mem_base, mem, name).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        self.class_ready = true;
+        CLASS_ATOM
+    }
+
+    fn create_window(&mut self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
+        if !self.class_ready || (args.rdx != CLASS_ATOM && args.rdx <= 0xFFFF) {
+            teb::set_last_error(ERROR_CANNOT_FIND_WND_CLASS);
+            return 0;
+        }
+        let title = read_wstr(mem_base, mem, args.r8).filter(|text| !text.is_empty()).unwrap_or_else(|| "er-window".to_string());
+        let width = stack_u32(mem_base, mem, args.rsp, 0x30).filter(|n| *n > 0).unwrap_or(960);
+        let height = stack_u32(mem_base, mem, args.rsp, 0x38).filter(|n| *n > 0).unwrap_or(540);
+        match window::open_window(&title, width, height, 0) {
+            Ok(()) => HWND_GUEST,
+            Err(err) => {
+                eprintln!("{err}");
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                0
+            }
+        }
+    }
+
     fn proc_address(&self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
         let unknown_module = args.rcx != MODULE_KERNEL32 && args.rcx != MODULE_KERNELBASE;
         if unknown_module || args.rdx <= 0xFFFF {
@@ -289,6 +704,29 @@ enum Action {
     VirtualAlloc,
     Module { wide: bool, null_is_exe: bool },
     GetProcAddress,
+    GetProcessHeap,
+    HeapAlloc,
+    HeapFree,
+    HeapReAlloc,
+    TlsAlloc,
+    TlsGetValue,
+    TlsSetValue,
+    TlsFree,
+    InitializeCriticalSection,
+    EnterCriticalSection,
+    LeaveCriticalSection,
+    DeleteCriticalSection,
+    VirtualFree,
+    VirtualProtect,
+    GetCommandLineW,
+    GetStartupInfoW,
+    MultiByteToWideChar,
+    WideCharToMultiByte,
+    RegisterClassExW,
+    CreateWindowExW,
+    PeekMessageW,
+    SteamAPIInit,
+    SteamAPIRestartAppIfNecessary,
     Log(String),
 }
 
@@ -394,8 +832,11 @@ static int host_stem_is_w(Guest* g, uint64_t va, const char* stem) {
 "#,
     );
     out.push_str(&format!(
-        "static uint64_t host_virtual_alloc(uint64_t size, uint64_t alloc_type) {{\n  static uint64_t next = {}ull;\n  const uint64_t page = {}ull;\n  const uint64_t gran = {}ull;\n  const uint64_t mask = {}ull;\n  if (size == 0 || (alloc_type & mask) == 0) return 0;\n  uint64_t requested = (size + page - 1ull) & ~(page - 1ull);\n  uint64_t reserve = (requested + gran - 1ull) & ~(gran - 1ull);\n  if (reserve < requested) return 0;\n  uint64_t base = next;\n  if (base + reserve < base) return 0;\n  next = base + reserve;\n  return base;\n}}\n",
-        memory::VM_BASE,
+        "struct HostVm {{ uint64_t base; uint64_t reserve; uint32_t prot; int live; }};\nstatic HostVm host_vm[32];\nstatic int host_vm_n;\nstatic uint64_t host_vm_next = {}ull;\nstatic uint64_t host_tls_value[64];\nstatic unsigned char host_tls_used[64];\nstatic int host_class_ready;\n",
+        memory::VM_BASE
+    ));
+    out.push_str(&format!(
+        "static uint64_t host_virtual_alloc(uint64_t size, uint64_t alloc_type, uint32_t prot) {{\n  const uint64_t page = {}ull;\n  const uint64_t gran = {}ull;\n  const uint64_t mask = {}ull;\n  if (size == 0 || (alloc_type & mask) == 0 || host_vm_n >= 32) return 0;\n  uint64_t requested = (size + page - 1ull) & ~(page - 1ull);\n  uint64_t reserve = (requested + gran - 1ull) & ~(gran - 1ull);\n  if (reserve < requested) return 0;\n  uint64_t base = host_vm_next;\n  if (base + reserve < base) return 0;\n  host_vm[host_vm_n].base = base;\n  host_vm[host_vm_n].reserve = reserve;\n  host_vm[host_vm_n].prot = prot;\n  host_vm[host_vm_n].live = 1;\n  host_vm_n++;\n  host_vm_next = base + reserve;\n  return base;\n}}\n",
         memory::GUEST_PAGE,
         memory::ALLOC_GRANULARITY,
         MEM_COMMIT | MEM_RESERVE
@@ -408,7 +849,185 @@ static int host_stem_is_w(Guest* g, uint64_t va, const char* stem) {
         out.push_str(&format!("  if (strcmp(buf, \"{}\") == 0) return {value}ull;\n", c_escape(name)));
     }
     out.push_str("  return 0;\n}\n");
+    out.push_str(&format!(
+        r#"static int host_read_u64(Guest* g, uint64_t va, uint64_t* outv) {{
+  uint64_t off;
+  if (!host_range(g, va, 8, &off)) return 0;
+  memcpy(outv, g->mem + off, 8);
+  return 1;
+}}
+static int host_read_u32(Guest* g, uint64_t va, uint32_t* outv) {{
+  uint64_t off;
+  if (!host_range(g, va, 4, &off)) return 0;
+  memcpy(outv, g->mem + off, 4);
+  return 1;
+}}
+static int host_write_u32(Guest* g, uint64_t va, uint32_t value) {{
+  uint64_t off;
+  if (!host_range(g, va, 4, &off)) return 0;
+  memcpy(g->mem + off, &value, 4);
+  return 1;
+}}
+static int host_write_u16(Guest* g, uint64_t va, uint16_t value) {{
+  uint64_t off;
+  if (!host_range(g, va, 2, &off)) return 0;
+  memcpy(g->mem + off, &value, 2);
+  return 1;
+}}
+static int host_zero(Guest* g, uint64_t va, uint64_t n) {{
+  uint64_t off;
+  if (!host_range(g, va, n, &off)) return 0;
+  memset(g->mem + off, 0, (size_t)n);
+  return 1;
+}}
+static int host_read_wstr(Guest* g, uint64_t va) {{
+  if (va == 0) return 0;
+  for (int n = 0; n < 260; n++) {{
+    uint64_t off;
+    if (!host_range(g, va + (uint64_t)n * 2ull, 2, &off)) return 0;
+    if (g->mem[off] == 0 && g->mem[off + 1] == 0) return 1;
+    if (g->mem[off + 1] != 0 || g->mem[off] >= 0x80) return 0;
+  }}
+  return 0;
+}}
+struct HostHeapBlock {{ uint64_t ptr; uint64_t size; int live; }};
+static HostHeapBlock host_heap_blocks[64];
+static int host_heap_n;
+static uint64_t host_heap_next = {heap_base}ull;
+static int host_heap_find(uint64_t ptr) {{
+  for (int i = 0; i < host_heap_n; i++) if (host_heap_blocks[i].live && host_heap_blocks[i].ptr == ptr) return i;
+  return -1;
+}}
+static uint64_t host_heap_alloc(uint64_t heap, uint64_t size) {{
+  if (heap != {heap_handle}ull || size == 0 || host_heap_n >= 64) return 0;
+  uint64_t bytes = (size + 15ull) & ~15ull;
+  uint64_t ptr = host_heap_next;
+  if (ptr + bytes < ptr) return 0;
+  host_heap_next = ptr + bytes;
+  host_heap_blocks[host_heap_n].ptr = ptr;
+  host_heap_blocks[host_heap_n].size = bytes;
+  host_heap_blocks[host_heap_n].live = 1;
+  host_heap_n++;
+  return ptr;
+}}
+static uint64_t host_heap_free(uint64_t heap, uint64_t ptr) {{
+  if (heap != {heap_handle}ull) return 0;
+  int i = host_heap_find(ptr);
+  if (i < 0) return 0;
+  host_heap_blocks[i].live = 0;
+  return 1;
+}}
+static uint64_t host_heap_realloc(uint64_t heap, uint64_t ptr, uint64_t size) {{
+  if (ptr == 0) return host_heap_alloc(heap, size);
+  if (host_heap_free(heap, ptr) == 0) return 0;
+  if (size == 0) return 0;
+  return host_heap_alloc(heap, size);
+}}
+static uint32_t host_tls_alloc(void) {{
+  for (uint32_t i = 0; i < 64; i++) if (!host_tls_used[i]) {{ host_tls_used[i] = 1; host_tls_value[i] = 0; return i; }}
+  return 0xffffffffu;
+}}
+static int host_crit_init(Guest* g, uint64_t va) {{
+  if (!host_zero(g, va, 40)) return 0;
+  if (!host_write_u32(g, va, 1)) return 0;
+  return host_write_u32(g, va + 8, 0xffffffffu);
+}}
+static int host_crit_enter(Guest* g, uint64_t va) {{
+  uint32_t live = 0;
+  if (!host_read_u32(g, va, &live) || live != 1) return 0;
+  if (!host_write_u32(g, va + 8, 0) || !host_write_u32(g, va + 12, 1)) return 0;
+  return host_write_u64(g, va + 16, 1);
+}}
+static int host_crit_leave(Guest* g, uint64_t va) {{
+  uint32_t live = 0;
+  if (!host_read_u32(g, va, &live) || live != 1) return 0;
+  if (!host_write_u32(g, va + 8, 0xffffffffu) || !host_write_u32(g, va + 12, 0)) return 0;
+  return host_write_u64(g, va + 16, 0);
+}}
+static int host_crit_delete(Guest* g, uint64_t va) {{
+  uint32_t live = 0;
+  if (!host_read_u32(g, va, &live) || live != 1) return 0;
+  return host_zero(g, va, 40);
+}}
+static int host_virtual_slot(uint64_t addr) {{
+  for (int i = 0; i < host_vm_n; i++) if (host_vm[i].live && host_vm[i].base == addr) return i;
+  return -1;
+}}
+static uint64_t host_virtual_free(uint64_t addr, uint64_t size, uint64_t free_type) {{
+  if (free_type != {mem_release}ull || size != 0) return 0;
+  int i = host_virtual_slot(addr);
+  if (i < 0) return 0;
+  host_vm[i].live = 0;
+  return 1;
+}}
+static uint64_t host_virtual_protect(Guest* g, uint64_t addr, uint64_t size, uint32_t prot, uint64_t old_ptr) {{
+  if (size == 0) return 0;
+  int i = host_virtual_slot(addr);
+  if (i < 0) return 0;
+  if (!host_write_u32(g, old_ptr, host_vm[i].prot)) return 0;
+  host_vm[i].prot = prot;
+  return 1;
+}}
+static int host_startup_info(Guest* g, uint64_t va) {{
+  uint32_t cb = 0;
+  if (!host_read_u32(g, va, &cb) || cb != 104) return 0;
+  return host_write_u16(g, va + 64, 1);
+}}
+static int host_convert(Guest* g, int to_wide, uint64_t src, int count, uint64_t dst, int cap) {{
+  if (count < 0) {{
+    count = 0;
+    for (;;) {{
+      uint64_t off;
+      if (to_wide) {{
+        if (!host_range(g, src + (uint64_t)count, 1, &off)) return -1;
+        count++;
+        if (g->mem[off] == 0) break;
+      }} else {{
+        if (!host_range(g, src + (uint64_t)count * 2ull, 2, &off)) return -1;
+        count++;
+        if (g->mem[off] == 0 && g->mem[off + 1] == 0) break;
+      }}
+      if (count > 256) return -1;
+    }}
+  }}
+  if (cap == 0) return count;
+  if (cap < count) return -2;
+  for (int i = 0; i < count; i++) {{
+    uint64_t so, wo;
+    if (to_wide) {{
+      if (!host_range(g, src + (uint64_t)i, 1, &so) || !host_range(g, dst + (uint64_t)i * 2ull, 2, &wo)) return -1;
+      if (g->mem[so] >= 0x80) return -1;
+      g->mem[wo] = g->mem[so];
+      g->mem[wo + 1] = 0;
+    }} else {{
+      if (!host_range(g, src + (uint64_t)i * 2ull, 2, &so) || !host_range(g, dst + (uint64_t)i, 1, &wo)) return -1;
+      if (g->mem[so + 1] != 0 || g->mem[so] >= 0x80) return -1;
+      g->mem[wo] = g->mem[so];
+    }}
+  }}
+  return count;
+}}
+static int host_register_class(Guest* g, uint64_t va) {{
+  uint32_t cb = 0;
+  uint64_t name = 0;
+  if (!host_read_u32(g, va, &cb) || cb != 80) return 0;
+  if (!host_read_u64(g, va + 64, &name) || !host_read_wstr(g, name)) return 0;
+  host_class_ready = 1;
+  return 1;
+}}
+"#,
+        heap_base = HEAP_BASE,
+        heap_handle = HEAP_HANDLE,
+        mem_release = MEM_RELEASE,
+    ));
     out
+}
+
+fn convert_case(to_wide: bool) -> String {
+    format!(
+        "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
+        to_wide = u8::from(to_wide)
+    )
 }
 
 fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
@@ -416,21 +1035,41 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         return HostFn::Unimplemented;
     };
     let stem = dll_stem(dll);
-    if stem != "kernel32" && stem != "kernelbase" {
-        return HostFn::Unimplemented;
-    }
-    match name.as_str() {
-        "SetLastError" => HostFn::SetLastError,
-        "GetLastError" => HostFn::GetLastError,
-        "GetTickCount64" => HostFn::GetTickCount64,
-        "QueryPerformanceFrequency" => HostFn::QueryPerformanceFrequency,
-        "QueryPerformanceCounter" => HostFn::QueryPerformanceCounter,
-        "VirtualAlloc" => HostFn::VirtualAlloc,
-        "GetModuleHandleA" => HostFn::GetModuleHandleA,
-        "GetModuleHandleW" => HostFn::GetModuleHandleW,
-        "LoadLibraryA" => HostFn::LoadLibraryA,
-        "LoadLibraryW" => HostFn::LoadLibraryW,
-        "GetProcAddress" => HostFn::GetProcAddress,
+    match (stem.as_str(), name.as_str()) {
+        ("kernel32" | "kernelbase", "SetLastError") => HostFn::SetLastError,
+        ("kernel32" | "kernelbase", "GetLastError") => HostFn::GetLastError,
+        ("kernel32" | "kernelbase", "GetTickCount64") => HostFn::GetTickCount64,
+        ("kernel32" | "kernelbase", "QueryPerformanceFrequency") => HostFn::QueryPerformanceFrequency,
+        ("kernel32" | "kernelbase", "QueryPerformanceCounter") => HostFn::QueryPerformanceCounter,
+        ("kernel32" | "kernelbase", "VirtualAlloc") => HostFn::VirtualAlloc,
+        ("kernel32" | "kernelbase", "VirtualFree") => HostFn::VirtualFree,
+        ("kernel32" | "kernelbase", "VirtualProtect") => HostFn::VirtualProtect,
+        ("kernel32" | "kernelbase", "GetModuleHandleA") => HostFn::GetModuleHandleA,
+        ("kernel32" | "kernelbase", "GetModuleHandleW") => HostFn::GetModuleHandleW,
+        ("kernel32" | "kernelbase", "LoadLibraryA") => HostFn::LoadLibraryA,
+        ("kernel32" | "kernelbase", "LoadLibraryW") => HostFn::LoadLibraryW,
+        ("kernel32" | "kernelbase", "GetProcAddress") => HostFn::GetProcAddress,
+        ("kernel32" | "kernelbase", "GetProcessHeap") => HostFn::GetProcessHeap,
+        ("kernel32" | "kernelbase", "HeapAlloc") => HostFn::HeapAlloc,
+        ("kernel32" | "kernelbase", "HeapFree") => HostFn::HeapFree,
+        ("kernel32" | "kernelbase", "HeapReAlloc") => HostFn::HeapReAlloc,
+        ("kernel32" | "kernelbase", "TlsAlloc") => HostFn::TlsAlloc,
+        ("kernel32" | "kernelbase", "TlsGetValue") => HostFn::TlsGetValue,
+        ("kernel32" | "kernelbase", "TlsSetValue") => HostFn::TlsSetValue,
+        ("kernel32" | "kernelbase", "TlsFree") => HostFn::TlsFree,
+        ("kernel32" | "kernelbase", "InitializeCriticalSection") => HostFn::InitializeCriticalSection,
+        ("kernel32" | "kernelbase", "EnterCriticalSection") => HostFn::EnterCriticalSection,
+        ("kernel32" | "kernelbase", "LeaveCriticalSection") => HostFn::LeaveCriticalSection,
+        ("kernel32" | "kernelbase", "DeleteCriticalSection") => HostFn::DeleteCriticalSection,
+        ("kernel32" | "kernelbase", "GetCommandLineW") => HostFn::GetCommandLineW,
+        ("kernel32" | "kernelbase", "GetStartupInfoW") => HostFn::GetStartupInfoW,
+        ("kernel32" | "kernelbase", "MultiByteToWideChar") => HostFn::MultiByteToWideChar,
+        ("kernel32" | "kernelbase", "WideCharToMultiByte") => HostFn::WideCharToMultiByte,
+        ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
+        ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
+        ("user32", "PeekMessageW") => HostFn::PeekMessageW,
+        ("steam_api64", "SteamAPI_Init") => HostFn::SteamAPIInit,
+        ("steam_api64", "SteamAPI_RestartAppIfNecessary") => HostFn::SteamAPIRestartAppIfNecessary,
         _ => HostFn::Unimplemented,
     }
 }
@@ -466,6 +1105,16 @@ fn prot_from_page(page: u32) -> Prot {
         0x40 => Prot { read: true, write: true, execute: true },
         0x02 => Prot { read: true, write: false, execute: false },
         _ => Prot { read: false, write: false, execute: false },
+    }
+}
+
+fn page_from_prot(prot: Prot) -> u32 {
+    match (prot.read, prot.write, prot.execute) {
+        (true, true, true) => 0x40,
+        (true, true, false) => 0x04,
+        (true, false, true) => 0x20,
+        (true, false, false) => 0x02,
+        _ => 0x01,
     }
 }
 
@@ -522,6 +1171,220 @@ fn read_wstr(mem_base: u64, mem: &[u8], va: u64) -> Option<String> {
         cur = cur.checked_add(2)?;
     }
     None
+}
+
+fn heap_error(heap: u64) -> u32 {
+    if heap == HEAP_HANDLE { ERROR_INVALID_PARAMETER } else { ERROR_INVALID_HANDLE }
+}
+
+fn guest_off(mem_base: u64, len: usize, va: u64, n: u64) -> Option<usize> {
+    if n == 0 || va < mem_base {
+        return None;
+    }
+    let off = (va - mem_base) as usize;
+    let n = usize::try_from(n).ok()?;
+    if off.checked_add(n)? > len {
+        return None;
+    }
+    Some(off)
+}
+
+fn read_u32(mem_base: u64, mem: &[u8], va: u64) -> Option<u32> {
+    let off = guest_off(mem_base, mem.len(), va, 4)?;
+    Some(u32::from_le_bytes(mem[off..off + 4].try_into().ok()?))
+}
+
+fn read_u64(mem_base: u64, mem: &[u8], va: u64) -> Option<u64> {
+    let off = guest_off(mem_base, mem.len(), va, 8)?;
+    Some(u64::from_le_bytes(mem[off..off + 8].try_into().ok()?))
+}
+
+fn write_u32(mem_base: u64, mem: &mut [u8], va: u64, value: u32) -> Option<()> {
+    let off = guest_off(mem_base, mem.len(), va, 4)?;
+    mem[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    Some(())
+}
+
+fn write_u16(mem_base: u64, mem: &mut [u8], va: u64, value: u16) -> Option<()> {
+    let off = guest_off(mem_base, mem.len(), va, 2)?;
+    mem[off..off + 2].copy_from_slice(&value.to_le_bytes());
+    Some(())
+}
+
+fn zero_guest(mem_base: u64, mem: &mut [u8], va: u64, n: u64) -> bool {
+    let Some(off) = guest_off(mem_base, mem.len(), va, n) else {
+        return false;
+    };
+    mem[off..off + n as usize].fill(0);
+    true
+}
+
+fn stack_u32(mem_base: u64, mem: &[u8], rsp: u64, disp: u64) -> Option<u32> {
+    read_u64(mem_base, mem, rsp.wrapping_add(disp)).map(|value| value as u32)
+}
+
+fn crit_live(mem_base: u64, mem: &[u8], va: u64) -> bool {
+    read_u32(mem_base, mem, va) == Some(1)
+}
+
+fn crit_init(mem_base: u64, mem: &mut [u8], va: u64) -> u64 {
+    if !zero_guest(mem_base, mem, va, CS_SIZE) || write_u32(mem_base, mem, va, 1).is_none() || write_u32(mem_base, mem, va + 8, 0xFFFF_FFFF).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+fn crit_enter(mem_base: u64, mem: &mut [u8], va: u64) -> u64 {
+    if !crit_live(mem_base, mem, va)
+        || write_u32(mem_base, mem, va + 8, 0).is_none()
+        || write_u32(mem_base, mem, va + 12, 1).is_none()
+        || write_u64(mem_base, mem, va + 16, 1).is_none()
+    {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+fn crit_leave(mem_base: u64, mem: &mut [u8], va: u64) -> u64 {
+    if !crit_live(mem_base, mem, va)
+        || write_u32(mem_base, mem, va + 8, 0xFFFF_FFFF).is_none()
+        || write_u32(mem_base, mem, va + 12, 0).is_none()
+        || write_u64(mem_base, mem, va + 16, 0).is_none()
+    {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+fn crit_delete(mem_base: u64, mem: &mut [u8], va: u64) -> u64 {
+    if !crit_live(mem_base, mem, va) || !zero_guest(mem_base, mem, va, CS_SIZE) {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+fn command_line(mem_base: u64, mem: &[u8]) -> u64 {
+    let bytes = utf16_z(CMDLINE_TEXT);
+    let off = CMDLINE_RVA as usize;
+    if mem.get(off..off + bytes.len()) != Some(bytes.as_slice()) {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    mem_base.wrapping_add(CMDLINE_RVA as u64)
+}
+
+fn startup_info(mem_base: u64, mem: &mut [u8], va: u64) -> u64 {
+    if guest_off(mem_base, mem.len(), va, STARTUPINFO_CB as u64).is_none() || read_u32(mem_base, mem, va) != Some(STARTUPINFO_CB) {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if write_u32(mem_base, mem, va + 60, 0).is_none() || write_u16(mem_base, mem, va + 64, 1).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+enum ConvertErr {
+    Short,
+    Bad,
+}
+
+fn convert_narrow(args: GuestArgs, mem_base: u64, mem: &mut [u8], to_wide: bool) -> u64 {
+    if (args.rcx != 0 && args.rcx != CP_UTF8) || args.rdx != 0 {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(dst) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(capv) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x28)) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    match convert_bytes(mem_base, mem, to_wide, args.r8, args.r9 as i32, dst, capv as i32) {
+        Ok(n) => n as u64,
+        Err(ConvertErr::Short) => {
+            teb::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            0
+        }
+        Err(ConvertErr::Bad) => {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            0
+        }
+    }
+}
+
+fn convert_bytes(mem_base: u64, mem: &mut [u8], to_wide: bool, src: u64, mut count: i32, dst: u64, cap: i32) -> Result<i32, ConvertErr> {
+    if count < 0 {
+        count = 0;
+        loop {
+            if to_wide {
+                let off = guest_off(mem_base, mem.len(), src.wrapping_add(count as u64), 1).ok_or(ConvertErr::Bad)?;
+                count += 1;
+                if mem[off] == 0 {
+                    break;
+                }
+            } else {
+                let off = guest_off(mem_base, mem.len(), src.wrapping_add((count as u64).wrapping_mul(2)), 2).ok_or(ConvertErr::Bad)?;
+                count += 1;
+                if mem[off] == 0 && mem[off + 1] == 0 {
+                    break;
+                }
+            }
+            if count > 256 {
+                return Err(ConvertErr::Bad);
+            }
+        }
+    }
+    if cap == 0 {
+        return Ok(count);
+    }
+    if cap < count {
+        return Err(ConvertErr::Short);
+    }
+    for i in 0..count {
+        let i = i as u64;
+        if to_wide {
+            let so = guest_off(mem_base, mem.len(), src.wrapping_add(i), 1).ok_or(ConvertErr::Bad)?;
+            let wo = guest_off(mem_base, mem.len(), dst.wrapping_add(i.wrapping_mul(2)), 2).ok_or(ConvertErr::Bad)?;
+            if mem[so] >= 0x80 {
+                return Err(ConvertErr::Bad);
+            }
+            mem[wo] = mem[so];
+            mem[wo + 1] = 0;
+        } else {
+            let so = guest_off(mem_base, mem.len(), src.wrapping_add(i.wrapping_mul(2)), 2).ok_or(ConvertErr::Bad)?;
+            let wo = guest_off(mem_base, mem.len(), dst.wrapping_add(i), 1).ok_or(ConvertErr::Bad)?;
+            if mem[so + 1] != 0 || mem[so] >= 0x80 {
+                return Err(ConvertErr::Bad);
+            }
+            mem[wo] = mem[so];
+        }
+    }
+    Ok(count)
+}
+
+fn peek_message(mem_base: u64, mem: &mut [u8], va: u64) -> u64 {
+    if !zero_guest(mem_base, mem, va, 48) {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    0
+}
+
+fn utf16_z(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
 }
 
 fn c_escape(text: &str) -> String {
@@ -783,6 +1646,77 @@ impl Asm {
         self.code.push(0xB8 + reg_low);
         self.bytes(&imm.to_le_bytes());
     }
+
+    fn lea_rex(&mut self, rex: u8, modrm: u8, target: u32) {
+        let disp = self.rip_disp(7, target);
+        self.bytes(&[rex, 0x8D, modrm]);
+        self.bytes(&disp);
+    }
+
+    fn mov_rcx_u64(&mut self, imm: u64) {
+        self.bytes(&[0x48, 0xB9]);
+        self.bytes(&imm.to_le_bytes());
+    }
+
+    fn mov_eax_rip(&mut self, target: u32) {
+        let disp = self.rip_disp(6, target);
+        self.bytes(&[0x8B, 0x05]);
+        self.bytes(&disp);
+    }
+
+    fn movzx_eax_word_rip(&mut self, target: u32) {
+        let disp = self.rip_disp(7, target);
+        self.bytes(&[0x0F, 0xB7, 0x05]);
+        self.bytes(&disp);
+    }
+
+    fn movzx_eax_byte_rip(&mut self, target: u32) {
+        let disp = self.rip_disp(7, target);
+        self.bytes(&[0x0F, 0xB6, 0x05]);
+        self.bytes(&disp);
+    }
+
+    fn mov_dword_rip(&mut self, target: u32, imm: u32) {
+        let disp = self.rip_disp(10, target);
+        self.bytes(&[0xC7, 0x05]);
+        self.bytes(&disp);
+        self.bytes(&imm.to_le_bytes());
+    }
+
+    fn store_rsp_rax(&mut self, disp: u8) {
+        self.bytes(&[0x48, 0x89, 0x44, 0x24, disp]);
+    }
+
+    fn cmp_rax_u64(&mut self, imm: u64, fail: &mut Vec<usize>) {
+        self.mov_rcx_u64(imm);
+        self.bytes(&[0x48, 0x39, 0xC8]);
+        fail.push(self.jcc32(5));
+    }
+
+    fn cmp_rax_i8(&mut self, imm: u8, fail: &mut Vec<usize>) {
+        self.bytes(&[0x48, 0x83, 0xF8, imm]);
+        fail.push(self.jcc32(5));
+    }
+
+    fn fail_if_rax_zero(&mut self, fail: &mut Vec<usize>) {
+        self.bytes(&[0x48, 0x85, 0xC0]);
+        fail.push(self.jcc32(4));
+    }
+
+    fn fail_if_rax_nonzero(&mut self, fail: &mut Vec<usize>) {
+        self.bytes(&[0x48, 0x85, 0xC0]);
+        fail.push(self.jcc32(5));
+    }
+
+    fn ret_42(mut self, fail: Vec<usize>) -> Vec<u8> {
+        self.bytes(&[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]);
+        let fail_rva = self.rva();
+        for at in fail {
+            self.patch(at, fail_rva);
+        }
+        self.bytes(&[0x33, 0xC0, 0xC3]);
+        self.code
+    }
 }
 
 fn os_code() -> Vec<u8> {
@@ -841,6 +1775,340 @@ fn os_code() -> Vec<u8> {
     }
     a.bytes(&[0x33, 0xC0, 0xC3]);
     a.code
+}
+
+/// Synthetic program that checks the process heap, TLS, a critical section,
+/// and VirtualProtect. The clang guest compares the first TLS index with 0.
+/// This is not a game binary.
+pub fn guest_program_crt() -> Vec<u8> {
+    build_guest("KERNEL32.dll", CRT_NAMES, &crt_code(), &[], &[])
+}
+
+fn crt_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| CRT_IAT + index * 8;
+
+    a.call_iat(slot(0));
+    a.cmp_rax_u64(HEAP_HANDLE, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+
+    a.bytes(&[0x48, 0x89, 0xD9, 0x33, 0xD2]);
+    a.mov_imm32(true, 0, 0x20);
+    a.call_iat(slot(1));
+    a.cmp_rax_u64(HEAP_BASE, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xC5]);
+
+    a.bytes(&[0x48, 0x89, 0xD9, 0x33, 0xD2, 0x49, 0x89, 0xE8]);
+    a.mov_imm32(true, 1, 0x40);
+    a.call_iat(slot(2));
+    a.cmp_rax_u64(HEAP_BASE + 0x20, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xC5]);
+
+    a.bytes(&[0x48, 0x89, 0xD9, 0x33, 0xD2, 0x49, 0x89, 0xE8]);
+    a.call_iat(slot(3));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.call_iat(slot(4));
+    a.fail_if_rax_nonzero(&mut fail);
+
+    a.bytes(&[0x33, 0xC9]);
+    a.mov_imm32(false, 2, 42);
+    a.call_iat(slot(5));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.bytes(&[0x33, 0xC9]);
+    a.call_iat(slot(6));
+    a.cmp_rax_i8(42, &mut fail);
+
+    a.bytes(&[0x33, 0xC9]);
+    a.call_iat(slot(7));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.lea(0x0D, CRT_CRIT_RVA);
+    a.call_iat(slot(8));
+    a.fail_if_rax_zero(&mut fail);
+    a.mov_eax_rip(CRT_CRIT_RVA + 8);
+    a.bytes(&[0x83, 0xF8, 0xFF]);
+    fail.push(a.jcc32(5));
+
+    a.lea(0x0D, CRT_CRIT_RVA);
+    a.call_iat(slot(9));
+    a.fail_if_rax_zero(&mut fail);
+    a.mov_eax_rip(CRT_CRIT_RVA + 12);
+    a.bytes(&[0x83, 0xF8, 0x01]);
+    fail.push(a.jcc32(5));
+
+    a.lea(0x0D, CRT_CRIT_RVA);
+    a.call_iat(slot(10));
+    a.fail_if_rax_zero(&mut fail);
+    a.mov_eax_rip(CRT_CRIT_RVA + 8);
+    a.bytes(&[0x83, 0xF8, 0xFF]);
+    fail.push(a.jcc32(5));
+
+    a.lea(0x0D, CRT_CRIT_RVA);
+    a.call_iat(slot(11));
+    a.fail_if_rax_zero(&mut fail);
+    a.mov_eax_rip(CRT_CRIT_RVA + 8);
+    a.bytes(&[0x85, 0xC0]);
+    fail.push(a.jcc32(5));
+
+    a.bytes(&[0x33, 0xC9]);
+    a.mov_imm32(false, 2, 0x1000);
+    a.mov_imm32(true, 0, (MEM_COMMIT | MEM_RESERVE) as u32);
+    a.mov_imm32(true, 1, PAGE_READWRITE);
+    a.call_iat(slot(12));
+    a.cmp_rax_u64(memory::VM_BASE, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.mov_imm32(false, 2, 0x1000);
+    a.mov_imm32(true, 0, 0x02);
+    a.lea_rex(0x4C, 0x0D, CRT_OLD_PROT_RVA);
+    a.call_iat(slot(13));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(CRT_OLD_PROT_RVA);
+    a.bytes(&[0x83, 0xF8, 0x04]);
+    fail.push(a.jcc32(5));
+
+    a.bytes(&[0x48, 0x89, 0xD9, 0x33, 0xD2]);
+    a.mov_imm32(true, 0, MEM_RELEASE as u32);
+    a.call_iat(slot(14));
+    a.cmp_rax_i8(1, &mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that checks startup info, the command line, and narrow/wide
+/// conversion. This is not a game binary.
+pub fn guest_program_startup() -> Vec<u8> {
+    let wide = utf16_z(CMDLINE_TEXT);
+    build_guest(
+        "KERNEL32.dll",
+        STARTUP_NAMES,
+        &startup_code(),
+        &[(NARROW_SRC_RVA, b"Hi\0")],
+        &[(CMDLINE_RVA, wide.as_slice())],
+    )
+}
+
+fn startup_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| STARTUP_IAT + index * 8;
+
+    a.mov_dword_rip(STARTUPINFO_RVA, STARTUPINFO_CB);
+    a.lea(0x0D, STARTUPINFO_RVA);
+    a.call_iat(slot(0));
+    a.fail_if_rax_zero(&mut fail);
+    a.movzx_eax_word_rip(STARTUPINFO_RVA + 64);
+    a.bytes(&[0x83, 0xF8, 0x01]);
+    fail.push(a.jcc32(5));
+
+    a.call_iat(slot(1));
+    a.cmp_rax_u64(GUEST_IMAGE_BASE + CMDLINE_RVA as u64, &mut fail);
+    a.movzx_eax_word_rip(CMDLINE_RVA);
+    a.bytes(&[0x83, 0xF8, b'g']);
+    fail.push(a.jcc32(5));
+
+    a.bytes(&[0x33, 0xC9, 0x33, 0xD2]);
+    a.lea_rex(0x4C, 0x05, NARROW_SRC_RVA);
+    a.mov_imm32(true, 1, 0xFFFF_FFFF);
+    a.lea(0x05, WIDE_OUT_RVA);
+    a.store_rsp_rax(0x20);
+    a.mov_imm32(false, 0, 8);
+    a.store_rsp_rax(0x28);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(3, &mut fail);
+    a.movzx_eax_word_rip(WIDE_OUT_RVA);
+    a.bytes(&[0x83, 0xF8, b'H']);
+    fail.push(a.jcc32(5));
+    a.movzx_eax_word_rip(WIDE_OUT_RVA + 2);
+    a.bytes(&[0x83, 0xF8, b'i']);
+    fail.push(a.jcc32(5));
+    a.movzx_eax_word_rip(WIDE_OUT_RVA + 4);
+    a.bytes(&[0x85, 0xC0]);
+    fail.push(a.jcc32(5));
+
+    a.bytes(&[0x33, 0xC9, 0x33, 0xD2]);
+    a.lea_rex(0x4C, 0x05, WIDE_OUT_RVA);
+    a.mov_imm32(true, 1, 0xFFFF_FFFF);
+    a.lea(0x05, NARROW_OUT_RVA);
+    a.store_rsp_rax(0x20);
+    a.mov_imm32(false, 0, 8);
+    a.store_rsp_rax(0x28);
+    a.call_iat(slot(3));
+    a.cmp_rax_i8(3, &mut fail);
+    a.movzx_eax_byte_rip(NARROW_OUT_RVA);
+    a.bytes(&[0x83, 0xF8, b'H']);
+    fail.push(a.jcc32(5));
+    a.ret_42(fail)
+}
+
+/// Synthetic program that registers a window class, creates a window, and
+/// peeks an empty queue. This is not a game binary.
+pub fn guest_program_window() -> Vec<u8> {
+    let name = utf16_z("ErWindow");
+    let mut wnd = [0u8; WNDCLASSEX_CB as usize];
+    wnd[0..4].copy_from_slice(&WNDCLASSEX_CB.to_le_bytes());
+    let name_va = GUEST_IMAGE_BASE + CLASS_NAME_RVA as u64;
+    wnd[64..72].copy_from_slice(&name_va.to_le_bytes());
+    build_guest("USER32.dll", WINDOW_NAMES, &window_code(), &[(CLASS_NAME_RVA, name.as_slice())], &[(WNDCLASS_RVA, &wnd)])
+}
+
+fn window_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| WINDOW_IAT + index * 8;
+
+    a.lea(0x0D, WNDCLASS_RVA);
+    a.call_iat(slot(0));
+    a.bytes(&[0x48, 0x81, 0xF8]);
+    a.bytes(&(CLASS_ATOM as u32).to_le_bytes());
+    fail.push(a.jcc32(5));
+
+    a.bytes(&[0x33, 0xC9]);
+    a.mov_imm32(false, 2, CLASS_ATOM as u32);
+    a.lea_rex(0x4C, 0x05, CLASS_NAME_RVA);
+    a.mov_imm32(true, 1, 0x00CF_0000);
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x20);
+    a.store_rsp_rax(0x28);
+    a.mov_imm32(false, 0, 960);
+    a.store_rsp_rax(0x30);
+    a.mov_imm32(false, 0, 540);
+    a.store_rsp_rax(0x38);
+    a.call_iat(slot(1));
+    a.cmp_rax_u64(HWND_GUEST, &mut fail);
+
+    a.lea(0x0D, MSG_RVA);
+    a.call_iat(slot(2));
+    a.fail_if_rax_nonzero(&mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that calls the offline Steam exports. This is not a game binary.
+pub fn guest_program_steam() -> Vec<u8> {
+    build_guest("steam_api64.dll", STEAM_NAMES, &steam_code(), &[], &[])
+}
+
+fn steam_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    a.call_iat(STEAM_IAT);
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_imm32(false, 1, 1_245_620);
+    a.call_iat(STEAM_IAT + 8);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.ret_42(fail)
+}
+
+fn hint_span(name: &str) -> u32 {
+    let n = 2 + name.len() + 1;
+    (n + (n & 1)) as u32
+}
+
+fn build_guest(dll: &str, names: &[&str], code: &[u8], rdata: &[(u32, &[u8])], data: &[(u32, &[u8])]) -> Vec<u8> {
+    assert!(code.len() <= 0x400, "code is {} bytes", code.len());
+    let lfanew = 0x80usize;
+    let opt_size = PE32PLUS_FIXED_SIZE + 16 * DATA_DIRECTORY_SIZE;
+    let sec_off = lfanew + 4 + COFF_HEADER_SIZE + opt_size;
+    let headers = 0x400usize;
+    let text_raw = 0x400usize;
+    let rdata_raw = 0x800usize;
+    let data_raw = 0xC00usize;
+    let raw_size = 0x400usize;
+    let mut file = vec![0u8; data_raw + raw_size];
+
+    file[0] = 0x4D;
+    file[1] = 0x5A;
+    put32(&mut file, 0x3C, lfanew as u32);
+    put32(&mut file, lfanew, PE_SIGNATURE);
+    let coff = lfanew + 4;
+    put16(&mut file, coff, MACHINE_AMD64);
+    put16(&mut file, coff + 2, 3);
+    put16(&mut file, coff + 16, opt_size as u16);
+    put16(&mut file, coff + 18, 0x0022);
+    let opt = coff + COFF_HEADER_SIZE;
+    put16(&mut file, opt, MAGIC_PE32_PLUS);
+    put32(&mut file, opt + 16, GUEST_ENTRY_RVA);
+    put64(&mut file, opt + 24, GUEST_IMAGE_BASE);
+    put32(&mut file, opt + 32, 0x1000);
+    put32(&mut file, opt + 36, 0x200);
+    put32(&mut file, opt + 56, 0x4000);
+    put32(&mut file, opt + 60, headers as u32);
+    put16(&mut file, opt + 68, 3);
+    put16(&mut file, opt + 70, 0x8160);
+    put32(&mut file, opt + 108, 16);
+    put32(&mut file, opt + 112 + DIR_IMPORT * 8, 0x2000);
+    put32(&mut file, opt + 112 + DIR_IMPORT * 8 + 4, 40);
+
+    write_section(
+        &mut file,
+        sec_off,
+        b".text",
+        0x1000,
+        text_raw,
+        raw_size,
+        SCN_CNT_CODE | SCN_MEM_EXECUTE | SCN_MEM_READ,
+    );
+    write_section(
+        &mut file,
+        sec_off + SECTION_HEADER_SIZE,
+        b".rdata",
+        0x2000,
+        rdata_raw,
+        raw_size,
+        SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ,
+    );
+    write_section(
+        &mut file,
+        sec_off + 2 * SECTION_HEADER_SIZE,
+        b".data",
+        0x3000,
+        data_raw,
+        raw_size,
+        SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ | SCN_MEM_WRITE,
+    );
+    debug_assert!(sec_off + 3 * SECTION_HEADER_SIZE <= headers);
+    file[text_raw..text_raw + code.len()].copy_from_slice(code);
+
+    let n = names.len();
+    let int_rva = 0x2028u32;
+    let iat = int_rva + ((n + 1) * 8) as u32;
+    let iat_end = iat + (n * 8) as u32;
+    let dll_rva = (iat_end + 15) & !15;
+    let mut hint = dll_rva + 32;
+    let mut hints = Vec::with_capacity(n);
+    for name in names {
+        hints.push(hint);
+        hint += hint_span(name);
+    }
+    assert!(hint <= 0x2400, "import names end at {hint:#x}");
+    for (rva, _) in rdata {
+        assert!(*rva >= hint, "rdata {rva:#x} overlaps import names ending {hint:#x}");
+    }
+
+    let r = rdata_raw;
+    put32(&mut file, r, int_rva);
+    put32(&mut file, r + 12, dll_rva);
+    put32(&mut file, r + 16, iat);
+    for (i, hint_rva) in hints.iter().enumerate() {
+        put64(&mut file, r + (int_rva - 0x2000) as usize + i * 8, *hint_rva as u64);
+        put64(&mut file, r + (iat - 0x2000) as usize + i * 8, *hint_rva as u64);
+    }
+    write_cstr(&mut file, r + (dll_rva - 0x2000) as usize, dll.as_bytes());
+    for (name, hint_rva) in names.iter().zip(hints.iter()) {
+        write_hint_name(&mut file, r + (*hint_rva - 0x2000) as usize, name.as_bytes());
+    }
+    for (rva, bytes) in rdata {
+        let off = r + (*rva - 0x2000) as usize;
+        file[off..off + bytes.len()].copy_from_slice(bytes);
+    }
+    for (rva, bytes) in data {
+        let off = data_raw + (*rva - 0x3000) as usize;
+        file[off..off + bytes.len()].copy_from_slice(bytes);
+    }
+    file
 }
 
 fn write_section(file: &mut [u8], at: usize, name: &[u8], va: u32, raw: usize, raw_size: usize, chars: u32) {
@@ -1117,6 +2385,215 @@ mod tests {
             0
         );
         assert_eq!(teb::get_last_error(), ERROR_PROC_NOT_FOUND);
+        assert!(table.log().is_empty());
+    }
+
+    fn import_names(file: &[u8]) -> Vec<String> {
+        let img = pe64::parse(file).unwrap();
+        assert!(img.warnings.is_empty(), "{:?}", img.warnings);
+        assert_eq!(img.optional.size_of_image, 0x4000);
+        assert_eq!(img.sections.len(), 3);
+        let report = parse_import_report(&img, file);
+        assert!(report.imports.warnings.is_empty(), "{:?}", report.imports.warnings);
+        assert_eq!(report.imports.dlls.len(), 1);
+        report.imports.dlls[0]
+            .symbols
+            .iter()
+            .map(|s| match s {
+                ImportSymbol::Name { name, .. } => name.clone(),
+                ImportSymbol::Ordinal(n) => panic!("unexpected ordinal {n}"),
+            })
+            .collect()
+    }
+
+    fn flat_guest(file: &[u8]) -> Vec<u8> {
+        let mut mem = vec![0u8; 0x4000];
+        mem[0x2000..0x2400].copy_from_slice(&file[0x800..0xC00]);
+        mem[0x3000..0x3400].copy_from_slice(&file[0xC00..0x1000]);
+        mem
+    }
+
+    #[test]
+    fn crt_thunks_cover_heap_tls_critsec_and_protect() {
+        let _reset = ResetLastError;
+        let file = guest_program_crt();
+        assert_eq!(file.len(), 0x1000);
+        assert_eq!(import_names(&file), CRT_NAMES);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        assert_eq!(table.slots.len(), CRT_NAMES.len());
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = vec![0u8; 0x4000];
+
+        assert_eq!(table.invoke(CRT_IAT, GuestArgs::default(), base, &mut mem), HEAP_HANDLE);
+        let bad_heap = GuestArgs { rcx: 1, r8: 0x20, ..GuestArgs::default() };
+        assert_eq!(table.invoke(CRT_IAT + 8, bad_heap, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        let zero = GuestArgs { rcx: HEAP_HANDLE, r8: 0, ..GuestArgs::default() };
+        assert_eq!(table.invoke(CRT_IAT + 8, zero, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        let alloc = GuestArgs { rcx: HEAP_HANDLE, r8: 0x20, ..GuestArgs::default() };
+        let first = table.invoke(CRT_IAT + 8, alloc, base, &mut mem);
+        assert_eq!(first, HEAP_BASE);
+        let realloc = GuestArgs { rcx: HEAP_HANDLE, r8: first, r9: 0x40, ..GuestArgs::default() };
+        let second = table.invoke(CRT_IAT + 16, realloc, base, &mut mem);
+        assert_eq!(second, HEAP_BASE + 0x20);
+        let free = GuestArgs { rcx: HEAP_HANDLE, r8: second, ..GuestArgs::default() };
+        assert_eq!(table.invoke(CRT_IAT + 24, free, base, &mut mem), 1);
+        let missing = GuestArgs { rcx: HEAP_HANDLE, r8: second, ..GuestArgs::default() };
+        assert_eq!(table.invoke(CRT_IAT + 24, missing, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(table.log().is_empty());
+
+        // Cargo reuses test threads, so the first TLS index is not assumed to be 0.
+        // The clang guest compares TlsAlloc with 0 because its table starts empty.
+        let index = table.invoke(CRT_IAT + 32, GuestArgs::default(), base, &mut mem);
+        assert_ne!(index, teb::TLS_OUT_OF_INDEXES as u64);
+        teb::set_last_error(7);
+        let set = GuestArgs { rcx: index, rdx: 42, ..GuestArgs::default() };
+        assert_eq!(table.invoke(CRT_IAT + 40, set, base, &mut mem), 1);
+        let got = table.invoke(CRT_IAT + 48, GuestArgs { rcx: index, ..GuestArgs::default() }, base, &mut mem);
+        assert_eq!(got, 42);
+        assert_eq!(teb::get_last_error(), 0);
+        assert_eq!(table.invoke(CRT_IAT + 56, GuestArgs { rcx: index, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.invoke(CRT_IAT + 48, GuestArgs { rcx: index, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        let crit = base + CRT_CRIT_RVA as u64;
+        assert_eq!(table.invoke(CRT_IAT + 64, GuestArgs::default(), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        let crit_args = GuestArgs { rcx: crit, ..GuestArgs::default() };
+        assert_eq!(table.invoke(CRT_IAT + 64, crit_args, base, &mut mem), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x3000..0x3004].try_into().unwrap()), 1);
+        assert_eq!(i32::from_le_bytes(mem[0x3008..0x300C].try_into().unwrap()), -1);
+        assert_eq!(u32::from_le_bytes(mem[0x300C..0x3010].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(mem[0x3010..0x3018].try_into().unwrap()), 0);
+        assert_eq!(table.invoke(CRT_IAT + 72, crit_args, base, &mut mem), 1);
+        assert_eq!(i32::from_le_bytes(mem[0x3008..0x300C].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(mem[0x300C..0x3010].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(mem[0x3010..0x3018].try_into().unwrap()), 1);
+        assert_eq!(table.invoke(CRT_IAT + 80, crit_args, base, &mut mem), 1);
+        assert_eq!(i32::from_le_bytes(mem[0x3008..0x300C].try_into().unwrap()), -1);
+        assert_eq!(table.invoke(CRT_IAT + 88, crit_args, base, &mut mem), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x3008..0x300C].try_into().unwrap()), 0);
+
+        let alloc = GuestArgs { rdx: 0x1000, r8: MEM_COMMIT | MEM_RESERVE, r9: 0x04, ..GuestArgs::default() };
+        let vm = table.invoke(CRT_IAT + 96, alloc, base, &mut mem);
+        assert_ne!(vm, 0);
+        let old = base + CRT_OLD_PROT_RVA as u64;
+        let protect = GuestArgs { rcx: vm, rdx: 0x1000, r8: 0x02, r9: old, ..GuestArgs::default() };
+        assert_eq!(table.invoke(CRT_IAT + 104, protect, base, &mut mem), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x3040..0x3044].try_into().unwrap()), 4);
+        let prot = table.vm.page_prot(vm).unwrap();
+        assert!(prot.read && !prot.write);
+        let release = GuestArgs { rcx: vm, rdx: 0, r8: MEM_RELEASE, ..GuestArgs::default() };
+        assert_eq!(table.invoke(CRT_IAT + 112, release, base, &mut mem), 1);
+        assert!(table.vm.region(vm).is_none());
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn startup_thunks_cover_command_line_and_conversion() {
+        let _reset = ResetLastError;
+        let file = guest_program_startup();
+        assert_eq!(import_names(&file), STARTUP_NAMES);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let info = base + STARTUPINFO_RVA as u64;
+        assert_eq!(table.invoke(STARTUP_IAT, GuestArgs { rcx: info, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        mem[0x3000..0x3004].copy_from_slice(&STARTUPINFO_CB.to_le_bytes());
+        assert_eq!(table.invoke(STARTUP_IAT, GuestArgs { rcx: info, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(u16::from_le_bytes(mem[0x3040..0x3042].try_into().unwrap()), 1);
+
+        assert_eq!(table.invoke(STARTUP_IAT + 8, GuestArgs::default(), base, &mut [0u8; 16]), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(STARTUP_IAT + 8, GuestArgs::default(), base, &mut mem), base + CMDLINE_RVA as u64);
+        assert_eq!(teb::get_last_error(), 7);
+
+        let rsp = base + 0x3E00;
+        mem[0x3E20..0x3E28].copy_from_slice(&(base + WIDE_OUT_RVA as u64).to_le_bytes());
+        mem[0x3E28..0x3E30].copy_from_slice(&8u64.to_le_bytes());
+        let convert = GuestArgs {
+            rcx: 0,
+            rdx: 0,
+            r8: base + NARROW_SRC_RVA as u64,
+            r9: 0xFFFF_FFFF,
+            rsp,
+        };
+        assert_eq!(table.invoke(STARTUP_IAT + 16, convert, base, &mut mem), 3);
+        assert_eq!(&mem[0x3180..0x3186], &[0x48, 0x00, 0x69, 0x00, 0x00, 0x00]);
+        mem[0x3E20..0x3E28].copy_from_slice(&(base + NARROW_OUT_RVA as u64).to_le_bytes());
+        let back = GuestArgs { r8: base + WIDE_OUT_RVA as u64, ..convert };
+        assert_eq!(table.invoke(STARTUP_IAT + 24, back, base, &mut mem), 3);
+        assert_eq!(mem[0x31A0], b'H');
+
+        let short = GuestArgs { ..convert };
+        mem[0x3E28..0x3E30].copy_from_slice(&1u64.to_le_bytes());
+        mem[0x3E20..0x3E28].copy_from_slice(&(base + WIDE_OUT_RVA as u64).to_le_bytes());
+        assert_eq!(table.invoke(STARTUP_IAT + 16, short, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+        let page = GuestArgs { rcx: 1, ..convert };
+        assert_eq!(table.invoke(STARTUP_IAT + 16, page, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn window_thunks_open_the_appkit_window() {
+        let _reset = ResetLastError;
+        let file = guest_program_window();
+        assert_eq!(import_names(&file), WINDOW_NAMES);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        assert_eq!(table.invoke(WINDOW_IAT, GuestArgs::default(), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(
+            table.invoke(WINDOW_IAT + 8, GuestArgs { rdx: CLASS_ATOM, ..GuestArgs::default() }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_CANNOT_FIND_WND_CLASS);
+        assert!(table.log().is_empty());
+
+        let class = GuestArgs { rcx: base + WNDCLASS_RVA as u64, ..GuestArgs::default() };
+        assert_eq!(table.invoke(WINDOW_IAT, class, base, &mut mem), CLASS_ATOM);
+        let rsp = base + 0x3E00;
+        mem[0x3E30..0x3E38].copy_from_slice(&960u64.to_le_bytes());
+        mem[0x3E38..0x3E40].copy_from_slice(&540u64.to_le_bytes());
+        let create = GuestArgs {
+            rdx: CLASS_ATOM,
+            r8: base + CLASS_NAME_RVA as u64,
+            r9: 0x00CF_0000,
+            rsp,
+            ..GuestArgs::default()
+        };
+        assert_eq!(table.invoke(WINDOW_IAT + 8, create, base, &mut mem), HWND_GUEST);
+        teb::set_last_error(7);
+        let msg = base + MSG_RVA as u64;
+        assert_eq!(table.invoke(WINDOW_IAT + 16, GuestArgs { rcx: msg, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(&mem[0x3080..0x3080 + 48], &[0u8; 48]);
+        assert_eq!(table.invoke(WINDOW_IAT + 16, GuestArgs::default(), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn steam_thunks_init_offline_and_do_not_restart() {
+        let _reset = ResetLastError;
+        let file = guest_program_steam();
+        assert_eq!(import_names(&file), STEAM_NAMES);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let mut mem = vec![0u8; 0x4000];
+        assert_eq!(table.invoke(STEAM_IAT, GuestArgs::default(), GUEST_IMAGE_BASE, &mut mem), 1);
+        assert!(table.steam.is_inited());
+        assert!(!table.steam.is_steam_running());
+        let restart = GuestArgs { rcx: 1_245_620, ..GuestArgs::default() };
+        assert_eq!(table.invoke(STEAM_IAT + 8, restart, GUEST_IMAGE_BASE, &mut mem), 0);
+        assert!(table.steam.is_inited());
         assert!(table.log().is_empty());
     }
 }

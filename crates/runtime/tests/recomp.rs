@@ -6,9 +6,10 @@ use std::process::Command;
 use lifter::ir::Ir;
 use lifter::{emit_suite, function_map, lift_image, map_flat, Case};
 use runtime::imports::{
-    guest_program, guest_program_os, GUEST_ENTRY_RVA, GUEST_IAT_DOES_NOT_EXIST, GUEST_IAT_GET_LAST_ERROR,
-    GUEST_IAT_SET_LAST_ERROR, OS_FREQ_RVA, OS_IAT_GET_MODULE_HANDLE_A, OS_IAT_GET_PROC_ADDRESS, OS_IAT_LOAD_LIBRARY_A,
-    OS_IAT_QPC, OS_IAT_QPF, OS_IAT_VIRTUAL_ALLOC, ThunkTable,
+    guest_program, guest_program_crt, guest_program_os, guest_program_startup, guest_program_steam, guest_program_window,
+    CRT_IAT, CRT_NAMES, GUEST_ENTRY_RVA, GUEST_IAT_DOES_NOT_EXIST, GUEST_IAT_GET_LAST_ERROR, GUEST_IAT_SET_LAST_ERROR,
+    OS_FREQ_RVA, OS_IAT_GET_MODULE_HANDLE_A, OS_IAT_GET_PROC_ADDRESS, OS_IAT_LOAD_LIBRARY_A, OS_IAT_QPC, OS_IAT_QPF,
+    OS_IAT_VIRTUAL_ALLOC, STARTUP_IAT, STARTUP_NAMES, STEAM_IAT, STEAM_NAMES, WINDOW_IAT, WINDOW_NAMES, ThunkTable,
 };
 
 #[test]
@@ -148,4 +149,91 @@ fn os_guest_recompiles_and_checks_pointer_thunks() {
         String::from_utf8_lossy(&run.stdout)
     );
     assert!(!stderr.contains("unimplemented import"), "{stderr}");
+}
+
+fn slots(base: u32, names: &[&str]) -> Vec<u32> {
+    (0..names.len() as u32).map(|index| base + index * 8).collect()
+}
+
+fn recomp_returns_42(stem: &str, image: Vec<u8>, imports: &[u32]) {
+    let table = ThunkTable::from_pe(&image).expect("thunks");
+    let module = lift_image(&image).unwrap_or_else(|e| panic!("lift: {e}"));
+    let unsupported: usize = module.functions.iter().map(|f| f.unsupported).sum();
+    assert_eq!(unsupported, 0, "{:?}", module.functions);
+    assert_eq!(module.entry, GUEST_ENTRY_RVA);
+
+    let mut got = Vec::new();
+    for func in &module.functions {
+        for insn in &func.insns {
+            for op in &insn.ops {
+                if let Ir::Import { iat_rva } = op {
+                    got.push(*iat_rva);
+                }
+            }
+        }
+    }
+    assert_eq!(got, imports, "{stem}");
+
+    let (base, mem) = map_flat(&image).expect("map");
+    let case = Case {
+        name: stem.into(),
+        funcs: function_map(&module),
+        entry: module.entry,
+        image_base: module.image_base,
+        gpr: [0; 16],
+        xmm0: 0,
+        xmm1: 0,
+        xmm2: 0,
+        mem,
+        mem_base: base,
+        gs30: 0,
+        expect_rax: Some(42),
+        expect_rdx: None,
+        expect_xmm0: None,
+        expect_mem: None,
+    };
+    let mut cpp = String::from("#include <time.h>\n");
+    cpp.push_str(&emit_suite(&[case]));
+    cpp.push_str(&table.emit_host_import());
+
+    let dir = std::env::temp_dir().join(format!("er-recomp-{stem}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("guest.cpp");
+    let bin = dir.join("guest");
+    std::fs::write(&src, &cpp).unwrap();
+    let compile = Command::new("clang")
+        .args(["-arch", "arm64", "-O2", "-std=c++17", "-o"])
+        .arg(&bin)
+        .arg(&src)
+        .output()
+        .expect("clang");
+    assert!(compile.status.success(), "clang failed\n{}", String::from_utf8_lossy(&compile.stderr));
+    let run = Command::new(&bin).output().expect("run");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "guest failed\nstderr {stderr}\nstdout {}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    assert!(!stderr.contains("unimplemented import"), "{stderr}");
+}
+
+#[test]
+fn crt_guest_recompiles_and_checks_heap_tls_and_protect() {
+    recomp_returns_42("crt", guest_program_crt(), &slots(CRT_IAT, CRT_NAMES));
+}
+
+#[test]
+fn startup_guest_recompiles_and_checks_strings() {
+    recomp_returns_42("startup", guest_program_startup(), &slots(STARTUP_IAT, STARTUP_NAMES));
+}
+
+#[test]
+fn window_guest_recompiles_and_checks_user32() {
+    recomp_returns_42("window", guest_program_window(), &slots(WINDOW_IAT, WINDOW_NAMES));
+}
+
+#[test]
+fn steam_guest_recompiles_and_checks_offline_init() {
+    recomp_returns_42("steam", guest_program_steam(), &slots(STEAM_IAT, STEAM_NAMES));
 }

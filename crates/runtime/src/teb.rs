@@ -91,6 +91,71 @@ pub fn set_last_error(code: u32) {
     with_current_mut(|teb| teb.set_last_error(code));
 }
 
+const TLS_LIMIT: usize = 64;
+pub const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
+
+struct TlsState {
+    used: [bool; TLS_LIMIT],
+    values: [u64; TLS_LIMIT],
+}
+
+thread_local! {
+    static TLS: RefCell<TlsState> = RefCell::new(TlsState { used: [false; TLS_LIMIT], values: [0; TLS_LIMIT] });
+}
+
+/// Lowest free TLS index on this thread, or [`TLS_OUT_OF_INDEXES`].
+pub fn tls_alloc() -> u32 {
+    TLS.with(|slot| {
+        let mut tls = slot.borrow_mut();
+        match tls.used.iter().position(|used| !used) {
+            Some(index) => {
+                tls.used[index] = true;
+                tls.values[index] = 0;
+                index as u32
+            }
+            None => TLS_OUT_OF_INDEXES,
+        }
+    })
+}
+
+pub fn tls_free(index: u32) -> bool {
+    TLS.with(|slot| {
+        let mut tls = slot.borrow_mut();
+        let Some(used) = tls.used.get_mut(index as usize) else {
+            return false;
+        };
+        if !*used {
+            return false;
+        }
+        *used = false;
+        tls.values[index as usize] = 0;
+        true
+    })
+}
+
+pub fn tls_get(index: u32) -> Option<u64> {
+    TLS.with(|slot| {
+        let tls = slot.borrow();
+        if tls.used.get(index as usize).copied().unwrap_or(false) {
+            Some(tls.values[index as usize])
+        } else {
+            None
+        }
+    })
+}
+
+pub fn tls_set(index: u32, value: u64) -> bool {
+    TLS.with(|slot| {
+        let mut tls = slot.borrow_mut();
+        if tls.used.get(index as usize).copied().unwrap_or(false) {
+            tls.values[index as usize] = value;
+            true
+        } else {
+            false
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

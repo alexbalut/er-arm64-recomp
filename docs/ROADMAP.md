@@ -82,29 +82,40 @@ Exit criteria: met for the synthetic suite (`cargo test -p lifter` and
 
 ## Phase 3 - Win32 / CRT runtime bring-up
 
-Status: started. A window can open. A synthetic program recompiles and runs. Game startup is not done.
+Status: started. A window can open. Synthetic programs recompile and run. Game startup is not done.
 
 - [x] Image loader: map sections, apply DIR64 and HIGHLOW relocations, copy the
       TLS template, and record TLS callback addresses. Callback bytes are not executed.
 - [x] Emulated TEB (stack base/limit, self, TLS pointer, last-error) on each host thread.
 - [x] Import thunk table; unimplemented-import logging. Implemented names:
       last-error, GetTickCount64, QueryPerformanceCounter,
-      QueryPerformanceFrequency, VirtualAlloc, GetModuleHandleA/W,
-      LoadLibraryA/W, and GetProcAddress.
+      QueryPerformanceFrequency, VirtualAlloc, VirtualFree, VirtualProtect,
+      GetProcessHeap, HeapAlloc, HeapFree, HeapReAlloc, TlsAlloc,
+      TlsGetValue, TlsSetValue, TlsFree, InitializeCriticalSection,
+      EnterCriticalSection, LeaveCriticalSection, DeleteCriticalSection,
+      GetCommandLineW, GetStartupInfoW, MultiByteToWideChar,
+      WideCharToMultiByte, GetModuleHandleA/W, LoadLibraryA/W,
+      GetProcAddress, RegisterClassExW, CreateWindowExW, PeekMessageW,
+      SteamAPI_Init, and SteamAPI_RestartAppIfNecessary.
 - [x] Core kernel32 subset: virtual memory tracked at 4 KB guest pages, 64 KB
       reserve granularity, and host-page rounding; backslash paths with
       case-insensitive lookup; QueryPerformanceCounter and GetTickCount64.
 - [x] A guest thread with its own TEB, and an auto-reset event.
 - [x] CRT startup hook that records TLS callbacks and calls a host main.
       Exception support is a RVA-range dispatcher, not .xdata unwind or C++ exceptions.
-- [x] Offline Steam stand-in: init returns true, the client is reported not
-      running, and there is no network and no ownership check.
+- [x] Offline Steam stand-in: `SteamAPI_Init` returns true, the client is
+      reported not running, `SteamAPI_RestartAppIfNecessary` returns false,
+      and there is no network and no ownership check.
 - [x] `er-window` loads the synthetic image, installs a TEB, and opens an
       AppKit window. `--check` confirms the window is visible and closes it.
 - [x] Milestone: a small synthetic Windows x64 program recompiled and running
       on Apple Silicon.
 - [ ] Gradually more of the game's startup path, using the user's local install.
-      Game bytes stay out of the repo.
+      Game bytes stay out of the repo. Still open: file I/O (`CreateFileW`,
+      `ReadFile`, `CloseHandle`, `GetFileAttributesW`, `GetModuleFileNameW`),
+      `GetTickCount`, and more of the USER32 message loop (`DefWindowProcW`,
+      `GetMessageW`, `DispatchMessageW`, `ShowWindow`). The synthetic startup
+      thunks above are not the game image.
 
 ## Phase 4 - DX12-to-Metal and shaders
 

@@ -125,6 +125,14 @@ impl VirtMap {
             .unwrap_or(0)
     }
 
+    /// Protection of the committed guest page that contains `addr`.
+    pub fn page_prot(&self, addr: u64) -> Option<Prot> {
+        let region = self.region(addr)?;
+        let index = ((addr - region.base) / GUEST_PAGE) as usize;
+        let page = region.pages.get(index)?;
+        if page.committed { Some(page.prot) } else { None }
+    }
+
     fn region_mut(&mut self, addr: u64) -> Result<&mut Region, String> {
         self.regions
             .iter_mut()
