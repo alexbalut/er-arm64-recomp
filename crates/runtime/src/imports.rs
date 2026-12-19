@@ -111,6 +111,11 @@ const MODULE_EX_PIN: u32 = 1;
 const MODULE_EX_UNCHANGED: u32 = 2;
 const MODULE_EX_FROM_ADDRESS: u32 = 4;
 const MODULE_EX_FLAGS: u32 = MODULE_EX_PIN | MODULE_EX_UNCHANGED | MODULE_EX_FROM_ADDRESS;
+const CTRL_CAP: usize = 4;
+const PIPE_CAP: usize = 2;
+const PIPE_DEFAULT: u32 = 256;
+const PIPE_SIZE_CAP: u64 = 4096;
+const PIPE_READ_BASE: u64 = 0x0000_0001_0000_00A0;
 const INVALID_HANDLE: u64 = u64::MAX;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
@@ -494,6 +499,19 @@ pub const THREAD_ID_RVA: u32 = 0x3040;
 /// `.data` module handle filled by `GetModuleHandleExW`.
 pub const THREAD_MOD_RVA: u32 = 0x3048;
 
+/// IAT base of [`guest_program_pipe`].
+pub const PIPE_IAT: u32 = 0x2048;
+/// KERNEL32 names imported by [`guest_program_pipe`], in call order.
+pub const PIPE_NAMES: &[&str] = &["ReadConsoleA", "SetConsoleCtrlHandler", "CreatePipe"];
+/// `.data` bytes filled by `ReadConsoleA`.
+pub const PIPE_BUF_RVA: u32 = 0x3000;
+/// `.data` dword filled by `ReadConsoleA`.
+pub const PIPE_COUNT_RVA: u32 = 0x3020;
+/// `.data` read handle filled by `CreatePipe`.
+pub const PIPE_READ_RVA: u32 = 0x3040;
+/// `.data` write handle filled by `CreatePipe`.
+pub const PIPE_WRITE_RVA: u32 = 0x3048;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -636,6 +654,9 @@ enum HostFn {
     TryEnterCriticalSection,
     CreateThread,
     GetModuleHandleExW,
+    ReadConsoleA,
+    SetConsoleCtrlHandler,
+    CreatePipe,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -696,6 +717,14 @@ struct GuestThread {
     id: u32,
 }
 
+/// One anonymous pipe. `ReadFile` and `WriteFile` do not use it yet.
+#[allow(dead_code)]
+struct GuestPipe {
+    size: u32,
+    read: u64,
+    write: u64,
+}
+
 /// One thunk per IAT slot, plus a log of imports this runtime does not implement.
 #[derive(Default)]
 pub struct ThunkTable {
@@ -718,6 +747,8 @@ pub struct ThunkTable {
     console_in_pos: usize,
     console_out: String,
     threads: Vec<GuestThread>,
+    ctrl_handlers: Vec<u64>,
+    pipes: Vec<GuestPipe>,
 }
 
 impl ThunkTable {
@@ -759,6 +790,8 @@ impl ThunkTable {
             console_in_pos: 0,
             console_out: String::new(),
             threads: Vec::new(),
+            ctrl_handlers: Vec::new(),
+            pipes: Vec::new(),
         })
     }
 
@@ -870,6 +903,9 @@ impl ThunkTable {
                 HostFn::TryEnterCriticalSection => Action::TryEnterCriticalSection,
                 HostFn::CreateThread => Action::CreateThread,
                 HostFn::GetModuleHandleExW => Action::GetModuleHandleExW,
+                HostFn::ReadConsoleA => Action::ReadConsoleA,
+                HostFn::SetConsoleCtrlHandler => Action::SetConsoleCtrlHandler,
+                HostFn::CreatePipe => Action::CreatePipe,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1008,6 +1044,9 @@ impl ThunkTable {
             Action::TryEnterCriticalSection => try_enter(mem_base, mem, args.rcx),
             Action::CreateThread => self.create_thread(args, mem_base, mem),
             Action::GetModuleHandleExW => module_handle_ex(args, mem_base, mem),
+            Action::ReadConsoleA => self.read_console_a(args, mem_base, mem),
+            Action::SetConsoleCtrlHandler => self.ctrl_handler(args.rcx, args.rdx),
+            Action::CreatePipe => self.create_pipe(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1300,6 +1339,15 @@ impl ThunkTable {
                 ),
                 HostFn::GetModuleHandleExW => out.push_str(
                     "      g->gpr[0] = host_module_ex(g, (uint32_t)g->gpr[1], g->gpr[2], g->gpr[8]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::ReadConsoleA => out.push_str(
+                    "      g->gpr[0] = host_read_console_a(g, g->gpr[1], g->gpr[2], (uint32_t)g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::SetConsoleCtrlHandler => out.push_str(
+                    "      g->gpr[0] = host_set_ctrl(g->gpr[1], g->gpr[2] != 0);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::CreatePipe => out.push_str(
+                    "      g->gpr[0] = host_create_pipe(g, g->gpr[1], g->gpr[2], g->gpr[8], (uint32_t)g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -1880,6 +1928,80 @@ impl ThunkTable {
         let handle = THREAD_HANDLE_BASE + self.threads.len() as u64;
         self.threads.push(GuestThread { start: args.r8, param: args.r9, suspended: flags == CREATE_SUSPENDED, id });
         handle
+    }
+
+    fn read_console_a(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if self.std_slot(args.rcx) != Some(0) {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let Some(control) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if control != 0 || args.r9 == 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let text = CONSOLE_INPUT.as_bytes();
+        let avail = text.len().saturating_sub(self.console_in_pos);
+        let n = (args.r8 as usize).min(avail);
+        for (i, byte) in text[self.console_in_pos..self.console_in_pos + n].iter().enumerate() {
+            if write_u8(mem_base, mem, args.rdx + i as u64, *byte).is_none() {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+        }
+        if write_u32(mem_base, mem, args.r9, n as u32).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        self.console_in_pos += n;
+        1
+    }
+
+    fn ctrl_handler(&mut self, handler: u64, add: u64) -> u64 {
+        if add != 0 {
+            if self.ctrl_handlers.contains(&handler) {
+                return 1;
+            }
+            if self.ctrl_handlers.len() >= CTRL_CAP {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            self.ctrl_handlers.push(handler);
+            return 1;
+        }
+        let Some(index) = self.ctrl_handlers.iter().position(|slot| *slot == handler) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        self.ctrl_handlers.remove(index);
+        1
+    }
+
+    fn create_pipe(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if args.r8 != 0 || args.r9 > PIPE_SIZE_CAP {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if self.pipes.len() >= PIPE_CAP {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if guest_off(mem_base, mem.len(), args.rcx, 8).is_none() || guest_off(mem_base, mem.len(), args.rdx, 8).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let size = if args.r9 == 0 { PIPE_DEFAULT } else { args.r9 as u32 };
+        let read = PIPE_READ_BASE + (self.pipes.len() as u64) * 2;
+        let write = read + 1;
+        if write_u64(mem_base, mem, args.rcx, read).is_none() || write_u64(mem_base, mem, args.rdx, write).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        self.pipes.push(GuestPipe { size, read, write });
+        1
     }
 
     fn create_directory(&self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
@@ -2685,6 +2807,9 @@ enum Action {
     TryEnterCriticalSection,
     CreateThread,
     GetModuleHandleExW,
+    ReadConsoleA,
+    SetConsoleCtrlHandler,
+    CreatePipe,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -3149,6 +3274,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_conio_support());
     out.push_str(&emit_text_support());
     out.push_str(&emit_thread_support());
+    out.push_str(&emit_pipe_support());
     out
 }
 
@@ -4271,6 +4397,74 @@ static uint64_t host_module_ex(Guest* g, uint32_t flags, uint64_t name, uint64_t
     )
 }
 
+fn emit_pipe_support() -> String {
+    format!(
+        r#"static uint64_t host_ctrl_list[{ctrl_cap}];
+static int host_ctrl_n;
+static uint64_t host_pipe_size[{pipe_cap}];
+static int host_pipe_n;
+static int host_write_u8(Guest* g, uint64_t va, unsigned char value) {{
+  uint64_t off;
+  if (!host_range(g, va, 1, &off)) return 0;
+  g->mem[off] = value;
+  return 1;
+}}
+static uint64_t host_read_console_a(Guest* g, uint64_t handle, uint64_t buf, uint32_t count, uint64_t read_ptr) {{
+  host_io_error = 0;
+  if (host_con_slot(handle) != 0) {{ host_io_error = {bad_handle}; return 0; }}
+  uint64_t control = 1;
+  if (!host_read_u64(g, g->gpr[4] + 0x20ull, &control) || control != 0 || read_ptr == 0) {{ host_io_error = {bad}; return 0; }}
+  const char* text = "{input}";
+  int avail = (int)strlen(text) - host_con_in_pos;
+  if (avail < 0) avail = 0;
+  int n = (int)count < avail ? (int)count : avail;
+  for (int i = 0; i < n; i++) {{
+    if (!host_write_u8(g, buf + (uint64_t)i, (unsigned char)text[host_con_in_pos + i])) {{ host_io_error = {bad}; return 0; }}
+  }}
+  if (!host_write_u32(g, read_ptr, (uint32_t)n)) {{ host_io_error = {bad}; return 0; }}
+  host_con_in_pos += n;
+  return 1;
+}}
+static uint64_t host_set_ctrl(uint64_t handler, int add) {{
+  host_io_error = 0;
+  if (add) {{
+    for (int i = 0; i < host_ctrl_n; i++) if (host_ctrl_list[i] == handler) return 1;
+    if (host_ctrl_n >= {ctrl_cap}) {{ host_io_error = {bad}; return 0; }}
+    host_ctrl_list[host_ctrl_n++] = handler;
+    return 1;
+  }}
+  for (int i = 0; i < host_ctrl_n; i++) {{
+    if (host_ctrl_list[i] != handler) continue;
+    for (int j = i; j + 1 < host_ctrl_n; j++) host_ctrl_list[j] = host_ctrl_list[j + 1];
+    host_ctrl_n--;
+    return 1;
+  }}
+  host_io_error = {bad};
+  return 0;
+}}
+static uint64_t host_create_pipe(Guest* g, uint64_t read_ptr, uint64_t write_ptr, uint64_t attr, uint32_t size) {{
+  host_io_error = 0;
+  if (attr != 0 || size > {size_cap}u || host_pipe_n >= {pipe_cap}) {{ host_io_error = {bad}; return 0; }}
+  uint64_t ignore = 0;
+  if (!host_range(g, read_ptr, 8, &ignore) || !host_range(g, write_ptr, 8, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  uint32_t used = size == 0 ? {default_size}u : size;
+  uint64_t read = {read_base}ull + (uint64_t)host_pipe_n * 2ull;
+  if (!host_write_u64(g, read_ptr, read) || !host_write_u64(g, write_ptr, read + 1ull)) {{ host_io_error = {bad}; return 0; }}
+  host_pipe_size[host_pipe_n++] = used;
+  return 1;
+}}
+"#,
+        ctrl_cap = CTRL_CAP,
+        pipe_cap = PIPE_CAP,
+        bad_handle = ERROR_INVALID_HANDLE,
+        bad = ERROR_INVALID_PARAMETER,
+        input = CONSOLE_INPUT,
+        size_cap = PIPE_SIZE_CAP,
+        default_size = PIPE_DEFAULT,
+        read_base = PIPE_READ_BASE,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -4377,6 +4571,9 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "TryEnterCriticalSection") => HostFn::TryEnterCriticalSection,
         ("kernel32" | "kernelbase", "CreateThread") => HostFn::CreateThread,
         ("kernel32" | "kernelbase", "GetModuleHandleExW") => HostFn::GetModuleHandleExW,
+        ("kernel32" | "kernelbase", "ReadConsoleA") => HostFn::ReadConsoleA,
+        ("kernel32" | "kernelbase", "SetConsoleCtrlHandler") => HostFn::SetConsoleCtrlHandler,
+        ("kernel32" | "kernelbase", "CreatePipe") => HostFn::CreatePipe,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -4524,6 +4721,12 @@ fn write_u32(mem_base: u64, mem: &mut [u8], va: u64, value: u32) -> Option<()> {
 fn write_u16(mem_base: u64, mem: &mut [u8], va: u64, value: u16) -> Option<()> {
     let off = guest_off(mem_base, mem.len(), va, 2)?;
     mem[off..off + 2].copy_from_slice(&value.to_le_bytes());
+    Some(())
+}
+
+fn write_u8(mem_base: u64, mem: &mut [u8], va: u64, value: u8) -> Option<()> {
+    let off = guest_off(mem_base, mem.len(), va, 1)?;
+    mem[off] = value;
     Some(())
 }
 
@@ -6877,6 +7080,51 @@ fn thread_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// Synthetic program that reads narrow console input, records a control handler, and opens a pipe.
+/// The handler is not called.
+pub fn guest_program_pipe() -> Vec<u8> {
+    build_guest("KERNEL32.dll", PIPE_NAMES, &pipe_code(), &[], &[])
+}
+
+fn pipe_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| PIPE_IAT + index * 8;
+    a.mov_rcx_u64(STDIN_HANDLE);
+    a.lea(0x15, PIPE_BUF_RVA);
+    a.mov_imm32(true, 0, 2);
+    a.lea_rex(0x4C, 0x0D, PIPE_COUNT_RVA);
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x20);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(PIPE_COUNT_RVA);
+    a.bytes(&[0x83, 0xF8, 0x02]);
+    fail.push(a.jcc32(5));
+    a.movzx_eax_byte_rip(PIPE_BUF_RVA);
+    a.bytes(&[0x83, 0xF8, b'H']);
+    fail.push(a.jcc32(5));
+    a.movzx_eax_byte_rip(PIPE_BUF_RVA + 1);
+    a.bytes(&[0x83, 0xF8, b'i']);
+    fail.push(a.jcc32(5));
+
+    a.mov_imm32(false, 1, 1);
+    a.mov_imm32(false, 2, 1);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.lea(0x0D, PIPE_READ_RVA);
+    a.lea(0x15, PIPE_WRITE_RVA);
+    a.bytes(&[0x45, 0x33, 0xC0, 0x45, 0x33, 0xC9]);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_rax_rip(PIPE_READ_RVA);
+    a.cmp_rax_u64(PIPE_READ_BASE, &mut fail);
+    a.mov_rax_rip(PIPE_WRITE_RVA);
+    a.cmp_rax_u64(PIPE_READ_BASE + 1, &mut fail);
+    a.ret_42(fail)
+}
+
 fn hint_span(name: &str) -> u32 {
     let n = 2 + name.len() + 1;
     (n + (n & 1)) as u32
@@ -8960,6 +9208,90 @@ mod tests {
         assert_eq!(table.invoke(THREAD_IAT + 24, GuestArgs { rcx: 8, ..lookup }, base, &mut mem), 0);
         assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
         assert_eq!(table.invoke(THREAD_IAT + 24, GuestArgs { r8: 0, ..lookup }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn pipe_thunks_read_narrow_input_record_a_handler_and_open_a_pipe() {
+        let _reset = ResetLastError;
+        let file = guest_program_pipe();
+        assert!(pipe_code().len() <= 0x400, "code {}", pipe_code().len());
+        assert_eq!(import_names(&file), PIPE_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, PIPE_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let rsp = base + 0x3E00;
+        mem[0x3E20..0x3E28].copy_from_slice(&0u64.to_le_bytes());
+        let read = GuestArgs {
+            rcx: STDIN_HANDLE,
+            rdx: base + PIPE_BUF_RVA as u64,
+            r8: 0,
+            r9: base + PIPE_COUNT_RVA as u64,
+            rsp,
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(PIPE_IAT, read, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u32::from_le_bytes(mem[0x3020..0x3024].try_into().unwrap()), 0);
+        assert_eq!(table.invoke(PIPE_IAT, GuestArgs { r8: 2, ..read }, base, &mut mem), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x3020..0x3024].try_into().unwrap()), 2);
+        assert_eq!(&mem[0x3000..0x3002], b"Hi");
+        assert_eq!(table.invoke(PIPE_IAT, GuestArgs { r8: 2, ..read }, base, &mut mem), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x3020..0x3024].try_into().unwrap()), 0);
+        assert_eq!(table.invoke(PIPE_IAT, GuestArgs { rcx: STDOUT_HANDLE, r8: 2, ..read }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        mem[0x3E20..0x3E28].copy_from_slice(&1u64.to_le_bytes());
+        assert_eq!(table.invoke(PIPE_IAT, GuestArgs { r8: 2, ..read }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        mem[0x3E20..0x3E28].copy_from_slice(&0u64.to_le_bytes());
+
+        mem[0x3100] = 0xAB;
+        let handler = base + 0x3100;
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(PIPE_IAT + 8, GuestArgs { rcx: 1, rdx: 1, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.invoke(PIPE_IAT + 8, GuestArgs { rcx: 1, rdx: 1, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.ctrl_handlers, vec![1]);
+        assert_eq!(table.invoke(PIPE_IAT + 8, GuestArgs { rcx: handler, rdx: 1, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(mem[0x3100], 0xAB);
+        assert_eq!(table.invoke(PIPE_IAT + 8, GuestArgs { rcx: 1, rdx: 0, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.ctrl_handlers, vec![handler]);
+        assert_eq!(table.invoke(PIPE_IAT + 8, GuestArgs { rcx: 1, rdx: 0, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(PIPE_IAT + 8, GuestArgs { rcx: 2, rdx: 1, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.invoke(PIPE_IAT + 8, GuestArgs { rcx: 3, rdx: 1, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.invoke(PIPE_IAT + 8, GuestArgs { rcx: 4, rdx: 1, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.invoke(PIPE_IAT + 8, GuestArgs { rcx: 5, rdx: 1, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.ctrl_handlers.len(), CTRL_CAP);
+
+        let opened = GuestArgs {
+            rcx: base + PIPE_READ_RVA as u64,
+            rdx: base + PIPE_WRITE_RVA as u64,
+            r8: 0,
+            r9: 0,
+            ..GuestArgs::default()
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(PIPE_IAT + 16, opened, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u64::from_le_bytes(mem[0x3040..0x3048].try_into().unwrap()), PIPE_READ_BASE);
+        assert_eq!(u64::from_le_bytes(mem[0x3048..0x3050].try_into().unwrap()), PIPE_READ_BASE + 1);
+        assert_eq!(table.pipes[0].size, PIPE_DEFAULT);
+        assert_eq!(table.invoke(PIPE_IAT + 16, GuestArgs { r8: 1, ..opened }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.pipes.len(), 1);
+        assert_eq!(table.invoke(PIPE_IAT + 16, GuestArgs { rcx: 0, ..opened }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(PIPE_IAT + 16, GuestArgs { r9: PIPE_SIZE_CAP + 1, ..opened }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(PIPE_IAT + 16, GuestArgs { r9: 8, ..opened }, base, &mut mem), 1);
+        assert_eq!(table.pipes[1].size, 8);
+        assert_eq!(table.pipes[1].read, PIPE_READ_BASE + 2);
+        assert_eq!(table.invoke(PIPE_IAT + 16, opened, base, &mut mem), 0);
         assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
         assert!(table.log().is_empty());
     }

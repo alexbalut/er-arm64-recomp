@@ -8,7 +8,7 @@ use lifter::{emit_suite, function_map, lift_image, map_flat, Case};
 use runtime::imports::{
     guest_program, guest_program_crt, guest_program_dir, guest_program_env, guest_program_event, guest_program_file,
     guest_program_conio, guest_program_console, guest_program_copy, guest_program_cp, guest_program_end,
-    guest_program_locale, guest_program_thread,
+    guest_program_locale, guest_program_pipe, guest_program_thread,
     guest_program_message,
     guest_program_mkdir, guest_program_os, guest_program_search,
     guest_program_path, guest_program_proc, guest_program_pseudo,
@@ -19,7 +19,7 @@ use runtime::imports::{
     GUEST_IAT_DOES_NOT_EXIST, GUEST_IAT_GET_LAST_ERROR, GUEST_IAT_SET_LAST_ERROR, MSG_IAT, MSG_NAMES, OS_FREQ_RVA,
     OS_IAT_GET_MODULE_HANDLE_A, OS_IAT_GET_PROC_ADDRESS, OS_IAT_LOAD_LIBRARY_A, OS_IAT_QPC, OS_IAT_QPF, OS_IAT_VIRTUAL_ALLOC,
     CONIO_IAT, CONIO_NAMES, CONSOLE_IAT, CONSOLE_NAMES, COPY_IAT, COPY_NAMES, CP_IAT, CP_NAMES, END_IAT, END_NAMES,
-    LOCALE_IAT, LOCALE_NAMES, THREAD_IAT, THREAD_NAMES,
+    LOCALE_IAT, LOCALE_NAMES, PIPE_IAT, PIPE_NAMES, THREAD_IAT, THREAD_NAMES,
     MKDIR_IAT, MKDIR_NAMES,
     PATH_IAT, PATH_NAMES, PROC_IAT, PROC_NAMES, SEARCH_IAT, SEARCH_NAMES,
     PSEUDO_IAT, PSEUDO_NAMES, QUERY_IAT, QUERY_NAMES, STARTUP_IAT, STARTUP_NAMES, STEAM_IAT, STEAM_NAMES,
@@ -425,6 +425,11 @@ fn thread_guest_recompiles_and_records_a_suspended_thread() {
     let names = slots(THREAD_IAT, THREAD_NAMES);
     let imports = [names[0], names[1], names[1], names[2], names[3]];
     recomp_returns_42("thread", guest_program_thread(), &imports);
+}
+
+#[test]
+fn pipe_guest_recompiles_and_opens_a_pipe() {
+    recomp_returns_42("pipe", guest_program_pipe(), &slots(PIPE_IAT, PIPE_NAMES));
 }
 
 #[test]
