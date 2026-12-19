@@ -122,6 +122,9 @@ const TIME_NOTIMEMARKER: u32 = 4;
 const TIME_FORCE24HOURFORMAT: u32 = 8;
 const COMPUTER_NAME: &str = "ER";
 const SYSTEM_DIR: &str = "C:\\Windows\\System32";
+const FORMAT_MESSAGE_IGNORE_INSERTS: u32 = 0x200;
+const FORMAT_MESSAGE_FROM_STRING: u32 = 0x400;
+const FORMAT_MESSAGE_FLAGS: u32 = FORMAT_MESSAGE_IGNORE_INSERTS | FORMAT_MESSAGE_FROM_STRING;
 const CREATE_SUSPENDED: u64 = 4;
 const THREAD_CAP: usize = 4;
 const THREAD_HANDLE_BASE: u64 = 0x0000_0001_0000_0090;
@@ -644,6 +647,24 @@ pub const SYSINFO_SIZE_RVA: u32 = 0x3020;
 /// `.data` wide buffer filled by `GetSystemDirectoryW`.
 pub const SYSINFO_DIR_RVA: u32 = 0x3040;
 
+/// IAT base of [`guest_program_debug`].
+pub const DEBUG_IAT: u32 = 0x2050;
+/// KERNEL32 names imported by [`guest_program_debug`], in call order.
+pub const DEBUG_NAMES: &[&str] = &[
+    "FormatMessageW",
+    "OutputDebugStringW",
+    "FormatMessageA",
+    "OutputDebugStringA",
+];
+/// `.rdata` UTF-16 source `Hi` for `FormatMessageW`.
+pub const DEBUG_SRC_W_RVA: u32 = 0x2300;
+/// `.rdata` narrow source `Hi` for `FormatMessageA`.
+pub const DEBUG_SRC_A_RVA: u32 = 0x2320;
+/// `.data` wide buffer filled by `FormatMessageW`.
+pub const DEBUG_OUT_W_RVA: u32 = 0x3000;
+/// `.data` narrow buffer filled by `FormatMessageA`.
+pub const DEBUG_OUT_A_RVA: u32 = 0x3100;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -809,6 +830,10 @@ enum HostFn {
     GetTimeFormatW,
     GetComputerNameW,
     GetSystemDirectoryW,
+    FormatMessageA,
+    FormatMessageW,
+    OutputDebugStringA,
+    OutputDebugStringW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1089,6 +1114,10 @@ impl ThunkTable {
                 HostFn::GetTimeFormatW => Action::GetTimeFormatW,
                 HostFn::GetComputerNameW => Action::GetComputerNameW,
                 HostFn::GetSystemDirectoryW => Action::GetSystemDirectoryW,
+                HostFn::FormatMessageA => Action::FormatMessageA,
+                HostFn::FormatMessageW => Action::FormatMessageW,
+                HostFn::OutputDebugStringA => Action::OutputDebugStringA,
+                HostFn::OutputDebugStringW => Action::OutputDebugStringW,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1247,6 +1276,10 @@ impl ThunkTable {
             Action::GetTimeFormatW => format_stamp(args, mem_base, mem, false),
             Action::GetComputerNameW => computer_name(args, mem_base, mem),
             Action::GetSystemDirectoryW => system_directory(args, mem_base, mem),
+            Action::FormatMessageA => format_message(args, mem_base, mem, false),
+            Action::FormatMessageW => format_message(args, mem_base, mem, true),
+            Action::OutputDebugStringA => self.debug_string(args, mem_base, mem, false),
+            Action::OutputDebugStringW => self.debug_string(args, mem_base, mem, true),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1599,6 +1632,18 @@ impl ThunkTable {
                 HostFn::GetSystemDirectoryW => out.push_str(
                     "      g->gpr[0] = host_system_directory(g, g->gpr[1], (uint32_t)g->gpr[2]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
                 ),
+                HostFn::FormatMessageA => out.push_str(
+                    "      g->gpr[0] = host_format_message(g, 0, (uint32_t)g->gpr[1], g->gpr[2], (uint32_t)g->gpr[9]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::FormatMessageW => out.push_str(
+                    "      g->gpr[0] = host_format_message(g, 1, (uint32_t)g->gpr[1], g->gpr[2], (uint32_t)g->gpr[9]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::OutputDebugStringA => out.push_str(
+                    "      g->gpr[0] = host_debug(g, 0, g->gpr[1]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::OutputDebugStringW => out.push_str(
+                    "      g->gpr[0] = host_debug(g, 1, g->gpr[1]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
                 )),
@@ -1646,6 +1691,27 @@ impl ThunkTable {
         eprintln!("{line}");
         self.log.push(line);
         0
+    }
+
+    fn debug_string(&mut self, args: GuestArgs, mem_base: u64, mem: &[u8], wide: bool) -> u64 {
+        let text = if wide {
+            match read_chars(mem_base, mem, args.rcx, -1) {
+                Some(units) => String::from_utf16(&units).unwrap_or_default(),
+                None => {
+                    teb::set_last_error(ERROR_INVALID_PARAMETER);
+                    return 0;
+                }
+            }
+        } else {
+            match read_narrow(mem_base, mem, args.rcx) {
+                Some(bytes) => String::from_utf8(bytes).unwrap_or_default(),
+                None => {
+                    teb::set_last_error(ERROR_INVALID_PARAMETER);
+                    return 0;
+                }
+            }
+        };
+        self.record(format!("debug: {text}"))
     }
 
     fn virtual_alloc(&mut self, args: GuestArgs) -> u64 {
@@ -3345,6 +3411,10 @@ enum Action {
     GetTimeFormatW,
     GetComputerNameW,
     GetSystemDirectoryW,
+    FormatMessageA,
+    FormatMessageW,
+    OutputDebugStringA,
+    OutputDebugStringW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -3818,6 +3888,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_map_support());
     out.push_str(&emit_date_support());
     out.push_str(&emit_sysinfo_support());
+    out.push_str(&emit_debug_support());
     out
 }
 
@@ -5551,6 +5622,80 @@ static uint64_t host_system_directory(Guest* g, uint64_t buf, uint32_t size) {{
     )
 }
 
+fn emit_debug_support() -> String {
+    format!(
+        r#"static int host_read_narrow(Guest* g, uint64_t src, char* text, int cap, int* n) {{
+  int i = 0;
+  for (;;) {{
+    if (i == cap) return 0;
+    uint64_t off;
+    if (!host_range(g, src + (uint64_t)i, 1, &off)) return 0;
+    unsigned char b = g->mem[off];
+    if (b == 0) {{ text[i] = 0; *n = i; return 1; }}
+    if (b > 0x7fu) return 0;
+    text[i++] = (char)b;
+  }}
+}}
+static uint64_t host_format_message(Guest* g, int wide, uint32_t flags, uint64_t src, uint32_t lang) {{
+  host_io_error = 0;
+  if (flags != {flags}u || lang != 0) {{ host_io_error = {bad}; return 0; }}
+  uint16_t units[{cap} + 1];
+  int n = 0;
+  if (wide) {{
+    if (!host_read_chars(g, src, -1, units, &n)) {{ host_io_error = {bad}; return 0; }}
+  }} else {{
+    char text[{cap} + 1];
+    if (!host_read_narrow(g, src, text, {cap}, &n)) {{ host_io_error = {bad}; return 0; }}
+    for (int i = 0; i < n; i++) units[i] = (uint16_t)(unsigned char)text[i];
+  }}
+  units[n] = 0;
+  uint64_t dest = 0;
+  uint64_t size = 0;
+  uint64_t args = 0;
+  if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dest) || !host_read_u64(g, g->gpr[4] + 0x28ull, &size) || !host_read_u64(g, g->gpr[4] + 0x30ull, &args)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  (void)args;
+  int need = n + 1;
+  if (size < (uint64_t)need) {{ host_io_error = {short_buf}; return 0; }}
+  uint64_t ignore = 0;
+  uint64_t bytes = wide ? (uint64_t)need * 2ull : (uint64_t)need;
+  if (dest == 0 || !host_range(g, dest, bytes, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  for (int i = 0; i < need; i++) {{
+    if (wide) {{
+      if (!host_write_u16(g, dest + (uint64_t)i * 2ull, units[i])) {{ host_io_error = {bad}; return 0; }}
+    }} else if (!host_write_u8(g, dest + (uint64_t)i, (unsigned char)units[i])) {{
+      host_io_error = {bad};
+      return 0;
+    }}
+  }}
+  return (uint64_t)n;
+}}
+static uint64_t host_debug(Guest* g, int wide, uint64_t src) {{
+  host_io_error = 0;
+  char text[{cap} + 1];
+  int n = 0;
+  if (wide) {{
+    uint16_t units[{cap}];
+    if (!host_read_chars(g, src, -1, units, &n)) {{ host_io_error = {bad}; return 0; }}
+    for (int i = 0; i < n; i++) text[i] = (char)units[i];
+  }} else if (!host_read_narrow(g, src, text, {cap}, &n)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  text[n] = 0;
+  fprintf(stderr, "debug: %s\n", text);
+  return 0;
+}}
+"#,
+        flags = FORMAT_MESSAGE_FLAGS,
+        bad = ERROR_INVALID_PARAMETER,
+        short_buf = ERROR_INSUFFICIENT_BUFFER,
+        cap = NAME_CAP,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -5680,6 +5825,10 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "GetTimeFormatW") => HostFn::GetTimeFormatW,
         ("kernel32" | "kernelbase", "GetComputerNameW") => HostFn::GetComputerNameW,
         ("kernel32" | "kernelbase", "GetSystemDirectoryW") => HostFn::GetSystemDirectoryW,
+        ("kernel32" | "kernelbase", "FormatMessageA") => HostFn::FormatMessageA,
+        ("kernel32" | "kernelbase", "FormatMessageW") => HostFn::FormatMessageW,
+        ("kernel32" | "kernelbase", "OutputDebugStringA") => HostFn::OutputDebugStringA,
+        ("kernel32" | "kernelbase", "OutputDebugStringW") => HostFn::OutputDebugStringW,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -6307,6 +6456,81 @@ fn system_directory(args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
         return 0;
     }
     chars
+}
+
+fn read_narrow(mem_base: u64, mem: &[u8], src: u64) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let off = guest_off(mem_base, mem.len(), src + out.len() as u64, 1)?;
+        let byte = mem[off];
+        if byte == 0 {
+            return Some(out);
+        }
+        if byte > 0x7F || out.len() == NAME_CAP {
+            return None;
+        }
+        out.push(byte);
+    }
+}
+
+/// Copies the caller string. `FORMAT_MESSAGE_FROM_STRING` is required, so there is no system message table.
+fn format_message(args: GuestArgs, mem_base: u64, mem: &mut [u8], wide: bool) -> u64 {
+    if args.rcx as u32 != FORMAT_MESSAGE_FLAGS || args.r9 as u32 != 0 {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let units = if wide {
+        match read_chars(mem_base, mem, args.rdx, -1) {
+            Some(units) => units,
+            None => {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+        }
+    } else {
+        match read_narrow(mem_base, mem, args.rdx) {
+            Some(bytes) => bytes.into_iter().map(u16::from).collect(),
+            None => {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+        }
+    };
+    let Some(dest) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(size) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x28)) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if read_u64(mem_base, mem, args.rsp.wrapping_add(0x30)).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut stored = units;
+    stored.push(0);
+    if (size as usize) < stored.len() {
+        teb::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    let width = if wide { 2u64 } else { 1 };
+    if dest == 0 || guest_off(mem_base, mem.len(), dest, stored.len() as u64 * width).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    for (index, unit) in stored.iter().enumerate() {
+        let ok = if wide {
+            write_u16(mem_base, mem, dest + index as u64 * 2, *unit).is_some()
+        } else {
+            write_u8(mem_base, mem, dest + index as u64, *unit as u8).is_some()
+        };
+        if !ok {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    }
+    (stored.len() - 1) as u64
 }
 
 fn stack_u32(mem_base: u64, mem: &[u8], rsp: u64, disp: u64) -> Option<u32> {
@@ -8863,6 +9087,56 @@ fn sysinfo_code() -> Vec<u8> {
     a.bytes(&[0x39, 0xC8]);
     fail.push(a.jcc32(5));
     expect_ascii(&mut a, &mut fail, SYSINFO_DIR_RVA, SYSTEM_DIR);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that copies a caller message and records a debug string.
+/// There is no system message table.
+pub fn guest_program_debug() -> Vec<u8> {
+    let wide = utf16_z("Hi");
+    let narrow = b"Hi\0".to_vec();
+    build_guest(
+        "KERNEL32.dll",
+        DEBUG_NAMES,
+        &debug_code(),
+        &[(DEBUG_SRC_W_RVA, wide.as_slice()), (DEBUG_SRC_A_RVA, narrow.as_slice())],
+        &[],
+    )
+}
+
+fn debug_format(a: &mut Asm, fail: &mut Vec<usize>, out: u32, src: u32, slot: u32) {
+    a.lea(0x0D, out);
+    a.bytes(&[0x48, 0x89, 0xC8]);
+    a.store_rsp_rax(0x20);
+    a.mov_imm32(false, 0, 8);
+    a.store_rsp_rax(0x28);
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x30);
+    a.mov_imm32(false, 1, FORMAT_MESSAGE_FLAGS);
+    a.lea(0x15, src);
+    a.bytes(&[0x45, 0x33, 0xC0, 0x45, 0x33, 0xC9]);
+    a.call_iat(slot);
+    a.cmp_rax_i8(2, fail);
+}
+
+fn debug_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    debug_format(&mut a, &mut fail, DEBUG_OUT_W_RVA, DEBUG_SRC_W_RVA, DEBUG_IAT);
+    expect_ascii(&mut a, &mut fail, DEBUG_OUT_W_RVA, "Hi");
+    a.lea(0x0D, DEBUG_SRC_W_RVA);
+    a.call_iat(DEBUG_IAT + 8);
+    a.cmp_rax_i8(0, &mut fail);
+    debug_format(&mut a, &mut fail, DEBUG_OUT_A_RVA, DEBUG_SRC_A_RVA, DEBUG_IAT + 16);
+    a.movzx_eax_byte_rip(DEBUG_OUT_A_RVA);
+    a.cmp_rax_i8(b'H', &mut fail);
+    a.movzx_eax_byte_rip(DEBUG_OUT_A_RVA + 1);
+    a.cmp_rax_i8(b'i', &mut fail);
+    a.movzx_eax_byte_rip(DEBUG_OUT_A_RVA + 2);
+    a.cmp_rax_i8(0, &mut fail);
+    a.lea(0x0D, DEBUG_SRC_A_RVA);
+    a.call_iat(DEBUG_IAT + 24);
+    a.cmp_rax_i8(0, &mut fail);
     a.ret_42(fail)
 }
 
@@ -11844,5 +12118,96 @@ mod tests {
         assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
         assert_eq!(mem[0x3040], 0xFF);
         assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn debug_thunks_copy_a_caller_string_and_record_output() {
+        let _reset = ResetLastError;
+        let file = guest_program_debug();
+        assert!(debug_code().len() <= 0x400, "code {}", debug_code().len());
+        assert_eq!(import_names(&file), DEBUG_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, DEBUG_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let rsp = base + 0x3E00;
+        mem[0x3000..0x3120].fill(0xFF);
+        mem[0x3E20..0x3E28].copy_from_slice(&(base + DEBUG_OUT_W_RVA as u64).to_le_bytes());
+        mem[0x3E28..0x3E30].copy_from_slice(&8u64.to_le_bytes());
+        mem[0x3E30..0x3E38].copy_from_slice(&0u64.to_le_bytes());
+        let message = GuestArgs {
+            rcx: u64::from(FORMAT_MESSAGE_FLAGS),
+            rdx: base + DEBUG_SRC_W_RVA as u64,
+            r8: 0x111,
+            r9: 0,
+            rsp,
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(DEBUG_IAT, message, base, &mut mem), 2);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(wide_text(&mem, DEBUG_OUT_W_RVA as usize), "Hi");
+        mem[0x3000..0x3020].fill(0xFF);
+        mem[0x3E28..0x3E30].copy_from_slice(&2u64.to_le_bytes());
+        assert_eq!(table.invoke(DEBUG_IAT, message, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!(mem[0x3000], 0xFF);
+        mem[0x3E28..0x3E30].copy_from_slice(&8u64.to_le_bytes());
+        assert_eq!(table.invoke(DEBUG_IAT, GuestArgs { rcx: u64::from(FORMAT_MESSAGE_FROM_STRING), ..message }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(mem[0x3000], 0xFF);
+        assert_eq!(table.invoke(DEBUG_IAT, GuestArgs { r9: 0x409, ..message }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        put_wstr(&mut mem, 0x2500, "A%1");
+        assert_eq!(
+            table.invoke(DEBUG_IAT, GuestArgs { rdx: base + 0x2500, ..message }, base, &mut mem),
+            3
+        );
+        assert_eq!(wide_text(&mem, DEBUG_OUT_W_RVA as usize), "A%1");
+        mem[0x2520] = 0;
+        mem[0x2521] = 0;
+        mem[0x3000..0x3020].fill(0xFF);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(DEBUG_IAT, GuestArgs { rdx: base + 0x2520, ..message }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u16::from_le_bytes(mem[0x3000..0x3002].try_into().unwrap()), 0);
+        mem[0x2540] = 0x80;
+        mem[0x2541] = 0;
+        mem[0x2542] = 0;
+        mem[0x2543] = 0;
+        mem[0x3000..0x3020].fill(0xFF);
+        assert_eq!(table.invoke(DEBUG_IAT, GuestArgs { rdx: base + 0x2540, ..message }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(mem[0x3000], 0xFF);
+        assert_eq!(table.invoke(DEBUG_IAT, GuestArgs { rsp: 0, ..message }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        teb::set_last_error(7);
+        assert_eq!(
+            table.invoke(DEBUG_IAT + 8, GuestArgs { rcx: base + DEBUG_SRC_W_RVA as u64, ..GuestArgs::default() }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.log(), ["debug: Hi".to_string()]);
+        assert_eq!(table.invoke(DEBUG_IAT + 8, GuestArgs { rcx: 0, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.log(), ["debug: Hi".to_string()]);
+
+        mem[0x3100..0x3120].fill(0xFF);
+        mem[0x3E20..0x3E28].copy_from_slice(&(base + DEBUG_OUT_A_RVA as u64).to_le_bytes());
+        mem[0x3E28..0x3E30].copy_from_slice(&8u64.to_le_bytes());
+        let narrow = GuestArgs { rdx: base + DEBUG_SRC_A_RVA as u64, ..message };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(DEBUG_IAT + 16, narrow, base, &mut mem), 2);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(&mem[0x3100..0x3103], b"Hi\0");
+        teb::set_last_error(7);
+        assert_eq!(
+            table.invoke(DEBUG_IAT + 24, GuestArgs { rcx: base + DEBUG_SRC_A_RVA as u64, ..GuestArgs::default() }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.log(), ["debug: Hi".to_string(), "debug: Hi".to_string()]);
     }
 }
