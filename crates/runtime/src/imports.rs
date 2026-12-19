@@ -112,6 +112,13 @@ const LOCALE_NOUSEROVERRIDE: u32 = 0x8000_0000;
 const LCMAP_LOWERCASE: u32 = 0x100;
 const LCMAP_UPPERCASE: u32 = 0x200;
 const LCMAP_LINGUISTIC_CASING: u32 = 0x0100_0000;
+const DATE_SHORTDATE: u32 = 1;
+const DATE_LONGDATE: u32 = 2;
+const DATE_YEARMONTH: u32 = 8;
+const TIME_NOMINUTESORSECONDS: u32 = 1;
+const TIME_NOSECONDS: u32 = 2;
+const TIME_NOTIMEMARKER: u32 = 4;
+const TIME_FORCE24HOURFORMAT: u32 = 8;
 const CREATE_SUSPENDED: u64 = 4;
 const THREAD_CAP: usize = 4;
 const THREAD_HANDLE_BASE: u64 = 0x0000_0001_0000_0090;
@@ -612,6 +619,17 @@ pub const LCID_NAMES: &[&str] = &[
     "GetSystemDefaultLangID",
 ];
 
+/// IAT base of [`guest_program_date`].
+pub const DATE_IAT: u32 = 0x2048;
+/// KERNEL32 names imported by [`guest_program_date`], in call order.
+pub const DATE_NAMES: &[&str] = &["EnumSystemLocalesW", "GetDateFormatW", "GetTimeFormatW"];
+/// `.rdata` `SYSTEMTIME` read by the date and time guests.
+pub const DATE_ST_RVA: u32 = 0x2300;
+/// `.data` wide buffer filled by `GetDateFormatW`.
+pub const DATE_OUT_RVA: u32 = 0x3000;
+/// `.data` wide buffer filled by `GetTimeFormatW`.
+pub const STAMP_OUT_RVA: u32 = 0x3020;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -772,6 +790,9 @@ enum HostFn {
     GetUserDefaultLangID,
     GetSystemDefaultLCID,
     GetSystemDefaultLangID,
+    EnumSystemLocalesW,
+    GetDateFormatW,
+    GetTimeFormatW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1047,6 +1068,9 @@ impl ThunkTable {
                 HostFn::LCMapStringW => Action::LCMapStringW,
                 HostFn::GetUserDefaultLCID | HostFn::GetSystemDefaultLCID | HostFn::GetUserDefaultLangID
                 | HostFn::GetSystemDefaultLangID => Action::DefaultLocale,
+                HostFn::EnumSystemLocalesW => Action::EnumSystemLocalesW,
+                HostFn::GetDateFormatW => Action::GetDateFormatW,
+                HostFn::GetTimeFormatW => Action::GetTimeFormatW,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1200,6 +1224,9 @@ impl ThunkTable {
             Action::GetLocaleInfoW => locale_info(args, mem_base, mem),
             Action::LCMapStringW => map_string(args, mem_base, mem),
             Action::DefaultLocale => LOCALE_INVARIANT,
+            Action::EnumSystemLocalesW => enum_locales(args.rcx, args.rdx),
+            Action::GetDateFormatW => format_stamp(args, mem_base, mem, true),
+            Action::GetTimeFormatW => format_stamp(args, mem_base, mem, false),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1537,6 +1564,15 @@ impl ThunkTable {
                 | HostFn::GetSystemDefaultLangID => {
                     out.push_str(&format!("      g->gpr[0] = {LOCALE_INVARIANT}ull;\n"));
                 }
+                HostFn::EnumSystemLocalesW => out.push_str(
+                    "      g->gpr[0] = host_enum_locales(g->gpr[1], (uint32_t)g->gpr[2]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetDateFormatW => out.push_str(
+                    "      g->gpr[0] = host_stamp(g, 1, (uint32_t)g->gpr[1], (uint32_t)g->gpr[2], g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetTimeFormatW => out.push_str(
+                    "      g->gpr[0] = host_stamp(g, 0, (uint32_t)g->gpr[1], (uint32_t)g->gpr[2], g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
                 )),
@@ -3278,6 +3314,9 @@ enum Action {
     GetLocaleInfoW,
     LCMapStringW,
     DefaultLocale,
+    EnumSystemLocalesW,
+    GetDateFormatW,
+    GetTimeFormatW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -3749,6 +3788,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_io_support());
     out.push_str(&emit_handle_support());
     out.push_str(&emit_map_support());
+    out.push_str(&emit_date_support());
     out
 }
 
@@ -5304,6 +5344,139 @@ static uint64_t host_map_string(Guest* g, uint32_t locale, uint32_t flags, uint6
     )
 }
 
+fn emit_date_support() -> String {
+    format!(
+        r#"static int host_leap(int year) {{
+  return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+}}
+static int host_fields_ok(const uint16_t* f) {{
+  int year = f[0];
+  int month = f[1];
+  int day = f[3];
+  if (year < 1601 || year > 30827 || month < 1 || month > 12) return 0;
+  if (f[4] > 23 || f[5] > 59 || f[6] > 59 || f[7] > 999) return 0;
+  static const int mdays[13] = {{0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}};
+  int max = mdays[month];
+  if (month == 2 && host_leap(year)) max = 29;
+  return day >= 1 && day <= max;
+}}
+static int host_now_fields(uint16_t* f) {{
+  time_t now = time(0);
+  struct tm parts;
+  if (now == (time_t)-1 || gmtime_r(&now, &parts) == 0) return 0;
+  f[0] = (uint16_t)(parts.tm_year + 1900);
+  f[1] = (uint16_t)(parts.tm_mon + 1);
+  f[2] = (uint16_t)parts.tm_wday;
+  f[3] = (uint16_t)parts.tm_mday;
+  f[4] = (uint16_t)parts.tm_hour;
+  f[5] = (uint16_t)parts.tm_min;
+  f[6] = (uint16_t)parts.tm_sec;
+  f[7] = 0;
+  return 1;
+}}
+static int host_read_fields(Guest* g, uint64_t when, uint16_t* f) {{
+  if (when == 0) return host_now_fields(f);
+  for (int i = 0; i < 8; i++) {{
+    if (!host_read_u16(g, when + (uint64_t)i * 2ull, &f[i])) return 0;
+  }}
+  return host_fields_ok(f);
+}}
+static void host_put_width(uint16_t* out, int* n, unsigned value, int width) {{
+  char tmp[8];
+  int i = 0;
+  unsigned rest = value;
+  if (rest == 0) tmp[i++] = '0';
+  while (rest > 0 && i < 8) {{
+    tmp[i++] = (char)('0' + rest % 10);
+    rest /= 10;
+  }}
+  while (i < width && i < 8) tmp[i++] = '0';
+  while (i > 0) out[(*n)++] = (uint16_t)(unsigned char)tmp[--i];
+}}
+static int host_date_kind(uint32_t flags) {{
+  uint32_t body = flags & ~{no_user}u;
+  if ((body & ~{date_mask}u) != 0) return 0;
+  if (body == 0 || body == {short_date}u) return 1;
+  if (body == {long_date}u) return 2;
+  if (body == {year_month}u) return 3;
+  return 0;
+}}
+static int host_time_kind(uint32_t flags) {{
+  uint32_t body = flags & ~{no_user}u;
+  if ((body & ~{time_mask}u) != 0) return 0;
+  if ((body & {no_minutes}u) != 0) return 3;
+  if ((body & {no_seconds}u) != 0) return 2;
+  return 1;
+}}
+static uint64_t host_enum_locales(uint64_t callback, uint32_t flags) {{
+  if (callback == 0 || (flags != {installed}u && flags != {supported}u)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  return 1;
+}}
+static uint64_t host_stamp(Guest* g, int date, uint32_t locale, uint32_t flags, uint64_t when, uint64_t format) {{
+  host_io_error = 0;
+  if (!host_locale_ok(locale) || format != 0) {{ host_io_error = {bad}; return 0; }}
+  int kind = date ? host_date_kind(flags) : host_time_kind(flags);
+  if (kind == 0) {{ host_io_error = {bad}; return 0; }}
+  uint16_t fields[8];
+  if (!host_read_fields(g, when, fields)) {{ host_io_error = {bad}; return 0; }}
+  uint16_t units[16];
+  int n = 0;
+  if (date) {{
+    if (kind == 1) {{
+      host_put_width(units, &n, fields[1], 2);
+      units[n++] = '/';
+      host_put_width(units, &n, fields[3], 2);
+      units[n++] = '/';
+      host_put_width(units, &n, fields[0], 4);
+    }} else if (kind == 2) {{
+      host_put_width(units, &n, fields[0], 4);
+      units[n++] = '-';
+      host_put_width(units, &n, fields[1], 2);
+      units[n++] = '-';
+      host_put_width(units, &n, fields[3], 2);
+    }} else {{
+      host_put_width(units, &n, fields[0], 4);
+      units[n++] = '-';
+      host_put_width(units, &n, fields[1], 2);
+    }}
+  }} else {{
+    host_put_width(units, &n, fields[4], 2);
+    if (kind != 3) {{
+      units[n++] = ':';
+      host_put_width(units, &n, fields[5], 2);
+      if (kind != 2) {{
+        units[n++] = ':';
+        host_put_width(units, &n, fields[6], 2);
+      }}
+    }}
+  }}
+  units[n++] = 0;
+  uint64_t dest = 0;
+  uint64_t cch = 0;
+  if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dest) || !host_read_u64(g, g->gpr[4] + 0x28ull, &cch)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  return host_write_units(g, dest, (int)cch, units, n);
+}}
+"#,
+        no_user = LOCALE_NOUSEROVERRIDE,
+        date_mask = DATE_SHORTDATE | DATE_LONGDATE | DATE_YEARMONTH,
+        short_date = DATE_SHORTDATE,
+        long_date = DATE_LONGDATE,
+        year_month = DATE_YEARMONTH,
+        time_mask = TIME_NOMINUTESORSECONDS | TIME_NOSECONDS | TIME_NOTIMEMARKER | TIME_FORCE24HOURFORMAT,
+        no_minutes = TIME_NOMINUTESORSECONDS,
+        no_seconds = TIME_NOSECONDS,
+        installed = LCID_INSTALLED,
+        supported = LCID_SUPPORTED,
+        bad = ERROR_INVALID_PARAMETER,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -5428,6 +5601,9 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "GetUserDefaultLangID") => HostFn::GetUserDefaultLangID,
         ("kernel32" | "kernelbase", "GetSystemDefaultLCID") => HostFn::GetSystemDefaultLCID,
         ("kernel32" | "kernelbase", "GetSystemDefaultLangID") => HostFn::GetSystemDefaultLangID,
+        ("kernel32" | "kernelbase", "EnumSystemLocalesW") => HostFn::EnumSystemLocalesW,
+        ("kernel32" | "kernelbase", "GetDateFormatW") => HostFn::GetDateFormatW,
+        ("kernel32" | "kernelbase", "GetTimeFormatW") => HostFn::GetTimeFormatW,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -5872,6 +6048,140 @@ fn map_string(args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
         units.push(0);
     }
     match write_units(mem_base, mem, dest, cch_dest as i32, &units) {
+        Ok(n) => n,
+        Err(err) => {
+            teb::set_last_error(err);
+            0
+        }
+    }
+}
+
+fn push_width(out: &mut Vec<u16>, value: u32, width: usize) {
+    let text = format!("{value:0width$}");
+    out.extend(text.bytes().map(u16::from));
+}
+
+fn push_ascii(out: &mut Vec<u16>, text: &str) {
+    out.extend(text.bytes().map(u16::from));
+}
+
+/// Long date and year-month stay numeric. This subset has no weekday or month names.
+fn date_units(fields: &clock::SystemTimeFields, flags: u32) -> Option<Vec<u16>> {
+    let body = flags & !LOCALE_NOUSEROVERRIDE;
+    let mask = DATE_SHORTDATE | DATE_LONGDATE | DATE_YEARMONTH;
+    if body & !mask != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    match body {
+        0 | DATE_SHORTDATE => {
+            push_width(&mut out, u32::from(fields.month), 2);
+            push_ascii(&mut out, "/");
+            push_width(&mut out, u32::from(fields.day), 2);
+            push_ascii(&mut out, "/");
+            push_width(&mut out, u32::from(fields.year), 4);
+        }
+        DATE_LONGDATE => {
+            push_width(&mut out, u32::from(fields.year), 4);
+            push_ascii(&mut out, "-");
+            push_width(&mut out, u32::from(fields.month), 2);
+            push_ascii(&mut out, "-");
+            push_width(&mut out, u32::from(fields.day), 2);
+        }
+        DATE_YEARMONTH => {
+            push_width(&mut out, u32::from(fields.year), 4);
+            push_ascii(&mut out, "-");
+            push_width(&mut out, u32::from(fields.month), 2);
+        }
+        _ => return None,
+    }
+    out.push(0);
+    Some(out)
+}
+
+fn time_units(fields: &clock::SystemTimeFields, flags: u32) -> Option<Vec<u16>> {
+    let body = flags & !LOCALE_NOUSEROVERRIDE;
+    let mask = TIME_NOMINUTESORSECONDS | TIME_NOSECONDS | TIME_NOTIMEMARKER | TIME_FORCE24HOURFORMAT;
+    if body & !mask != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    push_width(&mut out, u32::from(fields.hour), 2);
+    if body & TIME_NOMINUTESORSECONDS == 0 {
+        push_ascii(&mut out, ":");
+        push_width(&mut out, u32::from(fields.minute), 2);
+        if body & TIME_NOSECONDS == 0 {
+            push_ascii(&mut out, ":");
+            push_width(&mut out, u32::from(fields.second), 2);
+        }
+    }
+    out.push(0);
+    Some(out)
+}
+
+fn enum_locales(callback: u64, flags: u64) -> u64 {
+    let flags = flags as u32;
+    if callback == 0 || (flags != LCID_INSTALLED && flags != LCID_SUPPORTED) {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+fn format_stamp(args: GuestArgs, mem_base: u64, mem: &mut [u8], date: bool) -> u64 {
+    if !accepted_locale(args.rcx as u32) || args.r9 != 0 {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let probe = clock::SystemTimeFields {
+        year: 2020,
+        month: 1,
+        day_of_week: 0,
+        day: 1,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    let flags = args.rdx as u32;
+    if (if date { date_units(&probe, flags) } else { time_units(&probe, flags) }).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let fields = if args.r8 == 0 {
+        match clock::local_system_time() {
+            Some(fields) => fields,
+            None => {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+        }
+    } else {
+        match read_system_time(mem_base, mem, args.r8) {
+            Some(fields) => fields,
+            None => {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+        }
+    };
+    if clock::system_time_to_file_time(&fields).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(units) = (if date { date_units(&fields, flags) } else { time_units(&fields, flags) }) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(dest) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(cch) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x28)) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    match write_units(mem_base, mem, dest, cch as i32, &units) {
         Ok(n) => n,
         Err(err) => {
             teb::set_last_error(err);
@@ -8326,6 +8636,73 @@ fn lcid_code() -> Vec<u8> {
         a.call_iat(LCID_IAT + index * 8);
         a.cmp_rax_i8(LOCALE_INVARIANT as u8, &mut fail);
     }
+    a.ret_42(fail)
+}
+
+/// Synthetic program that enumerates the invariant locale and formats one `SYSTEMTIME`.
+/// The callback is not called. Long date and year-month stay numeric.
+pub fn guest_program_date() -> Vec<u8> {
+    let mut stamp = Vec::new();
+    for word in [2020u16, 1, 4, 2, 3, 4, 5, 6] {
+        stamp.extend_from_slice(&word.to_le_bytes());
+    }
+    build_guest("KERNEL32.dll", DATE_NAMES, &date_code(), &[(DATE_ST_RVA, stamp.as_slice())], &[])
+}
+
+fn expect_ascii(a: &mut Asm, fail: &mut Vec<usize>, rva: u32, text: &str) {
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    units.push(0);
+    for (index, unit) in units.into_iter().enumerate() {
+        a.movzx_eax_word_rip(rva + index as u32 * 2);
+        a.cmp_rax_i8(unit as u8, fail);
+    }
+}
+
+fn stamp_call(a: &mut Asm, fail: &mut Vec<usize>, out: u32, locale: u32, flags: u32, when: Option<u32>, slot: u32, count: u8) {
+    a.lea(0x0D, out);
+    a.bytes(&[0x48, 0x89, 0xC8]);
+    a.store_rsp_rax(0x20);
+    a.mov_imm32(false, 0, 16);
+    a.store_rsp_rax(0x28);
+    if locale == 0 {
+        a.bytes(&[0x33, 0xC9]);
+    } else {
+        a.mov_imm32(false, 1, locale);
+    }
+    a.mov_imm32(false, 2, flags);
+    match when {
+        Some(rva) => a.lea_rex(0x4C, 0x05, rva),
+        None => a.bytes(&[0x45, 0x33, 0xC0]),
+    }
+    a.bytes(&[0x45, 0x33, 0xC9]);
+    a.call_iat(slot);
+    a.cmp_rax_i8(count, fail);
+}
+
+fn date_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let date = DATE_IAT + 8;
+    let time = DATE_IAT + 16;
+    a.mov_imm32(false, 1, 1);
+    a.mov_imm32(false, 2, LCID_SUPPORTED);
+    a.call_iat(DATE_IAT);
+    a.cmp_rax_i8(1, &mut fail);
+    stamp_call(&mut a, &mut fail, DATE_OUT_RVA, 0, DATE_SHORTDATE, Some(DATE_ST_RVA), date, 11);
+    expect_ascii(&mut a, &mut fail, DATE_OUT_RVA, "01/02/2020");
+    stamp_call(&mut a, &mut fail, DATE_OUT_RVA, LOCALE_INVARIANT as u32, DATE_LONGDATE, Some(DATE_ST_RVA), date, 11);
+    a.movzx_eax_word_rip(DATE_OUT_RVA);
+    a.cmp_rax_i8(b'2', &mut fail);
+    a.movzx_eax_word_rip(DATE_OUT_RVA + 8);
+    a.cmp_rax_i8(b'-', &mut fail);
+    stamp_call(&mut a, &mut fail, DATE_OUT_RVA, 0, DATE_YEARMONTH, Some(DATE_ST_RVA), date, 8);
+    a.movzx_eax_word_rip(DATE_OUT_RVA);
+    a.cmp_rax_i8(b'2', &mut fail);
+    stamp_call(&mut a, &mut fail, DATE_OUT_RVA, 0, DATE_SHORTDATE, None, date, 11);
+    stamp_call(&mut a, &mut fail, STAMP_OUT_RVA, LOCALE_INVARIANT as u32, TIME_FORCE24HOURFORMAT, Some(DATE_ST_RVA), time, 9);
+    expect_ascii(&mut a, &mut fail, STAMP_OUT_RVA, "03:04:05");
+    stamp_call(&mut a, &mut fail, STAMP_OUT_RVA, 0, TIME_NOSECONDS, Some(DATE_ST_RVA), time, 6);
+    stamp_call(&mut a, &mut fail, STAMP_OUT_RVA, 0, TIME_NOMINUTESORSECONDS, Some(DATE_ST_RVA), time, 3);
     a.ret_42(fail)
 }
 
@@ -11090,6 +11467,151 @@ mod tests {
             );
             assert_eq!(teb::get_last_error(), 7);
         }
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn date_thunks_enumerate_and_format_a_numeric_stamp() {
+        let _reset = ResetLastError;
+        let file = guest_program_date();
+        assert!(date_code().len() <= 0x400, "code {}", date_code().len());
+        assert_eq!(import_names(&file), DATE_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, DATE_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let rsp = base + 0x3E00;
+
+        teb::set_last_error(7);
+        assert_eq!(
+            table.invoke(DATE_IAT, GuestArgs { rcx: 1, rdx: u64::from(LCID_SUPPORTED), ..GuestArgs::default() }, base, &mut mem),
+            1
+        );
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(
+            table.invoke(DATE_IAT, GuestArgs { rcx: 1, rdx: u64::from(LCID_INSTALLED), ..GuestArgs::default() }, base, &mut mem),
+            1
+        );
+        assert_eq!(table.invoke(DATE_IAT, GuestArgs { rcx: 1, rdx: 0x1_0000_0002, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(DATE_IAT, GuestArgs { rcx: 0, rdx: u64::from(LCID_SUPPORTED), ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(DATE_IAT, GuestArgs { rcx: 1, rdx: 0, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(DATE_IAT, GuestArgs { rcx: 1, rdx: 3, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        fn put_stamp(mem: &mut [u8], rva: usize, words: [u16; 8]) {
+            for (index, word) in words.iter().enumerate() {
+                mem[rva + index * 2..rva + index * 2 + 2].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        mem[0x3000..0x3040].fill(0xFF);
+        mem[0x3E20..0x3E28].copy_from_slice(&(base + DATE_OUT_RVA as u64).to_le_bytes());
+        mem[0x3E28..0x3E30].copy_from_slice(&16u64.to_le_bytes());
+        let stamp = GuestArgs {
+            rcx: LOCALE_INVARIANT,
+            rdx: u64::from(DATE_SHORTDATE | LOCALE_NOUSEROVERRIDE),
+            r8: base + DATE_ST_RVA as u64,
+            r9: 0,
+            rsp,
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(DATE_IAT + 8, stamp, base, &mut mem), 11);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(wide_text(&mem, 0x3000), "01/02/2020");
+        assert_eq!(table.invoke(DATE_IAT + 8, GuestArgs { rdx: u64::from(DATE_LONGDATE), ..stamp }, base, &mut mem), 11);
+        assert_eq!(wide_text(&mem, 0x3000), "2020-01-02");
+        assert_eq!(table.invoke(DATE_IAT + 8, GuestArgs { rdx: u64::from(DATE_YEARMONTH), ..stamp }, base, &mut mem), 8);
+        assert_eq!(wide_text(&mem, 0x3000), "2020-01");
+        assert_eq!(table.invoke(DATE_IAT + 8, GuestArgs { rdx: 0, ..stamp }, base, &mut mem), 11);
+        assert_eq!(wide_text(&mem, 0x3000), "01/02/2020");
+        put_stamp(&mut mem, 0x2500, [2020, 2, 99, 29, 0, 0, 0, 0]);
+        assert_eq!(
+            table.invoke(DATE_IAT + 8, GuestArgs { r8: base + 0x2500, rdx: u64::from(DATE_SHORTDATE), ..stamp }, base, &mut mem),
+            11
+        );
+        assert_eq!(wide_text(&mem, 0x3000), "02/29/2020");
+        put_stamp(&mut mem, 0x2500, [2000, 2, 0, 29, 0, 0, 0, 0]);
+        assert_eq!(
+            table.invoke(DATE_IAT + 8, GuestArgs { r8: base + 0x2500, rdx: u64::from(DATE_SHORTDATE), ..stamp }, base, &mut mem),
+            11
+        );
+        assert_eq!(wide_text(&mem, 0x3000), "02/29/2000");
+
+        mem[0x3000..0x3040].fill(0xFF);
+        mem[0x3E28..0x3E30].copy_from_slice(&10u64.to_le_bytes());
+        assert_eq!(table.invoke(DATE_IAT + 8, stamp, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!(mem[0x3000], 0xFF);
+        mem[0x3E28..0x3E30].copy_from_slice(&0u64.to_le_bytes());
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(DATE_IAT + 8, stamp, base, &mut mem), 11);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(mem[0x3000], 0xFF);
+        mem[0x3E28..0x3E30].copy_from_slice(&16u64.to_le_bytes());
+        assert_eq!(table.invoke(DATE_IAT + 8, GuestArgs { rcx: 0x409, ..stamp }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(mem[0x3000], 0xFF);
+        assert_eq!(table.invoke(DATE_IAT + 8, GuestArgs { r9: 1, ..stamp }, base, &mut mem), 0);
+        assert_eq!(mem[0x3000], 0xFF);
+        assert_eq!(table.invoke(DATE_IAT + 8, GuestArgs { rdx: u64::from(DATE_SHORTDATE | DATE_LONGDATE), ..stamp }, base, &mut mem), 0);
+        assert_eq!(table.invoke(DATE_IAT + 8, GuestArgs { rdx: 0x100, ..stamp }, base, &mut mem), 0);
+        assert_eq!(table.invoke(DATE_IAT + 8, GuestArgs { r8: 1, rdx: u64::from(DATE_SHORTDATE), ..stamp }, base, &mut mem), 0);
+        assert_eq!(mem[0x3000], 0xFF);
+        put_stamp(&mut mem, 0x2500, [2020, 2, 0, 31, 0, 0, 0, 0]);
+        assert_eq!(table.invoke(DATE_IAT + 8, GuestArgs { r8: base + 0x2500, ..stamp }, base, &mut mem), 0);
+        assert_eq!(mem[0x3000], 0xFF);
+        put_stamp(&mut mem, 0x2500, [1900, 2, 0, 29, 0, 0, 0, 0]);
+        assert_eq!(table.invoke(DATE_IAT + 8, GuestArgs { r8: base + 0x2500, ..stamp }, base, &mut mem), 0);
+        put_stamp(&mut mem, 0x2500, [2020, 1, 0, 2, 24, 0, 0, 0]);
+        assert_eq!(table.invoke(DATE_IAT + 8, GuestArgs { r8: base + 0x2500, ..stamp }, base, &mut mem), 0);
+        put_stamp(&mut mem, 0x2500, [2020, 1, 0, 2, 3, 4, 5, 1000]);
+        assert_eq!(table.invoke(DATE_IAT + 8, GuestArgs { r8: base + 0x2500, ..stamp }, base, &mut mem), 0);
+        assert_eq!(table.invoke(DATE_IAT + 8, GuestArgs { rsp: 0, ..stamp }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(mem[0x3000], 0xFF);
+
+        let before = super::clock::local_system_time().unwrap();
+        mem[0x3E28..0x3E30].copy_from_slice(&16u64.to_le_bytes());
+        assert_eq!(table.invoke(DATE_IAT + 8, GuestArgs { r8: 0, rdx: u64::from(DATE_SHORTDATE), ..stamp }, base, &mut mem), 11);
+        let after = super::clock::local_system_time().unwrap();
+        let text = wide_text(&mem, 0x3000);
+        let rendered = |fields: super::clock::SystemTimeFields| {
+            let units = date_units(&fields, DATE_SHORTDATE).unwrap();
+            String::from_utf16(&units[..units.len() - 1]).unwrap()
+        };
+        assert!(text == rendered(before) || text == rendered(after), "{text} vs {} / {}", rendered(before), rendered(after));
+
+        mem[0x3020..0x3040].fill(0xFF);
+        mem[0x3E20..0x3E28].copy_from_slice(&(base + STAMP_OUT_RVA as u64).to_le_bytes());
+        mem[0x3E28..0x3E30].copy_from_slice(&16u64.to_le_bytes());
+        let timed = GuestArgs {
+            rcx: 0,
+            rdx: u64::from(TIME_FORCE24HOURFORMAT | TIME_NOTIMEMARKER),
+            r8: base + DATE_ST_RVA as u64,
+            r9: 0,
+            rsp,
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(DATE_IAT + 16, timed, base, &mut mem), 9);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(wide_text(&mem, 0x3020), "03:04:05");
+        assert_eq!(table.invoke(DATE_IAT + 16, GuestArgs { rdx: u64::from(TIME_NOSECONDS), ..timed }, base, &mut mem), 6);
+        assert_eq!(wide_text(&mem, 0x3020), "03:04");
+        assert_eq!(
+            table.invoke(DATE_IAT + 16, GuestArgs { rdx: u64::from(TIME_NOMINUTESORSECONDS | TIME_NOSECONDS), ..timed }, base, &mut mem),
+            3
+        );
+        assert_eq!(wide_text(&mem, 0x3020), "03");
+        mem[0x3020..0x3040].fill(0xFF);
+        assert_eq!(table.invoke(DATE_IAT + 16, GuestArgs { rdx: 0x10, ..timed }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(mem[0x3020], 0xFF);
+        assert_eq!(table.invoke(DATE_IAT + 16, GuestArgs { r9: base + 0x2500, ..timed }, base, &mut mem), 0);
+        assert_eq!(mem[0x3020], 0xFF);
         assert!(table.log().is_empty());
     }
 }
