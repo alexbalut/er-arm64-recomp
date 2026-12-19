@@ -82,7 +82,7 @@ Exit criteria: met for the synthetic suite (`cargo test -p lifter` and
 
 ## Phase 3 - Win32 / CRT runtime bring-up
 
-Status: started. A window can open. Thirty-six synthetic programs recompile and run. Game startup is not done.
+Status: started. A window can open. Thirty-seven synthetic programs recompile and run. Game startup is not done.
 
 - [x] Image loader: map sections, apply DIR64 and HIGHLOW relocations, copy the
       TLS template, and record TLS callback addresses. Callback bytes are not executed.
@@ -120,7 +120,8 @@ Status: started. A window can open. Thirty-six synthetic programs recompile and 
       GetSystemDefaultLCID, GetSystemDefaultLangID, EnumSystemLocalesW,
       GetDateFormatW, GetTimeFormatW, GetComputerNameW, GetSystemDirectoryW,
       FormatMessageA, FormatMessageW, OutputDebugStringA, OutputDebugStringW,
-      GetTickCount, SteamAPI_Init, and
+      FileTimeToLocalFileTime, LocalFileTimeToFileTime, GetTimeZoneInformation,
+      SystemTimeToTzSpecificLocalTime, GetTickCount, SteamAPI_Init, and
       SteamAPI_RestartAppIfNecessary.
 - [x] Core kernel32 subset: virtual memory tracked at 4 KB guest pages, 64 KB
       reserve granularity, and host-page rounding; backslash paths with
@@ -158,7 +159,9 @@ Status: started. A window can open. Thirty-six synthetic programs recompile and 
       (`EnumSystemLocalesW`, `GetDateFormatW`, `GetTimeFormatW`), and a fixed
       computer name and system directory (`GetComputerNameW`, `GetSystemDirectoryW`),
       and caller-string format messages (`FormatMessageA`, `FormatMessageW`,
-      `OutputDebugStringA`, `OutputDebugStringW`).
+      `OutputDebugStringA`, `OutputDebugStringW`), and local file time
+      (`FileTimeToLocalFileTime`, `LocalFileTimeToFileTime`,
+      `GetTimeZoneInformation`, `SystemTimeToTzSpecificLocalTime`).
 - [x] A guest thread with its own TEB, and an auto-reset event.
 - [x] CRT startup hook that records TLS callbacks and calls a host main.
       Exception support is a RVA-range dispatcher, not .xdata unwind or C++ exceptions.
@@ -170,9 +173,13 @@ Status: started. A window can open. Thirty-six synthetic programs recompile and 
 - [x] Milestone: a small synthetic Windows x64 program recompiled and running
       on Apple Silicon.
 - [ ] Gradually more of the game's startup path, using the user's local install.
-      Game bytes stay out of the repo. Still open: local file time and the time
-      zone (`FileTimeToLocalFileTime`, `LocalFileTimeToFileTime`,
-      `GetTimeZoneInformation`, `SystemTimeToTzSpecificLocalTime`). The synthetic
+      Game bytes stay out of the repo. Still open: exception filters and process
+      cookies (`RaiseException`, `SetUnhandledExceptionFilter`,
+      `UnhandledExceptionFilter`, `AddVectoredExceptionHandler`,
+      `RemoveVectoredExceptionHandler`, `RtlCaptureContext`,
+      `RtlLookupFunctionEntry`, `RtlVirtualUnwind`, `RtlUnwindEx`,
+      `RtlPcToFileHeader`, `EncodePointer`, `DecodePointer`,
+      `IsDebuggerPresent`, `SetErrorMode`). The synthetic
       startup thunks above are not the game image. Do not lift the game image
       or start Phase 4. Static d3d12 imports are `D3D12SerializeRootSignature`
       plus ordinals `#101` and `#102`. dxgi imports `CreateDXGIFactory` and
