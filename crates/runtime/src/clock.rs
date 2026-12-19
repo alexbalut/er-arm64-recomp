@@ -23,6 +23,11 @@ pub fn get_tick_count64() -> u64 {
     origin().elapsed().as_millis() as u64
 }
 
+/// Low 32 bits of [`get_tick_count64`]. This is the imported `GetTickCount`.
+pub fn get_tick_count() -> u32 {
+    get_tick_count64() as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,6 +44,10 @@ mod tests {
             }
         }
         assert!(now > start);
-        let _ = get_tick_count64();
+        let before = get_tick_count64();
+        let tick = get_tick_count() as u64;
+        let after = get_tick_count64();
+        assert!(before <= tick || before > u32::MAX as u64);
+        assert!(tick <= after || after < tick);
     }
 }

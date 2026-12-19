@@ -30,6 +30,20 @@ pub fn normalize_win_path(path: &str) -> String {
 }
 
 pub fn read_under(root: &Path, win_path: &str) -> io::Result<Vec<u8>> {
+    std::fs::read(lookup_under(root, win_path)?)
+}
+
+/// `FILE_ATTRIBUTE_DIRECTORY` (0x10) or `FILE_ATTRIBUTE_ARCHIVE` (0x20).
+pub fn attributes_under(root: &Path, win_path: &str) -> io::Result<u32> {
+    let path = lookup_under(root, win_path)?;
+    if std::fs::metadata(&path)?.is_dir() {
+        Ok(0x10)
+    } else {
+        Ok(0x20)
+    }
+}
+
+fn lookup_under(root: &Path, win_path: &str) -> io::Result<PathBuf> {
     let rel = normalize_win_path(win_path);
     if rel.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
@@ -38,7 +52,7 @@ pub fn read_under(root: &Path, win_path: &str) -> io::Result<Vec<u8>> {
     for part in rel.split('/') {
         cur = match_component(&cur, part)?;
     }
-    std::fs::read(cur)
+    Ok(cur)
 }
 
 fn match_component(dir: &Path, name: &str) -> io::Result<PathBuf> {
@@ -70,6 +84,8 @@ mod tests {
         std::fs::write(root.join("Game").join("Save.DAT"), b"slot").unwrap();
         let bytes = read_under(&root, r"game\save.dat").unwrap();
         assert_eq!(bytes, b"slot");
+        assert_eq!(attributes_under(&root, r"game\save.dat").unwrap(), 0x20);
+        assert_eq!(attributes_under(&root, "Game").unwrap(), 0x10);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

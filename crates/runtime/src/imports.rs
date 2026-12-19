@@ -3,10 +3,13 @@
 //! The table is built from the PE import directories. Implemented names call
 //! host code: last-error, timing, the process heap, TLS, critical sections,
 //! virtual memory, command line and startup info, narrow/wide conversion,
-//! a USER32 window on the AppKit host, module lookup, and the offline Steam
-//! exports. Everything else is logged and returns 0. Guest bytes are not executed.
+//! a USER32 window and a short message loop, one read-only file, module
+//! lookup, and the offline Steam exports. Everything else is logged and
+//! returns 0. Guest bytes are not executed.
 
 use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use pe64::imports::{parse_import_report, ImportSymbol};
 use pe64::{
@@ -25,12 +28,21 @@ const MEM_COMMIT: u64 = 0x1000;
 const MEM_RESERVE: u64 = 0x2000;
 const MEM_RELEASE: u64 = 0x8000;
 const PAGE_READWRITE: u32 = 0x04;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
+const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 const ERROR_CANNOT_FIND_WND_CLASS: u32 = 1407;
+const GENERIC_READ: u64 = 0x8000_0000;
+const OPEN_EXISTING: u64 = 3;
+const INVALID_HANDLE: u64 = u64::MAX;
+const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
+const FILE_READ_CAP: usize = 4096;
 const NAME_CAP: usize = 259;
 const HEAP_ALIGN: u64 = 16;
 const CS_SIZE: u64 = 40;
@@ -52,6 +64,8 @@ pub const HEAP_BASE: u64 = 0x0000_0003_0000_0000;
 pub const CLASS_ATOM: u64 = 0xC001;
 /// `CreateWindowExW` handle returned after the AppKit window has been shown.
 pub const HWND_GUEST: u64 = 0x0000_0001_0000_0030;
+/// `CreateFileW` handle for the one open read-only file.
+pub const FILE_HANDLE: u64 = 0x0000_0001_0000_0040;
 /// RVA of the UTF-16 command line in [`guest_program_startup`].
 pub const CMDLINE_RVA: u32 = 0x3100;
 /// Command line `GetCommandLineW` points at when that RVA is inside the image.
@@ -137,6 +151,44 @@ pub const WINDOW_NAMES: &[&str] = &["RegisterClassExW", "CreateWindowExW", "Peek
 /// steam_api64 names imported by [`guest_program_steam`], in call order.
 pub const STEAM_NAMES: &[&str] = &["SteamAPI_Init", "SteamAPI_RestartAppIfNecessary"];
 
+/// IAT base of [`guest_program_file`].
+pub const FILE_IAT: u32 = 0x2058;
+/// IAT base of [`guest_program_tick`].
+pub const TICK_IAT: u32 = 0x2038;
+/// IAT base of [`guest_program_message`].
+pub const MSG_IAT: u32 = 0x2060;
+
+/// KERNEL32 names imported by [`guest_program_file`], in call order.
+pub const FILE_NAMES: &[&str] = &[
+    "CreateFileW",
+    "ReadFile",
+    "CloseHandle",
+    "GetFileAttributesW",
+    "GetModuleFileNameW",
+];
+/// KERNEL32 name imported by [`guest_program_tick`].
+pub const TICK_NAMES: &[&str] = &["GetTickCount"];
+/// USER32 names imported by [`guest_program_message`], in call order.
+pub const MSG_NAMES: &[&str] = &[
+    "RegisterClassExW",
+    "CreateWindowExW",
+    "ShowWindow",
+    "GetMessageW",
+    "DispatchMessageW",
+    "DefWindowProcW",
+];
+
+/// `.rdata` UTF-16 path `guest.txt` in [`guest_program_file`].
+pub const FILE_PATH_RVA: u32 = 0x2300;
+/// `.rdata` UTF-16 path `nope.txt`.
+pub const FILE_MISSING_RVA: u32 = 0x2320;
+/// `.data` bytes filled by `ReadFile`.
+pub const FILE_BUF_RVA: u32 = 0x3000;
+/// `.data` dword written with the number of bytes read.
+pub const FILE_READ_RVA: u32 = 0x3020;
+/// `.data` wide buffer filled by `GetModuleFileNameW`.
+pub const FILE_NAME_RVA: u32 = 0x3040;
+
 /// `.data` critical section in [`guest_program_crt`].
 pub const CRT_CRIT_RVA: u32 = 0x3000;
 /// `.data` dword that receives the old page protection.
@@ -179,6 +231,7 @@ enum HostFn {
     SetLastError,
     GetLastError,
     GetTickCount64,
+    GetTickCount,
     QueryPerformanceFrequency,
     QueryPerformanceCounter,
     VirtualAlloc,
@@ -205,9 +258,18 @@ enum HostFn {
     GetStartupInfoW,
     MultiByteToWideChar,
     WideCharToMultiByte,
+    CreateFileW,
+    ReadFile,
+    CloseHandle,
+    GetFileAttributesW,
+    GetModuleFileNameW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
+    ShowWindow,
+    GetMessageW,
+    DispatchMessageW,
+    DefWindowProcW,
     SteamAPIInit,
     SteamAPIRestartAppIfNecessary,
     Unimplemented,
@@ -230,6 +292,11 @@ struct HeapBlock {
     live: bool,
 }
 
+struct OpenFile {
+    bytes: Vec<u8>,
+    pos: usize,
+}
+
 /// One thunk per IAT slot, plus a log of imports this runtime does not implement.
 #[derive(Default)]
 pub struct ThunkTable {
@@ -239,6 +306,9 @@ pub struct ThunkTable {
     heap: HeapState,
     steam: OfflineSteam,
     class_ready: bool,
+    window_visible: bool,
+    file_root: Option<PathBuf>,
+    open_file: Option<OpenFile>,
 }
 
 impl ThunkTable {
@@ -267,7 +337,16 @@ impl ThunkTable {
             heap: HeapState::fresh(),
             steam: OfflineSteam::new(0),
             class_ready: false,
+            window_visible: false,
+            file_root: None,
+            open_file: None,
         })
+    }
+
+    /// Directory `CreateFileW` and `GetFileAttributesW` read under.
+    /// The path is absolute and is baked into the emitted C thunk.
+    pub fn set_file_root(&mut self, root: &Path) {
+        self.file_root = Some(root.to_path_buf());
     }
 
     /// Call the host implementation of `iat_rva`.
@@ -282,6 +361,7 @@ impl ThunkTable {
                 HostFn::SetLastError => Action::SetLastError,
                 HostFn::GetLastError => Action::GetLastError,
                 HostFn::GetTickCount64 => Action::GetTickCount64,
+                HostFn::GetTickCount => Action::GetTickCount,
                 HostFn::QueryPerformanceFrequency => Action::QueryPerformanceFrequency,
                 HostFn::QueryPerformanceCounter => Action::QueryPerformanceCounter,
                 HostFn::VirtualAlloc => Action::VirtualAlloc,
@@ -308,9 +388,18 @@ impl ThunkTable {
                 HostFn::GetStartupInfoW => Action::GetStartupInfoW,
                 HostFn::MultiByteToWideChar => Action::MultiByteToWideChar,
                 HostFn::WideCharToMultiByte => Action::WideCharToMultiByte,
+                HostFn::CreateFileW => Action::CreateFileW,
+                HostFn::ReadFile => Action::ReadFile,
+                HostFn::CloseHandle => Action::CloseHandle,
+                HostFn::GetFileAttributesW => Action::GetFileAttributesW,
+                HostFn::GetModuleFileNameW => Action::GetModuleFileNameW,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
+                HostFn::ShowWindow => Action::ShowWindow,
+                HostFn::GetMessageW => Action::GetMessageW,
+                HostFn::DispatchMessageW => Action::DispatchMessageW,
+                HostFn::DefWindowProcW => Action::DefWindowProcW,
                 HostFn::SteamAPIInit => Action::SteamAPIInit,
                 HostFn::SteamAPIRestartAppIfNecessary => Action::SteamAPIRestartAppIfNecessary,
                 HostFn::Unimplemented => Action::Log(unimplemented_line(&slot.dll, &slot.symbol)),
@@ -324,6 +413,7 @@ impl ThunkTable {
             }
             Action::GetLastError => teb::get_last_error() as u64,
             Action::GetTickCount64 => clock::get_tick_count64(),
+            Action::GetTickCount => clock::get_tick_count() as u64,
             Action::QueryPerformanceFrequency => query_performance(args, mem_base, mem, true),
             Action::QueryPerformanceCounter => query_performance(args, mem_base, mem, false),
             Action::VirtualAlloc => self.virtual_alloc(args),
@@ -376,9 +466,18 @@ impl ThunkTable {
             Action::GetStartupInfoW => startup_info(mem_base, mem, args.rcx),
             Action::MultiByteToWideChar => convert_narrow(args, mem_base, mem, true),
             Action::WideCharToMultiByte => convert_narrow(args, mem_base, mem, false),
+            Action::CreateFileW => self.create_file(args, mem_base, mem),
+            Action::ReadFile => self.read_file(args, mem_base, mem),
+            Action::CloseHandle => self.close_handle(args.rcx),
+            Action::GetFileAttributesW => self.file_attributes(args, mem_base, mem),
+            Action::GetModuleFileNameW => module_file_name(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
+            Action::ShowWindow => self.show_window(args),
+            Action::GetMessageW => get_message(mem_base, mem, args.rcx),
+            Action::DispatchMessageW => dispatch_message(mem_base, mem, args.rcx),
+            Action::DefWindowProcW => 0,
             Action::SteamAPIInit => {
                 self.steam.api_init();
                 1
@@ -399,7 +498,7 @@ impl ThunkTable {
     /// C definition of `host_import`, matching this table.
     /// The caller includes `<time.h>` so the timing calls can use `clock_gettime`.
     pub fn emit_host_import(&self) -> String {
-        let mut out = emit_host_support();
+        let mut out = emit_host_support(self.file_root.as_deref());
         out.push_str(
             "static void host_import(Guest* g, uint32_t iat_rva) {\n  static uint32_t host_last_error;\n  switch (iat_rva) {\n",
         );
@@ -415,6 +514,11 @@ impl ThunkTable {
                 HostFn::GetTickCount64 => {
                     out.push_str(
                         "      struct timespec ts;\n      if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) { g->gpr[0] = 0; break; }\n      g->gpr[0] = (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;\n",
+                    );
+                }
+                HostFn::GetTickCount => {
+                    out.push_str(
+                        "      struct timespec ts;\n      if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) { g->gpr[0] = 0; break; }\n      g->gpr[0] = ((uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull) & 0xffffffffull;\n",
                     );
                 }
                 HostFn::QueryPerformanceFrequency => {
@@ -486,15 +590,40 @@ impl ThunkTable {
                 )),
                 HostFn::MultiByteToWideChar => out.push_str(&convert_case(true)),
                 HostFn::WideCharToMultiByte => out.push_str(&convert_case(false)),
+                HostFn::CreateFileW => out.push_str(&format!(
+                    "      uint64_t disp = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &disp)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = ~0ull; break; }}\n      g->gpr[0] = host_create_file(g, g->gpr[2], g->gpr[1], disp);\n      if (g->gpr[0] == ~0ull) host_last_error = host_io_error;\n"
+                )),
+                HostFn::ReadFile => out.push_str(&format!(
+                    "      uint64_t overlapped = 1;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &overlapped) || overlapped != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = host_read_file(g, g->gpr[1], g->gpr[2], g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n"
+                )),
+                HostFn::CloseHandle => out.push_str(
+                    "      g->gpr[0] = host_close_handle(g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetFileAttributesW => out.push_str(
+                    "      g->gpr[0] = host_file_attributes(g, g->gpr[1]);\n      if (g->gpr[0] == 0xffffffffull) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetModuleFileNameW => out.push_str(
+                    "      g->gpr[0] = host_module_file_name(g, g->gpr[1], g->gpr[2], (uint32_t)g->gpr[8]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
                 )),
                 HostFn::CreateWindowExW => out.push_str(&format!(
-                    "      if (!host_class_ready) {{ host_last_error = {ERROR_CANNOT_FIND_WND_CLASS}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != {CLASS_ATOM}ull && g->gpr[2] <= 0xffffull) {{ host_last_error = {ERROR_CANNOT_FIND_WND_CLASS}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = {HWND_GUEST}ull;\n"
+                    "      if (!host_class_ready) {{ host_last_error = {ERROR_CANNOT_FIND_WND_CLASS}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != {CLASS_ATOM}ull && g->gpr[2] <= 0xffffull) {{ host_last_error = {ERROR_CANNOT_FIND_WND_CLASS}; g->gpr[0] = 0; break; }}\n      host_window_visible = 1;\n      g->gpr[0] = {HWND_GUEST}ull;\n"
                 )),
                 HostFn::PeekMessageW => out.push_str(&format!(
                     "      if (!host_zero(g, g->gpr[1], 48)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = 0;\n"
                 )),
+                HostFn::ShowWindow => out.push_str(&format!(
+                    "      if (!host_class_ready || g->gpr[1] != {HWND_GUEST}ull) {{ host_last_error = {ERROR_INVALID_WINDOW_HANDLE}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)host_window_visible;\n      host_window_visible = g->gpr[2] != 0;\n"
+                )),
+                HostFn::GetMessageW => out.push_str(&format!(
+                    "      if (!host_zero(g, g->gpr[1], 48)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = ~0ull; break; }}\n      g->gpr[0] = 0;\n"
+                )),
+                HostFn::DispatchMessageW => out.push_str(&format!(
+                    "      uint64_t msg_off;\n      if (!host_range(g, g->gpr[1], 48, &msg_off)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = 0;\n"
+                )),
+                HostFn::DefWindowProcW => out.push_str("      g->gpr[0] = 0;\n"),
                 HostFn::SteamAPIInit => out.push_str("      g->gpr[0] = 1;\n"),
                 HostFn::SteamAPIRestartAppIfNecessary => out.push_str("      g->gpr[0] = 0;\n"),
                 HostFn::GetModuleHandleA => out.push_str(&module_case(false, true)),
@@ -665,11 +794,126 @@ impl ThunkTable {
         let width = stack_u32(mem_base, mem, args.rsp, 0x30).filter(|n| *n > 0).unwrap_or(960);
         let height = stack_u32(mem_base, mem, args.rsp, 0x38).filter(|n| *n > 0).unwrap_or(540);
         match window::open_window(&title, width, height, 0) {
-            Ok(()) => HWND_GUEST,
+            Ok(()) => {
+                self.window_visible = true;
+                HWND_GUEST
+            }
             Err(err) => {
                 eprintln!("{err}");
                 teb::set_last_error(ERROR_INVALID_PARAMETER);
                 0
+            }
+        }
+    }
+
+    fn show_window(&mut self, args: GuestArgs) -> u64 {
+        if !self.class_ready || args.rcx != HWND_GUEST {
+            teb::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+            return 0;
+        }
+        let previous = u64::from(self.window_visible);
+        self.window_visible = args.rdx != 0;
+        previous
+    }
+
+    fn create_file(&mut self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
+        if (args.rdx & GENERIC_READ) == 0 {
+            teb::set_last_error(ERROR_ACCESS_DENIED);
+            return INVALID_HANDLE;
+        }
+        let Some(disposition) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return INVALID_HANDLE;
+        };
+        if disposition != OPEN_EXISTING {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return INVALID_HANDLE;
+        }
+        if self.open_file.is_some() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return INVALID_HANDLE;
+        }
+        let Some(root) = self.file_root.clone() else {
+            teb::set_last_error(ERROR_PATH_NOT_FOUND);
+            return INVALID_HANDLE;
+        };
+        let Some(path) = read_wstr(mem_base, mem, args.rcx) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return INVALID_HANDLE;
+        };
+        match crate::files::read_under(&root, &path) {
+            Ok(mut bytes) => {
+                bytes.truncate(FILE_READ_CAP);
+                self.open_file = Some(OpenFile { bytes, pos: 0 });
+                FILE_HANDLE
+            }
+            Err(err) => {
+                teb::set_last_error(io_error(&err));
+                INVALID_HANDLE
+            }
+        }
+    }
+
+    fn read_file(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if self.open_file.is_none() || args.rcx != FILE_HANDLE {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let Some(overlapped) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if overlapped != 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let n = {
+            let file = self.open_file.as_mut().expect("open file");
+            let remain = file.bytes.len().saturating_sub(file.pos);
+            let n = (args.r8 as usize).min(remain);
+            if n > 0 {
+                let Some(off) = guest_off(mem_base, mem.len(), args.rdx, n as u64) else {
+                    teb::set_last_error(ERROR_INVALID_PARAMETER);
+                    return 0;
+                };
+                mem[off..off + n].copy_from_slice(&file.bytes[file.pos..file.pos + n]);
+                file.pos += n;
+            }
+            n
+        };
+        if write_u32(mem_base, mem, args.r9, n as u32).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        1
+    }
+
+    fn close_handle(&mut self, handle: u64) -> u64 {
+        if handle == FILE_HANDLE && self.open_file.take().is_some() {
+            return 1;
+        }
+        teb::set_last_error(ERROR_INVALID_HANDLE);
+        0
+    }
+
+    fn file_attributes(&self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
+        let Some(root) = self.file_root.as_deref() else {
+            teb::set_last_error(ERROR_PATH_NOT_FOUND);
+            return INVALID_FILE_ATTRIBUTES;
+        };
+        let Some(path) = read_wstr(mem_base, mem, args.rcx) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return INVALID_FILE_ATTRIBUTES;
+        };
+        match crate::files::attributes_under(root, &path) {
+            Ok(attr) => attr as u64,
+            Err(err) => {
+                teb::set_last_error(if err.kind() == io::ErrorKind::NotFound {
+                    ERROR_FILE_NOT_FOUND
+                } else {
+                    io_error(&err)
+                });
+                INVALID_FILE_ATTRIBUTES
             }
         }
     }
@@ -699,6 +943,7 @@ enum Action {
     SetLastError,
     GetLastError,
     GetTickCount64,
+    GetTickCount,
     QueryPerformanceFrequency,
     QueryPerformanceCounter,
     VirtualAlloc,
@@ -722,9 +967,18 @@ enum Action {
     GetStartupInfoW,
     MultiByteToWideChar,
     WideCharToMultiByte,
+    CreateFileW,
+    ReadFile,
+    CloseHandle,
+    GetFileAttributesW,
+    GetModuleFileNameW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
+    ShowWindow,
+    GetMessageW,
+    DispatchMessageW,
+    DefWindowProcW,
     SteamAPIInit,
     SteamAPIRestartAppIfNecessary,
     Log(String),
@@ -773,7 +1027,7 @@ fn module_case(wide: bool, null_is_exe: bool) -> String {
     out
 }
 
-fn emit_host_support() -> String {
+fn emit_host_support(file_root: Option<&Path>) -> String {
     let mut out = String::new();
     out.push_str(
         r#"static int host_range(Guest* g, uint64_t va, uint64_t n, uint64_t* off) {
@@ -832,9 +1086,18 @@ static int host_stem_is_w(Guest* g, uint64_t va, const char* stem) {
 "#,
     );
     out.push_str(&format!(
-        "struct HostVm {{ uint64_t base; uint64_t reserve; uint32_t prot; int live; }};\nstatic HostVm host_vm[32];\nstatic int host_vm_n;\nstatic uint64_t host_vm_next = {}ull;\nstatic uint64_t host_tls_value[64];\nstatic unsigned char host_tls_used[64];\nstatic int host_class_ready;\n",
+        "struct HostVm {{ uint64_t base; uint64_t reserve; uint32_t prot; int live; }};\nstatic HostVm host_vm[32];\nstatic int host_vm_n;\nstatic uint64_t host_vm_next = {}ull;\nstatic uint64_t host_tls_value[64];\nstatic unsigned char host_tls_used[64];\nstatic int host_class_ready;\nstatic int host_window_visible;\nstatic uint32_t host_io_error;\nstatic int host_file_open;\nstatic int host_file_len;\nstatic int host_file_pos;\nstatic unsigned char host_file_bytes[4096];\n",
         memory::VM_BASE
     ));
+    match file_root {
+        Some(path) => {
+            let escaped = c_escape(&path.to_string_lossy());
+            out.push_str(&format!(
+                "static const char host_file_root_text[] = \"{escaped}\";\nstatic int host_file_root_set = 1;\nstatic const char* host_file_root = host_file_root_text;\n"
+            ));
+        }
+        None => out.push_str("static int host_file_root_set;\nstatic const char* host_file_root;\n"),
+    }
     out.push_str(&format!(
         "static uint64_t host_virtual_alloc(uint64_t size, uint64_t alloc_type, uint32_t prot) {{\n  const uint64_t page = {}ull;\n  const uint64_t gran = {}ull;\n  const uint64_t mask = {}ull;\n  if (size == 0 || (alloc_type & mask) == 0 || host_vm_n >= 32) return 0;\n  uint64_t requested = (size + page - 1ull) & ~(page - 1ull);\n  uint64_t reserve = (requested + gran - 1ull) & ~(gran - 1ull);\n  if (reserve < requested) return 0;\n  uint64_t base = host_vm_next;\n  if (base + reserve < base) return 0;\n  host_vm[host_vm_n].base = base;\n  host_vm[host_vm_n].reserve = reserve;\n  host_vm[host_vm_n].prot = prot;\n  host_vm[host_vm_n].live = 1;\n  host_vm_n++;\n  host_vm_next = base + reserve;\n  return base;\n}}\n",
         memory::GUEST_PAGE,
@@ -1015,10 +1278,111 @@ static int host_register_class(Guest* g, uint64_t va) {{
   host_class_ready = 1;
   return 1;
 }}
+static int host_simple_name(Guest* g, uint64_t va, char* buf, int cap) {{
+  if (va == 0 || cap < 2) return 0;
+  int n = 0;
+  while (n + 1 < cap) {{
+    uint64_t off;
+    if (!host_range(g, va + (uint64_t)n * 2ull, 2, &off)) return 0;
+    unsigned char lo = g->mem[off];
+    unsigned char hi = g->mem[off + 1];
+    if (lo == 0 && hi == 0) {{
+      buf[n] = 0;
+      if (n == 0 || strchr(buf, '/') || strchr(buf, '\\') || strstr(buf, "..")) return 0;
+      return 1;
+    }}
+    if (hi != 0 || lo < 0x20 || lo >= 0x80) return 0;
+    buf[n++] = (char)lo;
+  }}
+  return 0;
+}}
+static int host_join_root(char* full, int cap, const char* name) {{
+  if (!host_file_root_set || host_file_root == 0) return 0;
+  int wrote = snprintf(full, (size_t)cap, "%s/%s", host_file_root, name);
+  return wrote > 0 && wrote < cap;
+}}
+static uint64_t host_create_file(Guest* g, uint64_t access, uint64_t path, uint64_t disposition) {{
+  host_io_error = 0;
+  if ((access & {generic_read}ull) == 0) {{ host_io_error = {denied}; return ~0ull; }}
+  if (disposition != {open_existing}ull) {{ host_io_error = {bad}; return ~0ull; }}
+  if (!host_file_root_set) {{ host_io_error = {missing_path}; return ~0ull; }}
+  if (host_file_open) {{ host_io_error = {bad}; return ~0ull; }}
+  char name[260];
+  char full[1024];
+  if (!host_simple_name(g, path, name, 260) || !host_join_root(full, 1024, name)) {{ host_io_error = {bad}; return ~0ull; }}
+  FILE* f = fopen(full, "rb");
+  if (!f) {{ host_io_error = {not_found}; return ~0ull; }}
+  size_t n = fread(host_file_bytes, 1, 4096, f);
+  fclose(f);
+  host_file_len = (int)n;
+  host_file_pos = 0;
+  host_file_open = 1;
+  return {file_handle}ull;
+}}
+static uint64_t host_read_file(Guest* g, uint64_t handle, uint64_t dst, uint64_t want, uint64_t read_ptr) {{
+  host_io_error = 0;
+  if (!host_file_open || handle != {file_handle}ull) {{ host_io_error = {bad_handle}; return 0; }}
+  uint64_t remain = host_file_len > host_file_pos ? (uint64_t)(host_file_len - host_file_pos) : 0;
+  uint64_t n = want < remain ? want : remain;
+  if (n > 0) {{
+    uint64_t off;
+    if (!host_range(g, dst, n, &off)) {{ host_io_error = {bad}; return 0; }}
+    memcpy(g->mem + off, host_file_bytes + host_file_pos, (size_t)n);
+  }}
+  if (!host_write_u32(g, read_ptr, (uint32_t)n)) {{ host_io_error = {bad}; return 0; }}
+  host_file_pos += (int)n;
+  return 1;
+}}
+static uint64_t host_close_handle(uint64_t handle) {{
+  host_io_error = 0;
+  if (host_file_open && handle == {file_handle}ull) {{
+    host_file_open = 0;
+    host_file_len = 0;
+    host_file_pos = 0;
+    return 1;
+  }}
+  host_io_error = {bad_handle};
+  return 0;
+}}
+static uint64_t host_file_attributes(Guest* g, uint64_t path) {{
+  host_io_error = 0;
+  if (!host_file_root_set) {{ host_io_error = {missing_path}; return 0xffffffffull; }}
+  char name[260];
+  char full[1024];
+  if (!host_simple_name(g, path, name, 260) || !host_join_root(full, 1024, name)) {{ host_io_error = {bad}; return 0xffffffffull; }}
+  FILE* f = fopen(full, "rb");
+  if (!f) {{ host_io_error = {not_found}; return 0xffffffffull; }}
+  fclose(f);
+  return 0x20ull;
+}}
+static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, uint32_t nsize) {{
+  host_io_error = 0;
+  if (module != 0 && module != g->mem_base) {{ host_io_error = {mod_missing}; return 0; }}
+  const char* text = "{module_name}";
+  uint32_t need = 10;
+  uint32_t chars = nsize < need ? nsize : need;
+  for (uint32_t i = 0; i < chars; i++) {{
+    uint16_t unit = (i + 1u == need) ? 0 : (uint16_t)(unsigned char)text[i];
+    if (!host_write_u16(g, buf + (uint64_t)i * 2ull, unit)) {{ host_io_error = {bad}; return 0; }}
+  }}
+  if (nsize < need) {{ host_io_error = {short_buf}; return nsize; }}
+  return 9;
+}}
 "#,
         heap_base = HEAP_BASE,
         heap_handle = HEAP_HANDLE,
         mem_release = MEM_RELEASE,
+        generic_read = GENERIC_READ,
+        open_existing = OPEN_EXISTING,
+        denied = ERROR_ACCESS_DENIED,
+        bad = ERROR_INVALID_PARAMETER,
+        missing_path = ERROR_PATH_NOT_FOUND,
+        not_found = ERROR_FILE_NOT_FOUND,
+        file_handle = FILE_HANDLE,
+        bad_handle = ERROR_INVALID_HANDLE,
+        mod_missing = ERROR_MOD_NOT_FOUND,
+        short_buf = ERROR_INSUFFICIENT_BUFFER,
+        module_name = CMDLINE_TEXT,
     ));
     out
 }
@@ -1039,6 +1403,7 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "SetLastError") => HostFn::SetLastError,
         ("kernel32" | "kernelbase", "GetLastError") => HostFn::GetLastError,
         ("kernel32" | "kernelbase", "GetTickCount64") => HostFn::GetTickCount64,
+        ("kernel32" | "kernelbase", "GetTickCount") => HostFn::GetTickCount,
         ("kernel32" | "kernelbase", "QueryPerformanceFrequency") => HostFn::QueryPerformanceFrequency,
         ("kernel32" | "kernelbase", "QueryPerformanceCounter") => HostFn::QueryPerformanceCounter,
         ("kernel32" | "kernelbase", "VirtualAlloc") => HostFn::VirtualAlloc,
@@ -1065,9 +1430,18 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "GetStartupInfoW") => HostFn::GetStartupInfoW,
         ("kernel32" | "kernelbase", "MultiByteToWideChar") => HostFn::MultiByteToWideChar,
         ("kernel32" | "kernelbase", "WideCharToMultiByte") => HostFn::WideCharToMultiByte,
+        ("kernel32" | "kernelbase", "CreateFileW") => HostFn::CreateFileW,
+        ("kernel32" | "kernelbase", "ReadFile") => HostFn::ReadFile,
+        ("kernel32" | "kernelbase", "CloseHandle") => HostFn::CloseHandle,
+        ("kernel32" | "kernelbase", "GetFileAttributesW") => HostFn::GetFileAttributesW,
+        ("kernel32" | "kernelbase", "GetModuleFileNameW") => HostFn::GetModuleFileNameW,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
+        ("user32", "ShowWindow") => HostFn::ShowWindow,
+        ("user32", "GetMessageW") => HostFn::GetMessageW,
+        ("user32", "DispatchMessageW") => HostFn::DispatchMessageW,
+        ("user32", "DefWindowProcW") => HostFn::DefWindowProcW,
         ("steam_api64", "SteamAPI_Init") => HostFn::SteamAPIInit,
         ("steam_api64", "SteamAPI_RestartAppIfNecessary") => HostFn::SteamAPIRestartAppIfNecessary,
         _ => HostFn::Unimplemented,
@@ -1376,6 +1750,54 @@ fn peek_message(mem_base: u64, mem: &mut [u8], va: u64) -> u64 {
         return 0;
     }
     0
+}
+
+fn get_message(mem_base: u64, mem: &mut [u8], va: u64) -> u64 {
+    if !zero_guest(mem_base, mem, va, 48) {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return u64::MAX;
+    }
+    0
+}
+
+fn dispatch_message(mem_base: u64, mem: &[u8], va: u64) -> u64 {
+    if guest_off(mem_base, mem.len(), va, 48).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    0
+}
+
+fn module_file_name(args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+    if args.rcx != 0 && args.rcx != mem_base {
+        teb::set_last_error(ERROR_MOD_NOT_FOUND);
+        return 0;
+    }
+    let wide = utf16_z(CMDLINE_TEXT);
+    let units = wide.len() / 2;
+    let nsize = args.r8 as usize;
+    let chars = nsize.min(units);
+    if chars > 0 {
+        let bytes = chars * 2;
+        let Some(off) = guest_off(mem_base, mem.len(), args.rdx, bytes as u64) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        mem[off..off + bytes].copy_from_slice(&wide[..bytes]);
+    }
+    if nsize < units {
+        teb::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return nsize as u64;
+    }
+    (units - 1) as u64
+}
+
+fn io_error(err: &io::Error) -> u32 {
+    match err.kind() {
+        io::ErrorKind::NotFound => ERROR_FILE_NOT_FOUND,
+        io::ErrorKind::PermissionDenied => ERROR_ACCESS_DENIED,
+        _ => ERROR_INVALID_PARAMETER,
+    }
 }
 
 fn utf16_z(text: &str) -> Vec<u8> {
@@ -2002,6 +2424,155 @@ fn steam_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// Synthetic program that reads `guest.txt` and asks for the module file name.
+/// This is not a game binary.
+pub fn guest_program_file() -> Vec<u8> {
+    let path = utf16_z("guest.txt");
+    let missing = utf16_z("nope.txt");
+    build_guest(
+        "KERNEL32.dll",
+        FILE_NAMES,
+        &file_code(),
+        &[(FILE_PATH_RVA, path.as_slice()), (FILE_MISSING_RVA, missing.as_slice())],
+        &[],
+    )
+}
+
+fn file_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| FILE_IAT + index * 8;
+
+    a.lea(0x0D, FILE_PATH_RVA);
+    a.mov_imm32(false, 2, GENERIC_READ as u32);
+    a.bytes(&[0x45, 0x33, 0xC0, 0x45, 0x33, 0xC9]);
+    a.mov_imm32(false, 0, OPEN_EXISTING as u32);
+    a.store_rsp_rax(0x20);
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x28);
+    a.store_rsp_rax(0x30);
+    a.call_iat(slot(0));
+    a.cmp_rax_u64(FILE_HANDLE, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.lea(0x15, FILE_BUF_RVA);
+    a.mov_imm32(true, 0, 8);
+    a.lea_rex(0x4C, 0x0D, FILE_READ_RVA);
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x20);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(FILE_READ_RVA);
+    a.bytes(&[0x83, 0xF8, 0x02]);
+    fail.push(a.jcc32(5));
+    a.movzx_eax_byte_rip(FILE_BUF_RVA);
+    a.bytes(&[0x83, 0xF8, b'H']);
+    fail.push(a.jcc32(5));
+    a.movzx_eax_byte_rip(FILE_BUF_RVA + 1);
+    a.bytes(&[0x83, 0xF8, b'i']);
+    fail.push(a.jcc32(5));
+
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.lea(0x0D, FILE_PATH_RVA);
+    a.call_iat(slot(3));
+    a.bytes(&[0x83, 0xF8, 0x20]);
+    fail.push(a.jcc32(5));
+    a.lea(0x0D, FILE_MISSING_RVA);
+    a.call_iat(slot(3));
+    a.bytes(&[0x83, 0xF8, 0xFF]);
+    fail.push(a.jcc32(5));
+
+    a.bytes(&[0x33, 0xC9]);
+    a.lea(0x15, FILE_NAME_RVA);
+    a.mov_imm32(true, 0, 64);
+    a.call_iat(slot(4));
+    a.cmp_rax_i8(9, &mut fail);
+    a.movzx_eax_word_rip(FILE_NAME_RVA);
+    a.bytes(&[0x83, 0xF8, b'g']);
+    fail.push(a.jcc32(5));
+    a.ret_42(fail)
+}
+
+/// Synthetic program that calls `GetTickCount` twice. This is not a game binary.
+pub fn guest_program_tick() -> Vec<u8> {
+    build_guest("KERNEL32.dll", TICK_NAMES, &tick_code(), &[], &[])
+}
+
+fn tick_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    a.call_iat(TICK_IAT);
+    a.bytes(&[0x89, 0xC3]);
+    a.call_iat(TICK_IAT);
+    a.bytes(&[0x39, 0xD8]);
+    fail.push(a.jcc32(2));
+    a.ret_42(fail)
+}
+
+/// Synthetic program that creates a window and walks an empty message queue.
+/// This is not a game binary. The Rust thunk opens the AppKit window.
+pub fn guest_program_message() -> Vec<u8> {
+    let name = utf16_z("ErWindow");
+    let mut wnd = [0u8; WNDCLASSEX_CB as usize];
+    wnd[0..4].copy_from_slice(&WNDCLASSEX_CB.to_le_bytes());
+    let name_va = GUEST_IMAGE_BASE + CLASS_NAME_RVA as u64;
+    wnd[64..72].copy_from_slice(&name_va.to_le_bytes());
+    build_guest(
+        "USER32.dll",
+        MSG_NAMES,
+        &message_code(),
+        &[(CLASS_NAME_RVA, name.as_slice())],
+        &[(WNDCLASS_RVA, &wnd)],
+    )
+}
+
+fn message_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| MSG_IAT + index * 8;
+
+    a.lea(0x0D, WNDCLASS_RVA);
+    a.call_iat(slot(0));
+    a.bytes(&[0x48, 0x81, 0xF8]);
+    a.bytes(&(CLASS_ATOM as u32).to_le_bytes());
+    fail.push(a.jcc32(5));
+
+    a.bytes(&[0x33, 0xC9]);
+    a.mov_imm32(false, 2, CLASS_ATOM as u32);
+    a.lea_rex(0x4C, 0x05, CLASS_NAME_RVA);
+    a.mov_imm32(true, 1, 0x00CF_0000);
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x20);
+    a.store_rsp_rax(0x28);
+    a.mov_imm32(false, 0, 960);
+    a.store_rsp_rax(0x30);
+    a.mov_imm32(false, 0, 540);
+    a.store_rsp_rax(0x38);
+    a.call_iat(slot(1));
+    a.cmp_rax_u64(HWND_GUEST, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.mov_imm32(false, 2, 1);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.lea(0x0D, MSG_RVA);
+    a.call_iat(slot(3));
+    a.fail_if_rax_nonzero(&mut fail);
+    a.lea(0x0D, MSG_RVA);
+    a.call_iat(slot(4));
+    a.fail_if_rax_nonzero(&mut fail);
+    a.bytes(&[0x33, 0xC9]);
+    a.call_iat(slot(5));
+    a.fail_if_rax_nonzero(&mut fail);
+    a.ret_42(fail)
+}
+
 fn hint_span(name: &str) -> u32 {
     let n = 2 + name.len() + 1;
     (n + (n & 1)) as u32
@@ -2594,6 +3165,187 @@ mod tests {
         let restart = GuestArgs { rcx: 1_245_620, ..GuestArgs::default() };
         assert_eq!(table.invoke(STEAM_IAT + 8, restart, GUEST_IMAGE_BASE, &mut mem), 0);
         assert!(table.steam.is_inited());
+        assert!(table.log().is_empty());
+    }
+
+    fn put_wstr(mem: &mut [u8], rva: usize, text: &str) {
+        let bytes = utf16_z(text);
+        mem[rva..rva + bytes.len()].copy_from_slice(&bytes);
+    }
+
+    #[test]
+    fn file_thunks_read_under_the_root_and_name_the_module() {
+        let _reset = ResetLastError;
+        let file = guest_program_file();
+        assert_eq!(file.len(), 0x1000);
+        assert!(file_code().len() <= 0x400, "code {}", file_code().len());
+        assert_eq!(import_names(&file), FILE_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, FILE_IAT);
+
+        let root = std::env::temp_dir().join(format!("er-runtime-file-thunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Game")).unwrap();
+        std::fs::create_dir_all(root.join("Folder")).unwrap();
+        std::fs::write(root.join("guest.txt"), b"Hi").unwrap();
+        std::fs::write(root.join("Game").join("Save.DAT"), b"slot").unwrap();
+
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let rsp = base + 0x3E00;
+        mem[0x3E20..0x3E28].copy_from_slice(&OPEN_EXISTING.to_le_bytes());
+        let path = base + FILE_PATH_RVA as u64;
+        let open = GuestArgs { rcx: path, rdx: GENERIC_READ, rsp, ..GuestArgs::default() };
+        assert_eq!(table.invoke(FILE_IAT, open, base, &mut mem), INVALID_HANDLE);
+        assert_eq!(teb::get_last_error(), ERROR_PATH_NOT_FOUND);
+
+        table.set_file_root(&root);
+        let denied = GuestArgs { rcx: path, rdx: 0, rsp, ..GuestArgs::default() };
+        assert_eq!(table.invoke(FILE_IAT, denied, base, &mut mem), INVALID_HANDLE);
+        assert_eq!(teb::get_last_error(), ERROR_ACCESS_DENIED);
+        mem[0x3E20..0x3E28].copy_from_slice(&1u64.to_le_bytes());
+        assert_eq!(table.invoke(FILE_IAT, open, base, &mut mem), INVALID_HANDLE);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        mem[0x3E20..0x3E28].copy_from_slice(&OPEN_EXISTING.to_le_bytes());
+        assert_eq!(table.invoke(FILE_IAT, open, base, &mut mem), FILE_HANDLE);
+        assert_eq!(table.invoke(FILE_IAT, open, base, &mut mem), INVALID_HANDLE);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        mem[0x3E20..0x3E28].copy_from_slice(&1u64.to_le_bytes());
+        let read = GuestArgs {
+            rcx: FILE_HANDLE,
+            rdx: base + FILE_BUF_RVA as u64,
+            r8: 8,
+            r9: base + FILE_READ_RVA as u64,
+            rsp,
+        };
+        assert_eq!(table.invoke(FILE_IAT + 8, read, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        mem[0x3E20..0x3E28].fill(0);
+        assert_eq!(table.invoke(FILE_IAT + 8, read, base, &mut mem), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x3020..0x3024].try_into().unwrap()), 2);
+        assert_eq!(&mem[0x3000..0x3002], b"Hi");
+        assert_eq!(table.invoke(FILE_IAT + 8, read, base, &mut mem), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x3020..0x3024].try_into().unwrap()), 0);
+        assert_eq!(table.invoke(FILE_IAT + 16, GuestArgs { rcx: FILE_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.invoke(FILE_IAT + 16, GuestArgs { rcx: FILE_HANDLE, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.invoke(FILE_IAT + 8, read, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+
+        assert_eq!(table.invoke(FILE_IAT + 24, GuestArgs { rcx: path, ..GuestArgs::default() }, base, &mut mem), 0x20);
+        let missing = base + FILE_MISSING_RVA as u64;
+        assert_eq!(
+            table.invoke(FILE_IAT + 24, GuestArgs { rcx: missing, ..GuestArgs::default() }, base, &mut mem),
+            INVALID_FILE_ATTRIBUTES
+        );
+        assert_eq!(teb::get_last_error(), ERROR_FILE_NOT_FOUND);
+        put_wstr(&mut mem, 0x2500, "Folder");
+        assert_eq!(
+            table.invoke(FILE_IAT + 24, GuestArgs { rcx: base + 0x2500, ..GuestArgs::default() }, base, &mut mem),
+            0x10
+        );
+        put_wstr(&mut mem, 0x2500, r"game\save.dat");
+        mem[0x3E20..0x3E28].copy_from_slice(&OPEN_EXISTING.to_le_bytes());
+        let nested = GuestArgs { rcx: base + 0x2500, rdx: GENERIC_READ, rsp, ..GuestArgs::default() };
+        assert_eq!(table.invoke(FILE_IAT, nested, base, &mut mem), FILE_HANDLE);
+        mem[0x3E20..0x3E28].fill(0);
+        let nested_read = GuestArgs { rdx: base + 0x3060, r8: 4, r9: base + FILE_READ_RVA as u64, ..read };
+        assert_eq!(table.invoke(FILE_IAT + 8, nested_read, base, &mut mem), 1);
+        assert_eq!(&mem[0x3060..0x3064], b"slot");
+        assert_eq!(table.invoke(FILE_IAT + 16, GuestArgs { rcx: FILE_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+
+        teb::set_last_error(7);
+        let name = GuestArgs { rcx: 0, rdx: base + FILE_NAME_RVA as u64, r8: 64, ..GuestArgs::default() };
+        assert_eq!(table.invoke(FILE_IAT + 32, name, base, &mut mem), 9);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u16::from_le_bytes(mem[0x3040..0x3042].try_into().unwrap()), u16::from(b'g'));
+        let short = GuestArgs { rcx: base, rdx: base + 0x3100, r8: 4, ..GuestArgs::default() };
+        assert_eq!(table.invoke(FILE_IAT + 32, short, base, &mut mem), 4);
+        assert_eq!(teb::get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!(&mem[0x3100..0x3108], &[b'g', 0, b'u', 0, b'e', 0, b's', 0]);
+        let other = GuestArgs { rcx: 99, rdx: base + FILE_NAME_RVA as u64, r8: 64, ..GuestArgs::default() };
+        assert_eq!(table.invoke(FILE_IAT + 32, other, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_MOD_NOT_FOUND);
+        assert!(table.log().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tick_thunk_returns_the_low_32_bits() {
+        let _reset = ResetLastError;
+        let file = guest_program_tick();
+        assert_eq!(import_names(&file), TICK_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, TICK_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let mut mem = vec![0u8; 16];
+        let first = table.invoke(TICK_IAT, GuestArgs::default(), GUEST_IMAGE_BASE, &mut mem);
+        let second = table.invoke(TICK_IAT, GuestArgs::default(), GUEST_IMAGE_BASE, &mut mem);
+        assert!(second >= first);
+        assert_eq!(first >> 32, 0);
+        assert!(table.log().is_empty());
+        let c = table.emit_host_import();
+        assert!(c.contains("& 0xffffffffull"));
+        assert!(!c.contains("strcmp(buf, \"GetTickCount\")"));
+    }
+
+    #[test]
+    fn message_thunks_show_dispatch_and_default_the_window() {
+        let _reset = ResetLastError;
+        let file = guest_program_message();
+        assert!(message_code().len() <= 0x400, "code {}", message_code().len());
+        assert_eq!(import_names(&file), MSG_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, MSG_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let show = GuestArgs { rcx: HWND_GUEST, rdx: 1, ..GuestArgs::default() };
+        assert_eq!(table.invoke(MSG_IAT + 16, show, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_WINDOW_HANDLE);
+
+        let class = GuestArgs { rcx: base + WNDCLASS_RVA as u64, ..GuestArgs::default() };
+        assert_eq!(table.invoke(MSG_IAT, class, base, &mut mem), CLASS_ATOM);
+        let wrong = GuestArgs { rcx: 1, rdx: 1, ..GuestArgs::default() };
+        assert_eq!(table.invoke(MSG_IAT + 16, wrong, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_WINDOW_HANDLE);
+
+        let rsp = base + 0x3E00;
+        mem[0x3E30..0x3E38].copy_from_slice(&960u64.to_le_bytes());
+        mem[0x3E38..0x3E40].copy_from_slice(&540u64.to_le_bytes());
+        let create = GuestArgs {
+            rdx: CLASS_ATOM,
+            r8: base + CLASS_NAME_RVA as u64,
+            r9: 0x00CF_0000,
+            rsp,
+            ..GuestArgs::default()
+        };
+        assert_eq!(table.invoke(MSG_IAT + 8, create, base, &mut mem), HWND_GUEST);
+        assert_eq!(table.invoke(MSG_IAT + 16, show, base, &mut mem), 1);
+        let hide = GuestArgs { rcx: HWND_GUEST, rdx: 0, ..GuestArgs::default() };
+        assert_eq!(table.invoke(MSG_IAT + 16, hide, base, &mut mem), 1);
+        assert_eq!(table.invoke(MSG_IAT + 16, show, base, &mut mem), 0);
+
+        teb::set_last_error(7);
+        let msg = base + MSG_RVA as u64;
+        assert_eq!(table.invoke(MSG_IAT + 24, GuestArgs { rcx: msg, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(&mem[0x3080..0x3080 + 48], &[0u8; 48]);
+        assert_eq!(table.invoke(MSG_IAT + 24, GuestArgs::default(), base, &mut mem), u64::MAX);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(MSG_IAT + 32, GuestArgs { rcx: msg, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(MSG_IAT + 32, GuestArgs::default(), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(MSG_IAT + 40, GuestArgs::default(), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
         assert!(table.log().is_empty());
     }
 }

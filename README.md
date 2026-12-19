@@ -16,9 +16,10 @@ two jump-table shapes), lifts it to IR, interprets it, and emits
 C++ that clang compiles for ARM64. The runtime loads a synthetic image,
 keeps a per-thread TEB, resolves an import thunk table (last-error, timing,
 the process heap, TLS, critical sections, virtual memory, command line and
-startup info, narrow/wide conversion, a USER32 window, module lookup, and
-offline `SteamAPI_Init` / `SteamAPI_RestartAppIfNecessary`; other imports are
-logged), and `er-window` opens an AppKit window. Six small synthetic Windows
+startup info, narrow/wide conversion, a USER32 window and a short message
+loop, one read-only file, `GetTickCount`, module lookup, and offline
+`SteamAPI_Init` / `SteamAPI_RestartAppIfNecessary`; other imports are
+logged), and `er-window` opens an AppKit window. Nine small synthetic Windows
 x64 programs are recompiled and run on Apple Silicon.
 LLVM IR, D3D12-to-Metal, and playing the game are not done. The 6–12 month
 / 1–3 year timeline still holds.
@@ -165,11 +166,12 @@ cargo run -p runtime --bin er-window -- --check
 interpreter. `er-window --check` loads a synthetic PE32+ (relocations and a
 recorded TLS callback), installs a TEB, opens a window, and closes it.
 `er-window` without `--check` leaves the window up for two seconds.
-`cargo test -p runtime --test recomp` recompiles six synthetic Windows x64
+`cargo test -p runtime --test recomp` recompiles nine synthetic Windows x64
 programs to ARM64 and runs them. They check last-error, the performance
 frequency, VirtualAlloc, module lookup, the process heap, TLS, a critical
 section, VirtualProtect, startup info, the command line, narrow/wide
-conversion, a USER32 window class, and offline Steam init. These tools do
+conversion, a USER32 window class, `GetTickCount`, a read-only file, an
+empty message queue, and offline Steam init. These tools do
 not read a game file. D3D12 is not started.
 
 ## Documentation

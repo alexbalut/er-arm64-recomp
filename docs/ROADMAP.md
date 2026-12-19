@@ -82,7 +82,7 @@ Exit criteria: met for the synthetic suite (`cargo test -p lifter` and
 
 ## Phase 3 - Win32 / CRT runtime bring-up
 
-Status: started. A window can open. Synthetic programs recompile and run. Game startup is not done.
+Status: started. A window can open. Nine synthetic programs recompile and run. Game startup is not done.
 
 - [x] Image loader: map sections, apply DIR64 and HIGHLOW relocations, copy the
       TLS template, and record TLS callback addresses. Callback bytes are not executed.
@@ -96,10 +96,15 @@ Status: started. A window can open. Synthetic programs recompile and run. Game s
       GetCommandLineW, GetStartupInfoW, MultiByteToWideChar,
       WideCharToMultiByte, GetModuleHandleA/W, LoadLibraryA/W,
       GetProcAddress, RegisterClassExW, CreateWindowExW, PeekMessageW,
-      SteamAPI_Init, and SteamAPI_RestartAppIfNecessary.
+      ShowWindow, GetMessageW, DispatchMessageW, DefWindowProcW,
+      CreateFileW, ReadFile, CloseHandle, GetFileAttributesW,
+      GetModuleFileNameW, GetTickCount, SteamAPI_Init, and
+      SteamAPI_RestartAppIfNecessary.
 - [x] Core kernel32 subset: virtual memory tracked at 4 KB guest pages, 64 KB
       reserve granularity, and host-page rounding; backslash paths with
-      case-insensitive lookup; QueryPerformanceCounter and GetTickCount64.
+      case-insensitive lookup; QueryPerformanceCounter, GetTickCount64, and
+      GetTickCount; one read-only file (`CreateFileW`, `ReadFile`,
+      `CloseHandle`, `GetFileAttributesW`, `GetModuleFileNameW`).
 - [x] A guest thread with its own TEB, and an auto-reset event.
 - [x] CRT startup hook that records TLS callbacks and calls a host main.
       Exception support is a RVA-range dispatcher, not .xdata unwind or C++ exceptions.
@@ -111,11 +116,13 @@ Status: started. A window can open. Synthetic programs recompile and run. Game s
 - [x] Milestone: a small synthetic Windows x64 program recompiled and running
       on Apple Silicon.
 - [ ] Gradually more of the game's startup path, using the user's local install.
-      Game bytes stay out of the repo. Still open: file I/O (`CreateFileW`,
-      `ReadFile`, `CloseHandle`, `GetFileAttributesW`, `GetModuleFileNameW`),
-      `GetTickCount`, and more of the USER32 message loop (`DefWindowProcW`,
-      `GetMessageW`, `DispatchMessageW`, `ShowWindow`). The synthetic startup
-      thunks above are not the game image.
+      Game bytes stay out of the repo. Still open: directory enumeration
+      (`FindFirstFileW`, `FindNextFileW`, `FindClose`), file size and the
+      file pointer (`GetFileSize` or `GetFileSizeEx`, `SetFilePointer`),
+      path thunks (`GetCurrentDirectoryW`, `SetCurrentDirectoryW`,
+      `GetFullPathNameW`), and process/time (`GetCurrentProcessId`,
+      `GetCurrentThreadId`, `GetSystemTimeAsFileTime`, `Sleep`). The
+      synthetic startup thunks above are not the game image.
 
 ## Phase 4 - DX12-to-Metal and shaders
 

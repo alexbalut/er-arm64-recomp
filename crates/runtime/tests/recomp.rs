@@ -6,10 +6,11 @@ use std::process::Command;
 use lifter::ir::Ir;
 use lifter::{emit_suite, function_map, lift_image, map_flat, Case};
 use runtime::imports::{
-    guest_program, guest_program_crt, guest_program_os, guest_program_startup, guest_program_steam, guest_program_window,
-    CRT_IAT, CRT_NAMES, GUEST_ENTRY_RVA, GUEST_IAT_DOES_NOT_EXIST, GUEST_IAT_GET_LAST_ERROR, GUEST_IAT_SET_LAST_ERROR,
-    OS_FREQ_RVA, OS_IAT_GET_MODULE_HANDLE_A, OS_IAT_GET_PROC_ADDRESS, OS_IAT_LOAD_LIBRARY_A, OS_IAT_QPC, OS_IAT_QPF,
-    OS_IAT_VIRTUAL_ALLOC, STARTUP_IAT, STARTUP_NAMES, STEAM_IAT, STEAM_NAMES, WINDOW_IAT, WINDOW_NAMES, ThunkTable,
+    guest_program, guest_program_crt, guest_program_file, guest_program_message, guest_program_os, guest_program_startup,
+    guest_program_steam, guest_program_tick, guest_program_window, CRT_IAT, CRT_NAMES, FILE_IAT, FILE_NAMES, GUEST_ENTRY_RVA,
+    GUEST_IAT_DOES_NOT_EXIST, GUEST_IAT_GET_LAST_ERROR, GUEST_IAT_SET_LAST_ERROR, MSG_IAT, MSG_NAMES, OS_FREQ_RVA,
+    OS_IAT_GET_MODULE_HANDLE_A, OS_IAT_GET_PROC_ADDRESS, OS_IAT_LOAD_LIBRARY_A, OS_IAT_QPC, OS_IAT_QPF, OS_IAT_VIRTUAL_ALLOC,
+    STARTUP_IAT, STARTUP_NAMES, STEAM_IAT, STEAM_NAMES, TICK_IAT, TICK_NAMES, WINDOW_IAT, WINDOW_NAMES, ThunkTable,
 };
 
 #[test]
@@ -156,7 +157,14 @@ fn slots(base: u32, names: &[&str]) -> Vec<u32> {
 }
 
 fn recomp_returns_42(stem: &str, image: Vec<u8>, imports: &[u32]) {
-    let table = ThunkTable::from_pe(&image).expect("thunks");
+    recomp_with_root(stem, image, imports, None);
+}
+
+fn recomp_with_root(stem: &str, image: Vec<u8>, imports: &[u32], file_root: Option<&std::path::Path>) {
+    let mut table = ThunkTable::from_pe(&image).expect("thunks");
+    if let Some(root) = file_root {
+        table.set_file_root(root);
+    }
     let module = lift_image(&image).unwrap_or_else(|e| panic!("lift: {e}"));
     let unsupported: usize = module.functions.iter().map(|f| f.unsupported).sum();
     assert_eq!(unsupported, 0, "{:?}", module.functions);
@@ -236,4 +244,27 @@ fn window_guest_recompiles_and_checks_user32() {
 #[test]
 fn steam_guest_recompiles_and_checks_offline_init() {
     recomp_returns_42("steam", guest_program_steam(), &slots(STEAM_IAT, STEAM_NAMES));
+}
+
+#[test]
+fn file_guest_recompiles_and_reads_guest_txt() {
+    let root = std::env::temp_dir().join(format!("er-recomp-file-root-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("guest.txt"), b"Hi").unwrap();
+    let names = slots(FILE_IAT, FILE_NAMES);
+    let imports = [names[0], names[1], names[2], names[3], names[3], names[4]];
+    recomp_with_root("file", guest_program_file(), &imports, Some(&root));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tick_guest_recompiles_and_compares_two_counts() {
+    let imports = slots(TICK_IAT, TICK_NAMES);
+    recomp_returns_42("tick", guest_program_tick(), &[imports[0], imports[0]]);
+}
+
+#[test]
+fn message_guest_recompiles_and_checks_the_queue() {
+    recomp_returns_42("message", guest_program_message(), &slots(MSG_IAT, MSG_NAMES));
 }
