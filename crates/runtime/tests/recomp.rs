@@ -6,12 +6,15 @@ use std::process::Command;
 use lifter::ir::Ir;
 use lifter::{emit_suite, function_map, lift_image, map_flat, Case};
 use runtime::imports::{
-    guest_program, guest_program_crt, guest_program_dir, guest_program_file, guest_program_message, guest_program_os,
-    guest_program_path, guest_program_proc, guest_program_startup, guest_program_steam, guest_program_tick,
-    guest_program_window, CRT_IAT, CRT_NAMES, DIR_IAT, DIR_NAMES, FILE_IAT, FILE_NAMES, GUEST_ENTRY_RVA,
+    guest_program, guest_program_crt, guest_program_dir, guest_program_env, guest_program_event, guest_program_file,
+    guest_program_message, guest_program_os, guest_program_path, guest_program_proc, guest_program_pseudo,
+    guest_program_startup, guest_program_steam, guest_program_tick, guest_program_window, CRT_IAT, CRT_NAMES, DIR_IAT,
+    DIR_NAMES, ENV_IAT, ENV_NAMES, EVENT_IAT, EVENT_NAMES, FILE_IAT,
+    FILE_NAMES, GUEST_ENTRY_RVA,
     GUEST_IAT_DOES_NOT_EXIST, GUEST_IAT_GET_LAST_ERROR, GUEST_IAT_SET_LAST_ERROR, MSG_IAT, MSG_NAMES, OS_FREQ_RVA,
     OS_IAT_GET_MODULE_HANDLE_A, OS_IAT_GET_PROC_ADDRESS, OS_IAT_LOAD_LIBRARY_A, OS_IAT_QPC, OS_IAT_QPF, OS_IAT_VIRTUAL_ALLOC,
-    PATH_IAT, PATH_NAMES, PROC_IAT, PROC_NAMES, STARTUP_IAT, STARTUP_NAMES, STEAM_IAT, STEAM_NAMES, TICK_IAT, TICK_NAMES,
+    PATH_IAT, PATH_NAMES, PROC_IAT, PROC_NAMES, PSEUDO_IAT, PSEUDO_NAMES, STARTUP_IAT, STARTUP_NAMES, STEAM_IAT, STEAM_NAMES,
+    TICK_IAT, TICK_NAMES,
     WINDOW_IAT, WINDOW_NAMES, ThunkTable,
 };
 
@@ -300,4 +303,25 @@ fn proc_guest_recompiles_and_checks_ids() {
     let names = slots(PROC_IAT, PROC_NAMES);
     let imports = [names[0], names[0], names[1], names[1], names[2], names[2], names[3]];
     recomp_returns_42("proc", guest_program_proc(), &imports);
+}
+
+#[test]
+fn event_guest_recompiles_and_waits() {
+    let names = slots(EVENT_IAT, EVENT_NAMES);
+    let imports = [names[0], names[3], names[3], names[1], names[3], names[0], names[3], names[1], names[3], names[3], names[2], names[3]];
+    recomp_returns_42("event", guest_program_event(), &imports);
+}
+
+#[test]
+fn env_guest_recompiles_and_reads_path() {
+    let names = slots(ENV_IAT, ENV_NAMES);
+    let imports = [names[0], names[1], names[0], names[0], names[2], names[3], names[1], names[0]];
+    recomp_returns_42("env", guest_program_env(), &imports);
+}
+
+#[test]
+fn pseudo_guest_recompiles_and_checks_handles() {
+    let names = slots(PSEUDO_IAT, PSEUDO_NAMES);
+    let imports = [names[0], names[0], names[1], names[1]];
+    recomp_returns_42("pseudo", guest_program_pseudo(), &imports);
 }

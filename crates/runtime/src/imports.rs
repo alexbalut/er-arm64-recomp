@@ -4,7 +4,8 @@
 //! host code: last-error, timing, the process heap, TLS, critical sections,
 //! virtual memory, command line and startup info, narrow/wide conversion,
 //! a USER32 window and a short message loop, one read-only file, a directory
-//! walk, the process current directory, process and thread ids, module
+//! walk, the process current directory, process and thread ids, events,
+//! process environment strings, process and thread pseudo-handles, module
 //! lookup, and the offline Steam exports. Everything else is logged and
 //! returns 0. Guest bytes are not executed.
 
@@ -23,6 +24,7 @@ use crate::clock;
 use crate::memory::{self, Prot, VirtMap};
 use crate::steam::OfflineSteam;
 use crate::teb;
+use crate::threads::GuestEvent;
 use crate::window;
 
 const MEM_COMMIT: u64 = 0x1000;
@@ -40,6 +42,15 @@ const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 const ERROR_CANNOT_FIND_WND_CLASS: u32 = 1407;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
+const WAIT_OBJECT_0: u64 = 0;
+const WAIT_TIMEOUT: u64 = 0x102;
+const WAIT_FAILED: u64 = 0xFFFF_FFFF;
+const EVENT_CAP: usize = 8;
+const ENV_CAP: usize = 16;
+const ENV_NAME_MAX: usize = 63;
+const ENV_VALUE_MAX: usize = 191;
 const GENERIC_READ: u64 = 0x8000_0000;
 const OPEN_EXISTING: u64 = 3;
 const INVALID_HANDLE: u64 = u64::MAX;
@@ -250,6 +261,41 @@ pub const PATH_PART_RVA: u32 = 0x3200;
 /// `.data` `FILETIME` in [`guest_program_proc`].
 pub const PROC_TIME_RVA: u32 = 0x3000;
 
+/// IAT base of [`guest_program_event`].
+pub const EVENT_IAT: u32 = 0x2050;
+/// IAT base of [`guest_program_env`].
+pub const ENV_IAT: u32 = 0x2050;
+/// IAT base of [`guest_program_pseudo`].
+pub const PSEUDO_IAT: u32 = 0x2040;
+/// First `CreateEventW` handle. Later events add their slot index.
+pub const EVENT_HANDLE_BASE: u64 = 0x0000_0001_0000_0060;
+/// `GetCurrentProcess` pseudo-handle.
+pub const CURRENT_PROCESS: u64 = u64::MAX;
+/// `GetCurrentThread` pseudo-handle.
+pub const CURRENT_THREAD: u64 = u64::MAX - 1;
+
+/// KERNEL32 names imported by [`guest_program_event`], in call order.
+pub const EVENT_NAMES: &[&str] = &["CreateEventW", "SetEvent", "ResetEvent", "WaitForSingleObject"];
+/// KERNEL32 names imported by [`guest_program_env`], in call order.
+pub const ENV_NAMES: &[&str] = &[
+    "GetEnvironmentVariableW",
+    "SetEnvironmentVariableW",
+    "GetEnvironmentStringsW",
+    "FreeEnvironmentStringsW",
+];
+/// KERNEL32 names imported by [`guest_program_pseudo`], in call order.
+pub const PSEUDO_NAMES: &[&str] = &["GetCurrentProcess", "GetCurrentThread"];
+
+/// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
+pub const ENV_NAME_RVA: u32 = 0x2300;
+/// `.rdata` UTF-16 value `Game`.
+pub const ENV_VALUE_RVA: u32 = 0x2320;
+/// `.data` buffer filled by `GetEnvironmentVariableW`.
+pub const ENV_BUF_RVA: u32 = 0x3000;
+/// `.data` block filled by `GetEnvironmentStringsW`.
+pub const ENV_BLOCK_RVA: u32 = 0x3300;
+const ENV_BLOCK_CAP: u64 = 0x100;
+
 /// `.data` critical section in [`guest_program_crt`].
 pub const CRT_CRIT_RVA: u32 = 0x3000;
 /// `.data` dword that receives the old page protection.
@@ -336,6 +382,16 @@ enum HostFn {
     GetCurrentThreadId,
     GetSystemTimeAsFileTime,
     Sleep,
+    CreateEventW,
+    SetEvent,
+    ResetEvent,
+    WaitForSingleObject,
+    GetEnvironmentVariableW,
+    SetEnvironmentVariableW,
+    GetEnvironmentStringsW,
+    FreeEnvironmentStringsW,
+    GetCurrentProcess,
+    GetCurrentThread,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -375,6 +431,16 @@ struct FindCursor {
     pos: usize,
 }
 
+struct HostEvent {
+    event: GuestEvent,
+    name: Option<String>,
+}
+
+struct EnvVar {
+    name: String,
+    value: String,
+}
+
 /// One thunk per IAT slot, plus a log of imports this runtime does not implement.
 #[derive(Default)]
 pub struct ThunkTable {
@@ -389,6 +455,9 @@ pub struct ThunkTable {
     open_file: Option<OpenFile>,
     find: Option<FindCursor>,
     cwd: String,
+    events: Vec<HostEvent>,
+    env: Vec<EnvVar>,
+    env_live: bool,
 }
 
 impl ThunkTable {
@@ -422,6 +491,9 @@ impl ThunkTable {
             open_file: None,
             find: None,
             cwd: String::new(),
+            events: Vec::new(),
+            env: Vec::new(),
+            env_live: false,
         })
     }
 
@@ -487,6 +559,16 @@ impl ThunkTable {
                 HostFn::GetCurrentThreadId => Action::GetCurrentThreadId,
                 HostFn::GetSystemTimeAsFileTime => Action::GetSystemTimeAsFileTime,
                 HostFn::Sleep => Action::Sleep,
+                HostFn::CreateEventW => Action::CreateEventW,
+                HostFn::SetEvent => Action::SetEvent,
+                HostFn::ResetEvent => Action::ResetEvent,
+                HostFn::WaitForSingleObject => Action::WaitForSingleObject,
+                HostFn::GetEnvironmentVariableW => Action::GetEnvironmentVariableW,
+                HostFn::SetEnvironmentVariableW => Action::SetEnvironmentVariableW,
+                HostFn::GetEnvironmentStringsW => Action::GetEnvironmentStringsW,
+                HostFn::FreeEnvironmentStringsW => Action::FreeEnvironmentStringsW,
+                HostFn::GetCurrentProcess => Action::GetCurrentProcess,
+                HostFn::GetCurrentThread => Action::GetCurrentThread,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -580,6 +662,16 @@ impl ThunkTable {
                 clock::sleep_ms(args.rcx as u32);
                 0
             }
+            Action::CreateEventW => self.create_event(args, mem_base, mem),
+            Action::SetEvent => self.set_event(args.rcx),
+            Action::ResetEvent => self.reset_event(args.rcx),
+            Action::WaitForSingleObject => self.wait_event(args),
+            Action::GetEnvironmentVariableW => self.env_get(args, mem_base, mem),
+            Action::SetEnvironmentVariableW => self.env_set(args, mem_base, mem),
+            Action::GetEnvironmentStringsW => self.env_strings(mem_base, mem),
+            Action::FreeEnvironmentStringsW => self.env_free(mem_base, args.rcx),
+            Action::GetCurrentProcess => CURRENT_PROCESS,
+            Action::GetCurrentThread => CURRENT_THREAD,
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -746,6 +838,32 @@ impl ThunkTable {
                 HostFn::Sleep => out.push_str(
                     "      if (g->gpr[1] != 0) { struct timespec req; req.tv_sec = (time_t)(g->gpr[1] / 1000ull); req.tv_nsec = (long)((g->gpr[1] % 1000ull) * 1000000ull); nanosleep(&req, 0); }\n      g->gpr[0] = 0;\n",
                 ),
+                HostFn::CreateEventW => out.push_str(
+                    "      g->gpr[0] = host_create_event(g, g->gpr[1], g->gpr[2], g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0 || host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::SetEvent => out.push_str(
+                    "      g->gpr[0] = host_set_event(g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::ResetEvent => out.push_str(
+                    "      g->gpr[0] = host_reset_event(g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::WaitForSingleObject => out.push_str(
+                    "      g->gpr[0] = host_wait_event(g->gpr[1], g->gpr[2]);\n      if (g->gpr[0] == 0xffffffffull) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetEnvironmentVariableW => out.push_str(
+                    "      g->gpr[0] = host_env_get(g, g->gpr[1], g->gpr[2], (uint32_t)g->gpr[8]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::SetEnvironmentVariableW => out.push_str(
+                    "      g->gpr[0] = host_env_set(g, g->gpr[1], g->gpr[2]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetEnvironmentStringsW => out.push_str(
+                    "      g->gpr[0] = host_env_strings(g);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::FreeEnvironmentStringsW => out.push_str(
+                    "      g->gpr[0] = host_env_free(g, g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetCurrentProcess => out.push_str("      g->gpr[0] = ~0ull;\n"),
+                HostFn::GetCurrentThread => out.push_str("      g->gpr[0] = ~0ull - 1ull;\n"),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
                 )),
@@ -1266,6 +1384,169 @@ impl ThunkTable {
         }
     }
 
+    fn event_index(&self, handle: u64) -> Option<usize> {
+        if handle < EVENT_HANDLE_BASE {
+            return None;
+        }
+        let index = (handle - EVENT_HANDLE_BASE) as usize;
+        if index >= self.events.len() {
+            return None;
+        }
+        Some(index)
+    }
+
+    fn create_event(&mut self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
+        if args.rcx != 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let name = if args.r9 == 0 {
+            None
+        } else {
+            match read_wstr(mem_base, mem, args.r9) {
+                Some(text) if !text.is_empty() && text.len() <= ENV_NAME_MAX => Some(text),
+                _ => {
+                    teb::set_last_error(ERROR_INVALID_PARAMETER);
+                    return 0;
+                }
+            }
+        };
+        if let Some(name) = &name {
+            if let Some(index) = self.events.iter().position(|event| event.name.as_deref() == Some(name.as_str())) {
+                teb::set_last_error(ERROR_ALREADY_EXISTS);
+                return EVENT_HANDLE_BASE + index as u64;
+            }
+        }
+        if self.events.len() >= EVENT_CAP {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let index = self.events.len();
+        self.events.push(HostEvent { event: GuestEvent::new(args.rdx != 0, args.r8 != 0), name });
+        EVENT_HANDLE_BASE + index as u64
+    }
+
+    fn set_event(&self, handle: u64) -> u64 {
+        let Some(index) = self.event_index(handle) else {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        self.events[index].event.set();
+        1
+    }
+
+    fn reset_event(&self, handle: u64) -> u64 {
+        let Some(index) = self.event_index(handle) else {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        self.events[index].event.reset();
+        1
+    }
+
+    fn wait_event(&self, args: GuestArgs) -> u64 {
+        let Some(index) = self.event_index(args.rcx) else {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return WAIT_FAILED;
+        };
+        let timeout = std::time::Duration::from_millis(u64::from(args.rdx as u32));
+        if self.events[index].event.wait_timeout(timeout) {
+            WAIT_OBJECT_0
+        } else {
+            WAIT_TIMEOUT
+        }
+    }
+
+    fn env_slot(&self, name: &str) -> Option<usize> {
+        self.env.iter().position(|var| var.name.eq_ignore_ascii_case(name))
+    }
+
+    fn env_get(&self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let Some(name) = read_wstr(mem_base, mem, args.rcx) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if name.is_empty() || name.len() > ENV_NAME_MAX || name.contains('=') {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let Some(index) = self.env_slot(&name) else {
+            teb::set_last_error(ERROR_ENVVAR_NOT_FOUND);
+            return 0;
+        };
+        match write_counted_wide(mem_base, mem, args.rdx, args.r8, &self.env[index].value) {
+            WideWrite::Ok(n) => n,
+            WideWrite::Short(n) => {
+                teb::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                n
+            }
+            WideWrite::Bad => {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                0
+            }
+        }
+    }
+
+    fn env_set(&mut self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
+        let Some(name) = read_wstr(mem_base, mem, args.rcx) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if name.is_empty() || name.len() > ENV_NAME_MAX || name.contains('=') {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if args.rdx == 0 {
+            if let Some(index) = self.env_slot(&name) {
+                self.env.remove(index);
+            }
+            return 1;
+        }
+        let Some(value) = read_wstr(mem_base, mem, args.rdx) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if value.len() > ENV_VALUE_MAX {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if let Some(index) = self.env_slot(&name) {
+            self.env[index].value = value;
+            return 1;
+        }
+        if self.env.len() >= ENV_CAP {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        self.env.push(EnvVar { name, value });
+        1
+    }
+
+    fn env_strings(&mut self, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let bytes = env_block_bytes(&self.env);
+        if bytes.len() as u64 > ENV_BLOCK_CAP {
+            teb::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        let va = mem_base + ENV_BLOCK_RVA as u64;
+        let Some(off) = guest_off(mem_base, mem.len(), va, bytes.len() as u64) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        mem[off..off + bytes.len()].copy_from_slice(&bytes);
+        self.env_live = true;
+        va
+    }
+
+    fn env_free(&mut self, mem_base: u64, block: u64) -> u64 {
+        if self.env_live && block == mem_base + ENV_BLOCK_RVA as u64 {
+            self.env_live = false;
+            return 1;
+        }
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        0
+    }
+
     fn proc_address(&self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
         let unknown_module = args.rcx != MODULE_KERNEL32 && args.rcx != MODULE_KERNELBASE;
         if unknown_module || args.rdx <= 0xFFFF {
@@ -1332,6 +1613,16 @@ enum Action {
     GetCurrentThreadId,
     GetSystemTimeAsFileTime,
     Sleep,
+    CreateEventW,
+    SetEvent,
+    ResetEvent,
+    WaitForSingleObject,
+    GetEnvironmentVariableW,
+    SetEnvironmentVariableW,
+    GetEnvironmentStringsW,
+    FreeEnvironmentStringsW,
+    GetCurrentProcess,
+    GetCurrentThread,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1745,6 +2036,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
         module_name = CMDLINE_TEXT,
     ));
     out.push_str(&emit_walk_support());
+    out.push_str(&emit_sync_support());
     out
 }
 
@@ -2004,6 +2296,190 @@ static uint64_t host_full_path(Guest* g, uint64_t name, uint32_t cap, uint64_t b
     )
 }
 
+fn emit_sync_support() -> String {
+    format!(
+        r#"static int host_event_manual[{event_cap}];
+static int host_event_on[{event_cap}];
+static int host_event_used[{event_cap}];
+static char host_event_name[{event_cap}][64];
+static int host_event_named[{event_cap}];
+static char host_env_name[{env_cap}][64];
+static char host_env_value[{env_cap}][192];
+static int host_env_used[{env_cap}];
+static int host_env_live;
+static uint64_t host_event_at(int index) {{
+  return {event_base}ull + (uint64_t)index;
+}}
+static int host_event_slot(uint64_t handle) {{
+  if (handle < {event_base}ull) return -1;
+  uint64_t index = handle - {event_base}ull;
+  if (index >= {event_cap} || !host_event_used[index]) return -1;
+  return (int)index;
+}}
+static uint64_t host_create_event(Guest* g, uint64_t attrs, uint64_t manual, uint64_t initial, uint64_t name) {{
+  host_io_error = 0;
+  if (attrs != 0) {{ host_io_error = {bad}; return 0; }}
+  char text[64];
+  int named = 0;
+  if (name != 0) {{
+    if (!host_wide_text(g, name, text, 64)) {{ host_io_error = {bad}; return 0; }}
+    named = 1;
+    for (int i = 0; i < {event_cap}; i++) {{
+      if (host_event_used[i] && host_event_named[i] && strcmp(host_event_name[i], text) == 0) {{
+        host_io_error = {exists};
+        return host_event_at(i);
+      }}
+    }}
+  }}
+  int slot = -1;
+  for (int i = 0; i < {event_cap}; i++) if (!host_event_used[i]) {{ slot = i; break; }}
+  if (slot < 0) {{ host_io_error = {bad}; return 0; }}
+  host_event_used[slot] = 1;
+  host_event_manual[slot] = manual != 0;
+  host_event_on[slot] = initial != 0;
+  host_event_named[slot] = named;
+  if (named) snprintf(host_event_name[slot], 64, "%s", text);
+  return host_event_at(slot);
+}}
+static uint64_t host_set_event(uint64_t handle) {{
+  host_io_error = 0;
+  int slot = host_event_slot(handle);
+  if (slot < 0) {{ host_io_error = {bad_handle}; return 0; }}
+  host_event_on[slot] = 1;
+  return 1;
+}}
+static uint64_t host_reset_event(uint64_t handle) {{
+  host_io_error = 0;
+  int slot = host_event_slot(handle);
+  if (slot < 0) {{ host_io_error = {bad_handle}; return 0; }}
+  host_event_on[slot] = 0;
+  return 1;
+}}
+static uint64_t host_wait_event(uint64_t handle, uint64_t ms) {{
+  host_io_error = 0;
+  int slot = host_event_slot(handle);
+  if (slot < 0) {{ host_io_error = {bad_handle}; return 0xffffffffull; }}
+  if (!host_event_on[slot] && (uint32_t)ms != 0) {{
+    struct timespec req;
+    req.tv_sec = (time_t)((uint32_t)ms / 1000u);
+    req.tv_nsec = (long)(((uint32_t)ms % 1000u) * 1000000u);
+    nanosleep(&req, 0);
+  }}
+  if (host_event_on[slot]) {{
+    if (!host_event_manual[slot]) host_event_on[slot] = 0;
+    return 0;
+  }}
+  return {timeout}ull;
+}}
+static int host_wide_allow_empty(Guest* g, uint64_t va, char* buf, int cap) {{
+  if (va == 0 || cap < 2) return 0;
+  int n = 0;
+  while (n + 1 < cap) {{
+    uint64_t off;
+    if (!host_range(g, va + (uint64_t)n * 2ull, 2, &off)) return 0;
+    unsigned char lo = g->mem[off];
+    unsigned char hi = g->mem[off + 1];
+    if (lo == 0 && hi == 0) {{ buf[n] = 0; return 1; }}
+    if (hi != 0 || lo < 0x20 || lo >= 0x80) return 0;
+    buf[n++] = (char)lo;
+  }}
+  return 0;
+}}
+static int host_env_find(const char* name) {{
+  for (int i = 0; i < {env_cap}; i++) {{
+    if (host_env_used[i] && strcasecmp(host_env_name[i], name) == 0) return i;
+  }}
+  return -1;
+}}
+static uint64_t host_env_get(Guest* g, uint64_t name, uint64_t buf, uint32_t cap) {{
+  host_io_error = 0;
+  char text[64];
+  if (!host_wide_text(g, name, text, 64) || strchr(text, '=') != 0) {{ host_io_error = {bad}; return 0; }}
+  int slot = host_env_find(text);
+  if (slot < 0) {{ host_io_error = {missing_env}; return 0; }}
+  uint32_t n = (uint32_t)strlen(host_env_value[slot]);
+  if (cap < n + 1) {{ host_io_error = {short_buf}; return (uint64_t)n + 1ull; }}
+  for (uint32_t i = 0; i <= n; i++) {{
+    uint16_t unit = i == n ? 0 : (uint16_t)(unsigned char)host_env_value[slot][i];
+    if (!host_write_u16(g, buf + (uint64_t)i * 2ull, unit)) {{ host_io_error = {bad}; return 0; }}
+  }}
+  return n;
+}}
+static uint64_t host_env_set(Guest* g, uint64_t name, uint64_t value) {{
+  host_io_error = 0;
+  char text[64];
+  if (!host_wide_text(g, name, text, 64) || strchr(text, '=') != 0) {{ host_io_error = {bad}; return 0; }}
+  int slot = host_env_find(text);
+  if (value == 0) {{
+    if (slot >= 0) host_env_used[slot] = 0;
+    return 1;
+  }}
+  char stored[192];
+  if (!host_wide_allow_empty(g, value, stored, 192)) {{ host_io_error = {bad}; return 0; }}
+  if (slot < 0) {{
+    for (int i = 0; i < {env_cap}; i++) if (!host_env_used[i]) {{ slot = i; break; }}
+    if (slot < 0) {{ host_io_error = {bad}; return 0; }}
+    snprintf(host_env_name[slot], 64, "%s", text);
+    host_env_used[slot] = 1;
+  }}
+  snprintf(host_env_value[slot], 192, "%s", stored);
+  return 1;
+}}
+static int host_env_putc(Guest* g, uint64_t va, uint64_t* at, uint16_t unit) {{
+  if (*at + 2 > {block_cap}) {{ host_io_error = {short_buf}; return 0; }}
+  if (!host_write_u16(g, va + *at, unit)) {{ host_io_error = {bad}; return 0; }}
+  *at += 2;
+  return 1;
+}}
+static uint64_t host_env_strings(Guest* g) {{
+  host_io_error = 0;
+  int order[{env_cap}];
+  int n = 0;
+  for (int i = 0; i < {env_cap}; i++) if (host_env_used[i]) order[n++] = i;
+  for (int i = 1; i < n; i++) {{
+    int key = order[i];
+    int j = i;
+    while (j > 0 && strcmp(host_env_name[order[j - 1]], host_env_name[key]) > 0) {{
+      order[j] = order[j - 1];
+      j--;
+    }}
+    order[j] = key;
+  }}
+  uint64_t va = g->mem_base + {block_rva}ull;
+  uint64_t at = 0;
+  for (int k = 0; k < n; k++) {{
+    const char* key = host_env_name[order[k]];
+    const char* val = host_env_value[order[k]];
+    for (int i = 0; key[i]; i++) if (!host_env_putc(g, va, &at, (uint16_t)(unsigned char)key[i])) return 0;
+    if (!host_env_putc(g, va, &at, (uint16_t)'=')) return 0;
+    for (int i = 0; val[i]; i++) if (!host_env_putc(g, va, &at, (uint16_t)(unsigned char)val[i])) return 0;
+    if (!host_env_putc(g, va, &at, 0)) return 0;
+  }}
+  if (!host_env_putc(g, va, &at, 0)) return 0;
+  host_env_live = 1;
+  return va;
+}}
+static uint64_t host_env_free(Guest* g, uint64_t block) {{
+  host_io_error = 0;
+  if (!host_env_live || block != g->mem_base + {block_rva}ull) {{ host_io_error = {bad}; return 0; }}
+  host_env_live = 0;
+  return 1;
+}}
+"#,
+        event_cap = EVENT_CAP,
+        env_cap = ENV_CAP,
+        event_base = EVENT_HANDLE_BASE,
+        bad = ERROR_INVALID_PARAMETER,
+        bad_handle = ERROR_INVALID_HANDLE,
+        exists = ERROR_ALREADY_EXISTS,
+        missing_env = ERROR_ENVVAR_NOT_FOUND,
+        short_buf = ERROR_INSUFFICIENT_BUFFER,
+        timeout = WAIT_TIMEOUT,
+        block_cap = ENV_BLOCK_CAP,
+        block_rva = ENV_BLOCK_RVA,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -2064,6 +2540,16 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "GetCurrentThreadId") => HostFn::GetCurrentThreadId,
         ("kernel32" | "kernelbase", "GetSystemTimeAsFileTime") => HostFn::GetSystemTimeAsFileTime,
         ("kernel32" | "kernelbase", "Sleep") => HostFn::Sleep,
+        ("kernel32" | "kernelbase", "CreateEventW") => HostFn::CreateEventW,
+        ("kernel32" | "kernelbase", "SetEvent") => HostFn::SetEvent,
+        ("kernel32" | "kernelbase", "ResetEvent") => HostFn::ResetEvent,
+        ("kernel32" | "kernelbase", "WaitForSingleObject") => HostFn::WaitForSingleObject,
+        ("kernel32" | "kernelbase", "GetEnvironmentVariableW") => HostFn::GetEnvironmentVariableW,
+        ("kernel32" | "kernelbase", "SetEnvironmentVariableW") => HostFn::SetEnvironmentVariableW,
+        ("kernel32" | "kernelbase", "GetEnvironmentStringsW") => HostFn::GetEnvironmentStringsW,
+        ("kernel32" | "kernelbase", "FreeEnvironmentStringsW") => HostFn::FreeEnvironmentStringsW,
+        ("kernel32" | "kernelbase", "GetCurrentProcess") => HostFn::GetCurrentProcess,
+        ("kernel32" | "kernelbase", "GetCurrentThread") => HostFn::GetCurrentThread,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -2492,6 +2978,20 @@ fn normalize_cwd(cwd: &str, text: &str) -> String {
         || (slash.len() >= 2 && slash.as_bytes()[1] == b':' && slash.as_bytes()[0].is_ascii_alphabetic());
     let joined = if absolute || cwd.is_empty() { slash } else { format!("{cwd}/{slash}") };
     crate::files::normalize_win_path(&joined)
+}
+
+fn env_block_bytes(env: &[EnvVar]) -> Vec<u8> {
+    let mut vars: Vec<&EnvVar> = env.iter().collect();
+    vars.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+    let mut wide = Vec::new();
+    for var in vars {
+        for unit in format!("{}={}", var.name, var.value).encode_utf16() {
+            wide.extend_from_slice(&unit.to_le_bytes());
+        }
+        wide.extend_from_slice(&0u16.to_le_bytes());
+    }
+    wide.extend_from_slice(&0u16.to_le_bytes());
+    wide
 }
 
 fn utf16_z(text: &str) -> Vec<u8> {
@@ -3449,6 +3949,163 @@ fn proc_code() -> Vec<u8> {
     a.bytes(&[0x33, 0xC9]);
     a.call_iat(slot(3));
     a.fail_if_rax_nonzero(&mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that creates an auto-reset event and a manual-reset event.
+/// This is not a game binary. Waits use a zero timeout.
+pub fn guest_program_event() -> Vec<u8> {
+    build_guest("KERNEL32.dll", EVENT_NAMES, &event_code(), &[], &[])
+}
+
+fn event_fail_timeout(a: &mut Asm, fail: &mut Vec<usize>) {
+    a.mov_imm32(false, 1, WAIT_TIMEOUT as u32);
+    a.bytes(&[0x39, 0xC8]);
+    fail.push(a.jcc32(5));
+}
+
+fn event_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| EVENT_IAT + index * 8;
+
+    a.bytes(&[0x33, 0xC9, 0x33, 0xD2]);
+    a.mov_imm32(true, 0, 1);
+    a.bytes(&[0x45, 0x33, 0xC9]);
+    a.call_iat(slot(0));
+    a.fail_if_rax_zero(&mut fail);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+
+    a.bytes(&[0x48, 0x89, 0xD9, 0x33, 0xD2]);
+    a.call_iat(slot(3));
+    a.fail_if_rax_nonzero(&mut fail);
+    a.bytes(&[0x48, 0x89, 0xD9, 0x33, 0xD2]);
+    a.call_iat(slot(3));
+    event_fail_timeout(&mut a, &mut fail);
+
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xD9, 0x33, 0xD2]);
+    a.call_iat(slot(3));
+    a.fail_if_rax_nonzero(&mut fail);
+
+    a.bytes(&[0x33, 0xC9]);
+    a.mov_imm32(false, 2, 1);
+    a.bytes(&[0x45, 0x33, 0xC0, 0x45, 0x33, 0xC9]);
+    a.call_iat(slot(0));
+    a.fail_if_rax_zero(&mut fail);
+    a.bytes(&[0x48, 0x39, 0xD8]);
+    fail.push(a.jcc32(4));
+    a.bytes(&[0x48, 0x89, 0xC3]);
+
+    a.bytes(&[0x48, 0x89, 0xD9, 0x33, 0xD2]);
+    a.call_iat(slot(3));
+    event_fail_timeout(&mut a, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xD9, 0x33, 0xD2]);
+    a.call_iat(slot(3));
+    a.fail_if_rax_nonzero(&mut fail);
+    a.bytes(&[0x48, 0x89, 0xD9, 0x33, 0xD2]);
+    a.call_iat(slot(3));
+    a.fail_if_rax_nonzero(&mut fail);
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xD9, 0x33, 0xD2]);
+    a.call_iat(slot(3));
+    event_fail_timeout(&mut a, &mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that sets and reads one environment variable.
+/// This is not a game binary. The block is private to the thunk table.
+pub fn guest_program_env() -> Vec<u8> {
+    let name = utf16_z("PATH");
+    let value = utf16_z("Game");
+    build_guest(
+        "KERNEL32.dll",
+        ENV_NAMES,
+        &env_code(),
+        &[(ENV_NAME_RVA, name.as_slice()), (ENV_VALUE_RVA, value.as_slice())],
+        &[],
+    )
+}
+
+fn env_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| ENV_IAT + index * 8;
+
+    a.lea(0x0D, ENV_NAME_RVA);
+    a.lea(0x15, ENV_BUF_RVA);
+    a.mov_imm32(true, 0, 16);
+    a.call_iat(slot(0));
+    a.fail_if_rax_nonzero(&mut fail);
+
+    a.lea(0x0D, ENV_NAME_RVA);
+    a.lea(0x15, ENV_VALUE_RVA);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.lea(0x0D, ENV_NAME_RVA);
+    a.lea(0x15, ENV_BUF_RVA);
+    a.mov_imm32(true, 0, 16);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(4, &mut fail);
+    a.movzx_eax_word_rip(ENV_BUF_RVA);
+    a.bytes(&[0x83, 0xF8, b'G']);
+    fail.push(a.jcc32(5));
+
+    a.lea(0x0D, ENV_NAME_RVA);
+    a.lea(0x15, ENV_BUF_RVA);
+    a.mov_imm32(true, 0, 2);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(5, &mut fail);
+
+    a.call_iat(slot(2));
+    a.fail_if_rax_zero(&mut fail);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+    a.cmp_rax_u64(GUEST_IMAGE_BASE + ENV_BLOCK_RVA as u64, &mut fail);
+    a.movzx_eax_word_rip(ENV_BLOCK_RVA);
+    a.bytes(&[0x83, 0xF8, b'P']);
+    fail.push(a.jcc32(5));
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.call_iat(slot(3));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.lea(0x0D, ENV_NAME_RVA);
+    a.bytes(&[0x33, 0xD2]);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.lea(0x0D, ENV_NAME_RVA);
+    a.lea(0x15, ENV_BUF_RVA);
+    a.mov_imm32(true, 0, 16);
+    a.call_iat(slot(0));
+    a.fail_if_rax_nonzero(&mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that checks the process and thread pseudo-handles.
+/// This is not a game binary.
+pub fn guest_program_pseudo() -> Vec<u8> {
+    build_guest("KERNEL32.dll", PSEUDO_NAMES, &pseudo_code(), &[], &[])
+}
+
+fn pseudo_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    a.call_iat(PSEUDO_IAT);
+    a.cmp_rax_i8(0xFF, &mut fail);
+    a.call_iat(PSEUDO_IAT);
+    a.cmp_rax_i8(0xFF, &mut fail);
+    a.call_iat(PSEUDO_IAT + 8);
+    a.cmp_rax_i8(0xFE, &mut fail);
+    a.call_iat(PSEUDO_IAT + 8);
+    a.cmp_rax_i8(0xFE, &mut fail);
     a.ret_42(fail)
 }
 
@@ -4465,6 +5122,194 @@ mod tests {
         assert!(!c.contains("strcmp(buf, \"GetSystemTimeAsFileTime\")"));
         assert!(!c.contains("strcmp(buf, \"Sleep\")"));
         assert!(c.contains("strcmp(buf, \"GetProcAddress\")"));
+        assert!(table.log().is_empty());
+    }
+
+    fn wide_block(mem: &[u8], rva: usize) -> String {
+        let mut out = String::new();
+        let mut at = rva;
+        loop {
+            let unit = word_at(mem, at);
+            at += 2;
+            if unit == 0 {
+                if word_at(mem, at) == 0 {
+                    break;
+                }
+                out.push('\0');
+            } else {
+                out.push(char::from_u32(u32::from(unit)).unwrap());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn event_thunks_signal_and_wait_without_blocking() {
+        let _reset = ResetLastError;
+        let file = guest_program_event();
+        assert!(event_code().len() <= 0x400, "code {}", event_code().len());
+        assert_eq!(import_names(&file), EVENT_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, EVENT_IAT);
+
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let bad = GuestArgs { rcx: 1, r8: 1, ..GuestArgs::default() };
+        assert_eq!(table.invoke(EVENT_IAT, bad, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        put_wstr(&mut mem, 0x2500, "Ready");
+        let ready = GuestArgs { r8: 1, r9: base + 0x2500, ..GuestArgs::default() };
+        let handle = table.invoke(EVENT_IAT, ready, base, &mut mem);
+        assert_eq!(handle, EVENT_HANDLE_BASE);
+        teb::set_last_error(7);
+        let again = GuestArgs { rdx: 1, r9: base + 0x2500, ..GuestArgs::default() };
+        assert_eq!(table.invoke(EVENT_IAT, again, base, &mut mem), handle);
+        assert_eq!(teb::get_last_error(), ERROR_ALREADY_EXISTS);
+
+        let wait = GuestArgs { rcx: handle, ..GuestArgs::default() };
+        assert_eq!(table.invoke(EVENT_IAT + 24, wait, base, &mut mem), WAIT_OBJECT_0);
+        assert_eq!(table.invoke(EVENT_IAT + 24, wait, base, &mut mem), WAIT_TIMEOUT);
+        assert_eq!(table.invoke(EVENT_IAT + 8, wait, base, &mut mem), 1);
+        assert_eq!(table.invoke(EVENT_IAT + 24, wait, base, &mut mem), WAIT_OBJECT_0);
+        assert_eq!(table.invoke(EVENT_IAT + 24, GuestArgs { rcx: 0, ..wait }, base, &mut mem), WAIT_FAILED);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.invoke(EVENT_IAT + 8, GuestArgs { rcx: FILE_HANDLE, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.invoke(EVENT_IAT + 16, GuestArgs { rcx: FILE_HANDLE, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+
+        let manual = GuestArgs { rdx: 1, ..GuestArgs::default() };
+        let second = table.invoke(EVENT_IAT, manual, base, &mut mem);
+        assert_ne!(second, handle);
+        let hold = GuestArgs { rcx: second, ..GuestArgs::default() };
+        assert_eq!(table.invoke(EVENT_IAT + 24, hold, base, &mut mem), WAIT_TIMEOUT);
+        assert_eq!(table.invoke(EVENT_IAT + 24, GuestArgs { rdx: 1, ..hold }, base, &mut mem), WAIT_TIMEOUT);
+        assert_eq!(table.invoke(EVENT_IAT + 8, hold, base, &mut mem), 1);
+        assert_eq!(table.invoke(EVENT_IAT + 24, hold, base, &mut mem), WAIT_OBJECT_0);
+        assert_eq!(table.invoke(EVENT_IAT + 24, hold, base, &mut mem), WAIT_OBJECT_0);
+        assert_eq!(table.invoke(EVENT_IAT + 16, hold, base, &mut mem), 1);
+        assert_eq!(table.invoke(EVENT_IAT + 24, hold, base, &mut mem), WAIT_TIMEOUT);
+
+        let mut made = 2;
+        while made < EVENT_CAP {
+            let next = table.invoke(EVENT_IAT, GuestArgs::default(), base, &mut mem);
+            assert_ne!(next, 0);
+            made += 1;
+        }
+        assert_eq!(table.invoke(EVENT_IAT, GuestArgs::default(), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn env_thunks_keep_a_private_block() {
+        let _reset = ResetLastError;
+        let file = guest_program_env();
+        assert!(env_code().len() <= 0x400, "code {}", env_code().len());
+        assert_eq!(import_names(&file), ENV_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, ENV_IAT);
+
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let get = GuestArgs { rcx: base + ENV_NAME_RVA as u64, rdx: base + ENV_BUF_RVA as u64, r8: 16, ..GuestArgs::default() };
+        assert_eq!(table.invoke(ENV_IAT, get, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_ENVVAR_NOT_FOUND);
+        assert_eq!(table.invoke(ENV_IAT, GuestArgs { rcx: 0, ..get }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        put_wstr(&mut mem, 0x2500, "");
+        assert_eq!(table.invoke(ENV_IAT, GuestArgs { rcx: base + 0x2500, ..get }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        put_wstr(&mut mem, 0x2500, "A=B");
+        assert_eq!(table.invoke(ENV_IAT + 8, GuestArgs { rcx: base + 0x2500, rdx: base + ENV_VALUE_RVA as u64, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        teb::set_last_error(7);
+        let set = GuestArgs { rcx: base + ENV_NAME_RVA as u64, rdx: base + ENV_VALUE_RVA as u64, ..GuestArgs::default() };
+        assert_eq!(table.invoke(ENV_IAT + 8, set, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(ENV_IAT, get, base, &mut mem), 4);
+        assert_eq!(word_at(&mem, 0x3000), u16::from(b'G'));
+        put_wstr(&mut mem, 0x2500, "path");
+        assert_eq!(table.invoke(ENV_IAT, GuestArgs { rcx: base + 0x2500, ..get }, base, &mut mem), 4);
+        assert_eq!(table.invoke(ENV_IAT, GuestArgs { r8: 2, ..get }, base, &mut mem), 5);
+        assert_eq!(teb::get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!(table.invoke(ENV_IAT, GuestArgs { r8: 0, ..get }, base, &mut mem), 5);
+        assert_eq!(teb::get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+
+        put_wstr(&mut mem, 0x2500, "EMPTY");
+        put_wstr(&mut mem, 0x2580, "");
+        assert_eq!(
+            table.invoke(ENV_IAT + 8, GuestArgs { rcx: base + 0x2500, rdx: base + 0x2580, ..GuestArgs::default() }, base, &mut mem),
+            1
+        );
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(ENV_IAT, GuestArgs { rcx: base + 0x2500, ..get }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        put_wstr(&mut mem, 0x2600, "AAA");
+        put_wstr(&mut mem, 0x2680, "Z");
+        assert_eq!(
+            table.invoke(ENV_IAT + 8, GuestArgs { rcx: base + 0x2600, rdx: base + 0x2680, ..GuestArgs::default() }, base, &mut mem),
+            1
+        );
+        let block = table.invoke(ENV_IAT + 16, GuestArgs::default(), base, &mut mem);
+        assert_eq!(block, base + ENV_BLOCK_RVA as u64);
+        assert_eq!(wide_block(&mem, ENV_BLOCK_RVA as usize), "AAA=Z\0EMPTY=\0PATH=Game");
+        assert_eq!(table.invoke(ENV_IAT + 24, GuestArgs { rcx: block, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.invoke(ENV_IAT + 24, GuestArgs { rcx: block, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        assert_eq!(table.invoke(ENV_IAT + 8, GuestArgs { rcx: base + ENV_NAME_RVA as u64, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.invoke(ENV_IAT, get, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_ENVVAR_NOT_FOUND);
+        assert_eq!(table.invoke(ENV_IAT + 8, GuestArgs { rcx: base + ENV_NAME_RVA as u64, ..GuestArgs::default() }, base, &mut mem), 1);
+
+        let mut added = 0;
+        for index in 0..20 {
+            put_wstr(&mut mem, 0x2700, &format!("N{index}"));
+            let result = table.invoke(
+                ENV_IAT + 8,
+                GuestArgs { rcx: base + 0x2700, rdx: base + 0x2680, ..GuestArgs::default() },
+                base,
+                &mut mem,
+            );
+            if result == 0 {
+                break;
+            }
+            added += 1;
+        }
+        assert_eq!(added, 14);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn pseudo_handles_are_the_current_process_and_thread() {
+        let _reset = ResetLastError;
+        let file = guest_program_pseudo();
+        assert!(pseudo_code().len() <= 0x400, "code {}", pseudo_code().len());
+        assert_eq!(import_names(&file), PSEUDO_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, PSEUDO_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let mut mem = flat_guest(&file);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(PSEUDO_IAT, GuestArgs::default(), GUEST_IMAGE_BASE, &mut mem), CURRENT_PROCESS);
+        assert_eq!(table.invoke(PSEUDO_IAT, GuestArgs::default(), GUEST_IMAGE_BASE, &mut mem), CURRENT_PROCESS);
+        assert_eq!(table.invoke(PSEUDO_IAT + 8, GuestArgs::default(), GUEST_IMAGE_BASE, &mut mem), CURRENT_THREAD);
+        assert_eq!(table.invoke(PSEUDO_IAT + 8, GuestArgs::default(), GUEST_IMAGE_BASE, &mut mem), CURRENT_THREAD);
+        assert_eq!(teb::get_last_error(), 7);
+        let c = table.emit_host_import();
+        assert!(c.contains("g->gpr[0] = ~0ull;\n"));
+        assert!(c.contains("g->gpr[0] = ~0ull - 1ull;\n"));
+        assert!(!c.contains("strcmp(buf, \"GetCurrentProcess\")"));
+        assert!(!c.contains("strcmp(buf, \"GetCurrentThread\")"));
         assert!(table.log().is_empty());
     }
 }
