@@ -138,6 +138,7 @@ const CONTEXT_FLAGS_OFF: u64 = 0x30;
 const CONTEXT_RIP_OFF: u64 = 0xF8;
 const CONTEXT_AMD64: u32 = 0x0010_0000;
 const UNW_FLAG_MASK: u32 = 0x7;
+const POINTER_COOKIE: u64 = 0xA5A5_5A5A_A5A5_5A5A;
 const CREATE_SUSPENDED: u64 = 4;
 const THREAD_CAP: usize = 4;
 const THREAD_HANDLE_BASE: u64 = 0x0000_0001_0000_0090;
@@ -745,6 +746,18 @@ pub const UNW_FRAME_RVA: u32 = 0x3510;
 /// Marker byte `RtlVirtualUnwind` and `RtlUnwindEx` must leave in place.
 pub const UNW_MARK: u8 = 0xA5;
 
+/// IAT base of [`guest_program_cookie`].
+pub const COOKIE_IAT: u32 = 0x2050;
+/// KERNEL32 names imported by [`guest_program_cookie`], in call order.
+pub const COOKIE_NAMES: &[&str] = &[
+    "EncodePointer",
+    "DecodePointer",
+    "IsDebuggerPresent",
+    "SetErrorMode",
+];
+/// Value the cookie guest encodes.
+pub const COOKIE_PLAIN: u64 = 0x11;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -928,6 +941,10 @@ enum HostFn {
     RtlPcToFileHeader,
     RtlVirtualUnwind,
     RtlUnwindEx,
+    EncodePointer,
+    DecodePointer,
+    IsDebuggerPresent,
+    SetErrorMode,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1040,6 +1057,7 @@ pub struct ThunkTable {
     unhandled_filter: u64,
     veh: Vec<VehHandler>,
     veh_seq: u64,
+    error_mode: u32,
 }
 
 impl ThunkTable {
@@ -1089,6 +1107,7 @@ impl ThunkTable {
             unhandled_filter: 0,
             veh: Vec::new(),
             veh_seq: 0,
+            error_mode: 0,
         })
     }
 
@@ -1239,6 +1258,10 @@ impl ThunkTable {
                 HostFn::RtlPcToFileHeader => Action::RtlPcToFileHeader,
                 HostFn::RtlVirtualUnwind => Action::RtlVirtualUnwind,
                 HostFn::RtlUnwindEx => Action::RtlUnwindEx,
+                HostFn::EncodePointer => Action::EncodePointer,
+                HostFn::DecodePointer => Action::DecodePointer,
+                HostFn::IsDebuggerPresent => Action::IsDebuggerPresent,
+                HostFn::SetErrorMode => Action::SetErrorMode,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1415,6 +1438,10 @@ impl ThunkTable {
             Action::RtlPcToFileHeader => pc_to_file_header(mem_base, mem, args.rcx, args.rdx),
             Action::RtlVirtualUnwind => virtual_unwind(args, mem_base, mem),
             Action::RtlUnwindEx => self.unwind_ex(args, mem_base, mem),
+            Action::EncodePointer => encode_pointer(args.rcx),
+            Action::DecodePointer => encode_pointer(args.rcx),
+            Action::IsDebuggerPresent => 0,
+            Action::SetErrorMode => self.set_error_mode(args.rcx),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1818,6 +1845,13 @@ impl ThunkTable {
                 HostFn::RtlUnwindEx => out.push_str(
                     "      g->gpr[0] = host_unwind(g);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
                 ),
+                HostFn::EncodePointer | HostFn::DecodePointer => out.push_str(
+                    "      g->gpr[0] = g->gpr[1] ^ host_pointer_cookie;\n",
+                ),
+                HostFn::IsDebuggerPresent => out.push_str("      g->gpr[0] = 0;\n"),
+                HostFn::SetErrorMode => out.push_str(
+                    "      g->gpr[0] = host_set_error_mode((uint32_t)g->gpr[1]);\n",
+                ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
                 )),
@@ -1978,6 +2012,12 @@ impl ThunkTable {
             return 0;
         }
         self.record(format!("unwind: {:016x}", args.rdx))
+    }
+
+    fn set_error_mode(&mut self, mode: u64) -> u64 {
+        let previous = u64::from(self.error_mode);
+        self.error_mode = mode as u32;
+        previous
     }
 
     fn virtual_alloc(&mut self, args: GuestArgs) -> u64 {
@@ -3695,6 +3735,10 @@ enum Action {
     RtlPcToFileHeader,
     RtlVirtualUnwind,
     RtlUnwindEx,
+    EncodePointer,
+    DecodePointer,
+    IsDebuggerPresent,
+    SetErrorMode,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -4173,6 +4217,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_exc_support());
     out.push_str(&emit_rtl_support());
     out.push_str(&emit_unwind_support());
+    out.push_str(&emit_cookie_support());
     out
 }
 
@@ -6182,6 +6227,24 @@ static uint64_t host_unwind(Guest* g) {{
     )
 }
 
+fn emit_cookie_support() -> String {
+    format!(
+        r#"static const uint64_t host_pointer_cookie = 0x{cookie:x}ull;
+static uint32_t host_error_mode;
+static uint64_t host_set_error_mode(uint32_t mode) {{
+  uint32_t prev = host_error_mode;
+  host_error_mode = mode;
+  return prev;
+}}
+"#,
+        cookie = POINTER_COOKIE,
+    )
+}
+
+fn encode_pointer(value: u64) -> u64 {
+    value ^ POINTER_COOKIE
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -6329,6 +6392,10 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "RtlPcToFileHeader") => HostFn::RtlPcToFileHeader,
         ("kernel32" | "kernelbase", "RtlVirtualUnwind") => HostFn::RtlVirtualUnwind,
         ("kernel32" | "kernelbase", "RtlUnwindEx") => HostFn::RtlUnwindEx,
+        ("kernel32" | "kernelbase", "EncodePointer") => HostFn::EncodePointer,
+        ("kernel32" | "kernelbase", "DecodePointer") => HostFn::DecodePointer,
+        ("kernel32" | "kernelbase", "IsDebuggerPresent") => HostFn::IsDebuggerPresent,
+        ("kernel32" | "kernelbase", "SetErrorMode") => HostFn::SetErrorMode,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -9954,6 +10021,30 @@ fn unw_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// Synthetic program that round-trips a pointer cookie and reads no debugger.
+pub fn guest_program_cookie() -> Vec<u8> {
+    build_guest("KERNEL32.dll", COOKIE_NAMES, &cookie_code(), &[], &[])
+}
+
+fn cookie_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    a.mov_imm32(false, 1, COOKIE_PLAIN as u32);
+    a.call_iat(COOKIE_IAT);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+    a.cmp_rax_u64(POINTER_COOKIE ^ COOKIE_PLAIN, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.call_iat(COOKIE_IAT + 8);
+    a.cmp_rax_u64(COOKIE_PLAIN, &mut fail);
+    a.bytes(&[0x33, 0xC9]);
+    a.call_iat(COOKIE_IAT + 16);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.mov_imm32(false, 1, 1);
+    a.call_iat(COOKIE_IAT + 24);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.ret_42(fail)
+}
+
 fn hint_span(name: &str) -> u32 {
     let n = 2 + name.len() + 1;
     (n + (n & 1)) as u32
@@ -13318,5 +13409,36 @@ mod tests {
         assert_eq!(table.invoke(UNW_IAT + 8, GuestArgs { r8: base + 0x3FFD, rcx: 0, rdx: base, r9: 0, rsp }, base, &mut mem), 0);
         assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
         assert_eq!(table.log().len(), 1);
+    }
+
+    #[test]
+    fn cookie_thunks_round_trip_a_pointer_and_report_no_debugger() {
+        let _reset = ResetLastError;
+        let file = guest_program_cookie();
+        assert!(cookie_code().len() <= 0x400, "code {}", cookie_code().len());
+        assert_eq!(import_names(&file), COOKIE_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, COOKIE_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(COOKIE_IAT, GuestArgs { rcx: 0, ..GuestArgs::default() }, base, &mut mem), POINTER_COOKIE);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(COOKIE_IAT + 8, GuestArgs { rcx: POINTER_COOKIE, ..GuestArgs::default() }, base, &mut mem), 0);
+        let coded = POINTER_COOKIE ^ COOKIE_PLAIN;
+        assert_eq!(table.invoke(COOKIE_IAT, GuestArgs { rcx: COOKIE_PLAIN, ..GuestArgs::default() }, base, &mut mem), coded);
+        assert_eq!(table.invoke(COOKIE_IAT + 8, GuestArgs { rcx: coded, ..GuestArgs::default() }, base, &mut mem), COOKIE_PLAIN);
+        assert_eq!(table.invoke(COOKIE_IAT + 8, GuestArgs { rcx: COOKIE_PLAIN, ..GuestArgs::default() }, base, &mut mem), coded);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(COOKIE_IAT + 16, GuestArgs::default(), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(COOKIE_IAT + 24, GuestArgs { rcx: 1, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(COOKIE_IAT + 24, GuestArgs { rcx: 0x8000, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.invoke(COOKIE_IAT + 24, GuestArgs { rcx: 0x1_0000_0005, ..GuestArgs::default() }, base, &mut mem), 0x8000);
+        assert_eq!(table.invoke(COOKIE_IAT + 24, GuestArgs { rcx: 0, ..GuestArgs::default() }, base, &mut mem), 5);
+        assert!(table.log().is_empty());
     }
 }
