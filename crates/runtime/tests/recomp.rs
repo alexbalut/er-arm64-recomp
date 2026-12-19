@@ -7,7 +7,8 @@ use lifter::ir::Ir;
 use lifter::{emit_suite, function_map, lift_image, map_flat, Case};
 use runtime::imports::{
     guest_program, guest_program_crt, guest_program_dir, guest_program_env, guest_program_event, guest_program_file,
-    guest_program_console, guest_program_cp, guest_program_message, guest_program_mkdir, guest_program_os,
+    guest_program_console, guest_program_copy, guest_program_cp, guest_program_end, guest_program_message,
+    guest_program_mkdir, guest_program_os, guest_program_search,
     guest_program_path, guest_program_proc, guest_program_pseudo,
     guest_program_query, guest_program_startup, guest_program_steam, guest_program_tick, guest_program_time,
     guest_program_window, guest_program_write, CRT_IAT, CRT_NAMES, DIR_IAT,
@@ -15,7 +16,8 @@ use runtime::imports::{
     FILE_NAMES, GUEST_ENTRY_RVA,
     GUEST_IAT_DOES_NOT_EXIST, GUEST_IAT_GET_LAST_ERROR, GUEST_IAT_SET_LAST_ERROR, MSG_IAT, MSG_NAMES, OS_FREQ_RVA,
     OS_IAT_GET_MODULE_HANDLE_A, OS_IAT_GET_PROC_ADDRESS, OS_IAT_LOAD_LIBRARY_A, OS_IAT_QPC, OS_IAT_QPF, OS_IAT_VIRTUAL_ALLOC,
-    CONSOLE_IAT, CONSOLE_NAMES, CP_IAT, CP_NAMES, MKDIR_IAT, MKDIR_NAMES, PATH_IAT, PATH_NAMES, PROC_IAT, PROC_NAMES,
+    CONSOLE_IAT, CONSOLE_NAMES, COPY_IAT, COPY_NAMES, CP_IAT, CP_NAMES, END_IAT, END_NAMES, MKDIR_IAT, MKDIR_NAMES,
+    PATH_IAT, PATH_NAMES, PROC_IAT, PROC_NAMES, SEARCH_IAT, SEARCH_NAMES,
     PSEUDO_IAT, PSEUDO_NAMES, QUERY_IAT, QUERY_NAMES, STARTUP_IAT, STARTUP_NAMES, STEAM_IAT, STEAM_NAMES,
     TICK_IAT, TICK_NAMES, TIME_IAT, TIME_NAMES, WRITE_IAT, WRITE_NAMES,
     WINDOW_IAT, WINDOW_NAMES, ThunkTable,
@@ -373,5 +375,40 @@ fn mkdir_guest_recompiles_and_edits_the_root() {
     recomp_with_root("mkdir", guest_program_mkdir(), &slots(MKDIR_IAT, MKDIR_NAMES), Some(&root));
     assert!(!root.join("note.txt").exists());
     assert!(!root.join("Save").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn copy_guest_recompiles_and_renames_under_the_root() {
+    let root = std::env::temp_dir().join(format!("er-recomp-copy-root-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("guest.txt"), b"Hi").unwrap();
+    recomp_with_root("copy", guest_program_copy(), &slots(COPY_IAT, COPY_NAMES), Some(&root));
+    assert_eq!(std::fs::read(root.join("final.txt")).unwrap(), b"Hi");
+    assert!(!root.join("copy.txt").exists());
+    assert!(!root.join("moved.txt").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn end_guest_recompiles_and_truncates_the_file() {
+    let root = std::env::temp_dir().join(format!("er-recomp-end-root-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("guest.txt"), b"Hi").unwrap();
+    recomp_with_root("end", guest_program_end(), &slots(END_IAT, END_NAMES), Some(&root));
+    assert!(std::fs::read(root.join("guest.txt")).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn search_guest_recompiles_and_names_a_temp_file() {
+    let root = std::env::temp_dir().join(format!("er-recomp-search-root-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("Game")).unwrap();
+    std::fs::write(root.join("guest.txt"), b"Hi").unwrap();
+    recomp_with_root("search", guest_program_search(), &slots(SEARCH_IAT, SEARCH_NAMES), Some(&root));
+    assert!(!root.join("Game").join("er0001.TMP").exists());
     let _ = std::fs::remove_dir_all(&root);
 }

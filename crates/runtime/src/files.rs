@@ -91,6 +91,57 @@ pub fn delete_file_under(root: &Path, win_path: &str) -> io::Result<()> {
     std::fs::remove_file(path)
 }
 
+/// Copy one file under `root`. A directory is refused.
+/// `fail_if_exists` reports an existing destination as `AlreadyExists`.
+pub fn copy_under(root: &Path, src: &str, dst: &str, fail_if_exists: bool) -> io::Result<u64> {
+    let src_path = existing_strict(root, src)?;
+    if std::fs::metadata(&src_path)?.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::IsADirectory, "directory"));
+    }
+    let dest = dest_path(root, dst, fail_if_exists)?;
+    std::fs::copy(&src_path, dest)
+}
+
+/// Rename one path under `root`. `replace` removes an existing file destination first.
+/// An existing directory is refused.
+pub fn move_under(root: &Path, src: &str, dst: &str, replace: bool) -> io::Result<()> {
+    let src_path = existing_strict(root, src)?;
+    let dest = dest_path(root, dst, !replace)?;
+    if replace && dest.exists() {
+        if std::fs::metadata(&dest)?.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::IsADirectory, "directory"));
+        }
+        std::fs::remove_file(&dest)?;
+    }
+    std::fs::rename(src_path, dest)
+}
+
+/// An existing directory under `root`. A `..` that leaves the root is rejected.
+pub fn dir_under(root: &Path, win_path: &str) -> io::Result<PathBuf> {
+    let path = existing_strict(root, win_path)?;
+    if !std::fs::metadata(&path)?.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a directory"));
+    }
+    Ok(path)
+}
+
+fn dest_path(root: &Path, win_path: &str, fail_if_exists: bool) -> io::Result<PathBuf> {
+    let (parent, name) = parent_and_name(root, win_path)?;
+    match match_component(&parent, &name) {
+        Ok(path) => {
+            if fail_if_exists {
+                Err(io::Error::new(io::ErrorKind::AlreadyExists, "exists"))
+            } else if std::fs::metadata(&path)?.is_dir() {
+                Err(io::Error::new(io::ErrorKind::IsADirectory, "directory"))
+            } else {
+                Ok(path)
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(parent.join(name)),
+        Err(err) => Err(err),
+    }
+}
+
 fn existing_strict(root: &Path, win_path: &str) -> io::Result<PathBuf> {
     let rel = normalize_strict(win_path)?;
     lookup_under(root, &rel)
@@ -274,6 +325,16 @@ mod tests {
         delete_file_under(&root, r"Slot\a.txt").unwrap();
         remove_dir_under(&root, "Slot").unwrap();
         assert!(delete_file_under(&root, "Game").is_err());
+        let copied = copy_under(&root, r"game\save.dat", "copy.dat", true).unwrap();
+        assert_eq!(copied, 4);
+        assert!(copy_under(&root, r"game\save.dat", "copy.dat", true).is_err());
+        assert!(copy_under(&root, "Game", "nope.dat", false).is_err());
+        move_under(&root, "copy.dat", "final.dat", false).unwrap();
+        assert_eq!(std::fs::read(root.join("final.dat")).unwrap(), b"slot");
+        assert!(!root.join("copy.dat").exists());
+        assert!(move_under(&root, r"..\..\nope", "x", false).is_err());
+        assert!(dir_under(&root, "Game").unwrap().is_dir());
+        assert!(dir_under(&root, r"game\save.dat").is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

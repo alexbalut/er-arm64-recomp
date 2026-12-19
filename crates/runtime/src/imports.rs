@@ -71,6 +71,11 @@ const CONSOLE_MODE_INPUT: u32 = 7;
 const CONSOLE_MODE_OUTPUT: u32 = 3;
 const ERROR_DIR_NOT_EMPTY: u32 = 145;
 const ERROR_DIRECTORY: u32 = 267;
+const ERROR_FILE_EXISTS: u32 = 80;
+const MOVEFILE_REPLACE_EXISTING: u64 = 1;
+const MOVEFILE_COPY_ALLOWED: u64 = 2;
+const FILE_INFO_CB: u64 = 52;
+const TEMP_NAME_CHARS: u64 = 260;
 /// `GetStdHandle(STD_INPUT_HANDLE)`.
 pub const STDIN_HANDLE: u64 = 0x0000_0001_0000_0070;
 /// `GetStdHandle(STD_OUTPUT_HANDLE)`.
@@ -380,6 +385,49 @@ pub const MKDIR_DIR_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 file `note.txt`.
 pub const MKDIR_FILE_RVA: u32 = 0x2320;
 
+/// IAT base of [`guest_program_copy`].
+pub const COPY_IAT: u32 = 0x2048;
+/// IAT base of [`guest_program_end`].
+pub const END_IAT: u32 = 0x2058;
+/// IAT base of [`guest_program_search`].
+pub const SEARCH_IAT: u32 = 0x2060;
+
+/// KERNEL32 names imported by [`guest_program_copy`], in call order.
+pub const COPY_NAMES: &[&str] = &["CopyFileW", "MoveFileW", "MoveFileExW"];
+/// KERNEL32 names imported by [`guest_program_end`], in call order.
+pub const END_NAMES: &[&str] =
+    &["CreateFileW", "SetEndOfFile", "FlushFileBuffers", "GetFileInformationByHandle", "CloseHandle"];
+/// KERNEL32 names imported by [`guest_program_search`], in call order.
+pub const SEARCH_NAMES: &[&str] =
+    &["CreateFileW", "SetFilePointerEx", "CloseHandle", "FindFirstFileExW", "FindClose", "GetTempFileNameW"];
+
+/// `.rdata` UTF-16 source `guest.txt` in [`guest_program_copy`].
+pub const COPY_SRC_RVA: u32 = 0x2300;
+/// `.rdata` UTF-16 destination `copy.txt`.
+pub const COPY_COPY_RVA: u32 = 0x2320;
+/// `.rdata` UTF-16 destination `moved.txt`.
+pub const COPY_MOVED_RVA: u32 = 0x2340;
+/// `.rdata` UTF-16 destination `final.txt`.
+pub const COPY_FINAL_RVA: u32 = 0x2360;
+
+/// `.rdata` UTF-16 file `guest.txt` in [`guest_program_end`].
+pub const END_PATH_RVA: u32 = 0x2300;
+/// `.data` `BY_HANDLE_FILE_INFORMATION`.
+pub const END_INFO_RVA: u32 = 0x3000;
+
+/// `.rdata` UTF-16 file `guest.txt` in [`guest_program_search`].
+pub const SEARCH_PATH_RVA: u32 = 0x2300;
+/// `.rdata` UTF-16 pattern `*`.
+pub const SEARCH_STAR_RVA: u32 = 0x2320;
+/// `.rdata` UTF-16 directory `Game`.
+pub const SEARCH_DIR_RVA: u32 = 0x2340;
+/// `.rdata` UTF-16 prefix `er`.
+pub const SEARCH_PREFIX_RVA: u32 = 0x2360;
+/// `.data` qword written by `SetFilePointerEx`.
+pub const SEARCH_PTR_RVA: u32 = 0x3000;
+/// `.data` `WIN32_FIND_DATAW`, reused as the temp-name buffer after `FindClose`.
+pub const SEARCH_DATA_RVA: u32 = 0x3100;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -503,6 +551,15 @@ enum HostFn {
     CreateDirectoryW,
     RemoveDirectoryW,
     DeleteFileW,
+    CopyFileW,
+    MoveFileW,
+    MoveFileExW,
+    SetEndOfFile,
+    FlushFileBuffers,
+    GetFileInformationByHandle,
+    SetFilePointerEx,
+    FindFirstFileExW,
+    GetTempFileNameW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -701,6 +758,15 @@ impl ThunkTable {
                 HostFn::CreateDirectoryW => Action::CreateDirectoryW,
                 HostFn::RemoveDirectoryW => Action::RemoveDirectoryW,
                 HostFn::DeleteFileW => Action::DeleteFileW,
+                HostFn::CopyFileW => Action::CopyFileW,
+                HostFn::MoveFileW => Action::MoveFileW,
+                HostFn::MoveFileExW => Action::MoveFileExW,
+                HostFn::SetEndOfFile => Action::SetEndOfFile,
+                HostFn::FlushFileBuffers => Action::FlushFileBuffers,
+                HostFn::GetFileInformationByHandle => Action::GetFileInformationByHandle,
+                HostFn::SetFilePointerEx => Action::SetFilePointerEx,
+                HostFn::FindFirstFileExW => Action::FindFirstFileExW,
+                HostFn::GetTempFileNameW => Action::GetTempFileNameW,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -820,6 +886,15 @@ impl ThunkTable {
             Action::CreateDirectoryW => self.create_directory(args, mem_base, mem),
             Action::RemoveDirectoryW => self.remove_directory(args, mem_base, mem),
             Action::DeleteFileW => self.delete_file(args, mem_base, mem),
+            Action::CopyFileW => self.copy_file(args, mem_base, mem),
+            Action::MoveFileW => self.move_file(args, mem_base, mem, 0),
+            Action::MoveFileExW => self.move_file(args, mem_base, mem, args.r8),
+            Action::SetEndOfFile => self.set_end_of_file(args.rcx),
+            Action::FlushFileBuffers => self.flush_buffers(args.rcx),
+            Action::GetFileInformationByHandle => self.file_info(args, mem_base, mem),
+            Action::SetFilePointerEx => self.set_file_pointer_ex(args, mem_base, mem),
+            Action::FindFirstFileExW => self.find_first_ex(args, mem_base, mem),
+            Action::GetTempFileNameW => self.temp_file_name(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1057,6 +1132,33 @@ impl ThunkTable {
                 ),
                 HostFn::DeleteFileW => out.push_str(
                     "      g->gpr[0] = host_delete_file(g, g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::CopyFileW => out.push_str(
+                    "      g->gpr[0] = host_copy_file(g, g->gpr[1], g->gpr[2], g->gpr[8]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::MoveFileW => out.push_str(
+                    "      g->gpr[0] = host_move_file(g, g->gpr[1], g->gpr[2], 0);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::MoveFileExW => out.push_str(
+                    "      g->gpr[0] = host_move_file(g, g->gpr[1], g->gpr[2], g->gpr[8]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::SetEndOfFile => out.push_str(
+                    "      g->gpr[0] = host_set_end(g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::FlushFileBuffers => out.push_str(
+                    "      g->gpr[0] = host_flush(g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetFileInformationByHandle => out.push_str(
+                    "      g->gpr[0] = host_file_info(g, g->gpr[1], g->gpr[2]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::SetFilePointerEx => out.push_str(
+                    "      g->gpr[0] = host_set_pointer_ex(g, g->gpr[1], (int64_t)g->gpr[2], g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::FindFirstFileExW => out.push_str(
+                    "      g->gpr[0] = host_find_first_ex(g, g->gpr[1], g->gpr[2], g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == ~0ull) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetTempFileNameW => out.push_str(
+                    "      g->gpr[0] = host_temp_name(g, g->gpr[1], g->gpr[2], (uint32_t)g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -1557,6 +1659,210 @@ impl ThunkTable {
             Ok(()) => 1,
             Err(err) => {
                 teb::set_last_error(dir_edit_error(&err, file));
+                0
+            }
+        }
+    }
+
+    fn copy_file(&self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
+        let Some(root) = self.file_root.as_deref() else {
+            teb::set_last_error(ERROR_PATH_NOT_FOUND);
+            return 0;
+        };
+        let (Some(src), Some(dst)) = (read_wstr(mem_base, mem, args.rcx), read_wstr(mem_base, mem, args.rdx)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        match crate::files::copy_under(root, &src, &dst, args.r8 != 0) {
+            Ok(_) => 1,
+            Err(err) => {
+                teb::set_last_error(transfer_error(&err, true));
+                0
+            }
+        }
+    }
+
+    fn move_file(&self, args: GuestArgs, mem_base: u64, mem: &[u8], flags: u64) -> u64 {
+        if flags & !(MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED) != 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let Some(root) = self.file_root.as_deref() else {
+            teb::set_last_error(ERROR_PATH_NOT_FOUND);
+            return 0;
+        };
+        let (Some(src), Some(dst)) = (read_wstr(mem_base, mem, args.rcx), read_wstr(mem_base, mem, args.rdx)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let replace = flags & MOVEFILE_REPLACE_EXISTING != 0;
+        match crate::files::move_under(root, &src, &dst, replace) {
+            Ok(()) => 1,
+            Err(err) => {
+                teb::set_last_error(transfer_error(&err, false));
+                0
+            }
+        }
+    }
+
+    fn set_end_of_file(&mut self, handle: u64) -> u64 {
+        let Some(file) = self.open_file.as_mut() else {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        if handle != FILE_HANDLE {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if !file.writable {
+            teb::set_last_error(ERROR_ACCESS_DENIED);
+            return 0;
+        }
+        if file.pos > FILE_READ_CAP {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let mut next = file.bytes.clone();
+        if file.pos > next.len() {
+            next.resize(file.pos, 0);
+        } else {
+            next.truncate(file.pos);
+        }
+        if std::fs::write(&file.path, &next).is_err() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        file.bytes = next;
+        1
+    }
+
+    fn flush_buffers(&self, handle: u64) -> u64 {
+        if self.open_file.is_some() && handle == FILE_HANDLE {
+            return 1;
+        }
+        teb::set_last_error(ERROR_INVALID_HANDLE);
+        0
+    }
+
+    fn file_info(&self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let Some(file) = &self.open_file else {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        if args.rcx != FILE_HANDLE {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if !zero_guest(mem_base, mem, args.rdx, FILE_INFO_CB) {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let size = file.bytes.len() as u64;
+        let ok = write_u32(mem_base, mem, args.rdx, 0x20).is_some()
+            && write_u32(mem_base, mem, args.rdx + 32, (size >> 32) as u32).is_some()
+            && write_u32(mem_base, mem, args.rdx + 36, size as u32).is_some()
+            && write_u32(mem_base, mem, args.rdx + 40, 1).is_some()
+            && write_u32(mem_base, mem, args.rdx + 48, 1).is_some();
+        if !ok {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        1
+    }
+
+    fn set_file_pointer_ex(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let Some(file) = self.open_file.as_mut() else {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        if args.rcx != FILE_HANDLE {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let delta = args.rdx as i64;
+        let origin = match args.r9 as u32 {
+            FILE_BEGIN => 0,
+            FILE_CURRENT => file.pos as i64,
+            FILE_END => file.bytes.len() as i64,
+            _ => {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+        };
+        let Some(next) = origin.checked_add(delta) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if next < 0 || next > file.bytes.len() as i64 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if args.r8 != 0 && write_u64(mem_base, mem, args.r8, next as u64).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        file.pos = next as usize;
+        1
+    }
+
+    fn find_first_ex(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if args.rdx > 1 || args.r9 != 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return INVALID_HANDLE;
+        }
+        let Some(filter) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return INVALID_HANDLE;
+        };
+        if filter != 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return INVALID_HANDLE;
+        }
+        self.find_first(GuestArgs { rdx: args.r8, ..args }, mem_base, mem)
+    }
+
+    fn temp_file_name(&self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if args.r8 > 0xFFFF {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let Some(root) = self.file_root.as_deref() else {
+            teb::set_last_error(ERROR_PATH_NOT_FOUND);
+            return 0;
+        };
+        let (Some(path), Some(prefix)) = (read_wstr(mem_base, mem, args.rcx), read_wstr(mem_base, mem, args.rdx)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if prefix.is_empty() || prefix.contains(['/', '\\']) || prefix.contains("..") {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let dir = match crate::files::dir_under(root, &path) {
+            Ok(dir) => dir,
+            Err(err) => {
+                teb::set_last_error(if err.kind() == io::ErrorKind::InvalidInput {
+                    ERROR_INVALID_PARAMETER
+                } else {
+                    ERROR_PATH_NOT_FOUND
+                });
+                return 0;
+            }
+        };
+        let prefix: String = prefix.chars().take(3).collect();
+        let unique = args.r8 as u32;
+        let id = if unique == 0 { 1 } else { unique };
+        let leaf = format!("{prefix}{id:04x}.TMP");
+        if unique == 0 && std::fs::write(dir.join(&leaf), b"").is_err() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let rel = dir.strip_prefix(root).unwrap_or(dir.as_path());
+        let shown = display_path(&format!("{}/{leaf}", rel.to_string_lossy().replace('\\', "/")));
+        match write_counted_wide(mem_base, mem, args.r9, TEMP_NAME_CHARS, &shown) {
+            WideWrite::Ok(_) => u64::from(id),
+            _ => {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
                 0
             }
         }
@@ -2089,6 +2395,15 @@ enum Action {
     CreateDirectoryW,
     RemoveDirectoryW,
     DeleteFileW,
+    CopyFileW,
+    MoveFileW,
+    MoveFileExW,
+    SetEndOfFile,
+    FlushFileBuffers,
+    GetFileInformationByHandle,
+    SetFilePointerEx,
+    FindFirstFileExW,
+    GetTempFileNameW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -2549,6 +2864,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_sync_support());
     out.push_str(&emit_extra_support());
     out.push_str(&emit_locale_support());
+    out.push_str(&emit_transfer_support());
     out
 }
 
@@ -3280,6 +3596,148 @@ static uint64_t host_delete_file(Guest* g, uint64_t path) {{
     )
 }
 
+fn emit_transfer_support() -> String {
+    format!(
+        r#"static uint64_t host_copy_file(Guest* g, uint64_t src, uint64_t dst, uint64_t fail_if) {{
+  host_io_error = 0;
+  char from[1024];
+  char to[1024];
+  if (!host_root_name(g, src, from) || !host_root_name(g, dst, to)) return 0;
+  struct stat st;
+  if (stat(from, &st) != 0) {{ host_io_error = {not_found}; return 0; }}
+  if (S_ISDIR(st.st_mode)) {{ host_io_error = {denied}; return 0; }}
+  if (fail_if != 0 && stat(to, &st) == 0) {{ host_io_error = {file_exists}; return 0; }}
+  FILE* in = fopen(from, "rb");
+  if (!in) {{ host_io_error = {not_found}; return 0; }}
+  FILE* out = fopen(to, "wb");
+  if (!out) {{ fclose(in); host_io_error = {bad}; return 0; }}
+  char buf[4096];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {{
+    if (fwrite(buf, 1, n, out) != n) {{ fclose(in); fclose(out); host_io_error = {bad}; return 0; }}
+  }}
+  fclose(in);
+  fclose(out);
+  return 1;
+}}
+static uint64_t host_move_file(Guest* g, uint64_t src, uint64_t dst, uint64_t flags) {{
+  host_io_error = 0;
+  if ((flags & ~3ull) != 0) {{ host_io_error = {bad}; return 0; }}
+  char from[1024];
+  char to[1024];
+  if (!host_root_name(g, src, from) || !host_root_name(g, dst, to)) return 0;
+  struct stat st;
+  if (stat(from, &st) != 0) {{ host_io_error = {not_found}; return 0; }}
+  if (stat(to, &st) == 0) {{
+    if ((flags & 1ull) == 0) {{ host_io_error = {exists}; return 0; }}
+    if (S_ISDIR(st.st_mode)) {{ host_io_error = {denied}; return 0; }}
+    if (unlink(to) != 0) {{ host_io_error = {bad}; return 0; }}
+  }}
+  if (rename(from, to) != 0) {{
+    if (errno == EEXIST) host_io_error = {exists};
+    else if (errno == ENOENT) host_io_error = {not_found};
+    else host_io_error = {bad};
+    return 0;
+  }}
+  return 1;
+}}
+static uint64_t host_set_end(uint64_t handle) {{
+  host_io_error = 0;
+  if (!host_file_open || handle != {file_handle}ull) {{ host_io_error = {bad_handle}; return 0; }}
+  if (!host_file_writable) {{ host_io_error = {denied}; return 0; }}
+  if (host_file_pos < 0 || host_file_pos > 4096) {{ host_io_error = {bad}; return 0; }}
+  if (host_file_pos > host_file_len) memset(host_file_bytes + host_file_len, 0, (size_t)(host_file_pos - host_file_len));
+  host_file_len = host_file_pos;
+  FILE* f = fopen(host_file_full, "wb");
+  if (!f) {{ host_io_error = {bad}; return 0; }}
+  if (host_file_len > 0 && fwrite(host_file_bytes, 1, (size_t)host_file_len, f) != (size_t)host_file_len) {{
+    fclose(f);
+    host_io_error = {bad};
+    return 0;
+  }}
+  fclose(f);
+  return 1;
+}}
+static uint64_t host_flush(uint64_t handle) {{
+  host_io_error = 0;
+  if (!host_file_open || handle != {file_handle}ull) {{ host_io_error = {bad_handle}; return 0; }}
+  return 1;
+}}
+static uint64_t host_file_info(Guest* g, uint64_t handle, uint64_t buf) {{
+  host_io_error = 0;
+  if (!host_file_open || handle != {file_handle}ull) {{ host_io_error = {bad_handle}; return 0; }}
+  if (!host_zero(g, buf, 52)) {{ host_io_error = {bad}; return 0; }}
+  if (!host_write_u32(g, buf, 0x20u)) {{ host_io_error = {bad}; return 0; }}
+  if (!host_write_u32(g, buf + 32, (uint32_t)((uint64_t)host_file_len >> 32))) {{ host_io_error = {bad}; return 0; }}
+  if (!host_write_u32(g, buf + 36, (uint32_t)host_file_len)) {{ host_io_error = {bad}; return 0; }}
+  if (!host_write_u32(g, buf + 40, 1u)) {{ host_io_error = {bad}; return 0; }}
+  if (!host_write_u32(g, buf + 48, 1u)) {{ host_io_error = {bad}; return 0; }}
+  return 1;
+}}
+static uint64_t host_set_pointer_ex(Guest* g, uint64_t handle, int64_t dist, uint64_t outp, uint64_t method) {{
+  host_io_error = 0;
+  if (!host_file_open || handle != {file_handle}ull) {{ host_io_error = {bad_handle}; return 0; }}
+  if (dist > 4096 || dist < -4096) {{ host_io_error = {bad}; return 0; }}
+  int64_t origin = 0;
+  if (method == 0) origin = 0;
+  else if (method == 1) origin = host_file_pos;
+  else if (method == 2) origin = host_file_len;
+  else {{ host_io_error = {bad}; return 0; }}
+  int64_t next = origin + dist;
+  if (next < 0 || next > host_file_len) {{ host_io_error = {bad}; return 0; }}
+  if (outp != 0 && !host_write_u64(g, outp, (uint64_t)next)) {{ host_io_error = {bad}; return 0; }}
+  host_file_pos = (int)next;
+  return 1;
+}}
+static uint64_t host_find_first_ex(Guest* g, uint64_t path, uint64_t level, uint64_t data, uint64_t op) {{
+  host_io_error = 0;
+  if (level > 1ull || op != 0) {{ host_io_error = {bad}; return ~0ull; }}
+  uint64_t filter = 1;
+  if (!host_read_u64(g, g->gpr[4] + 0x20ull, &filter) || filter != 0) {{ host_io_error = {bad}; return ~0ull; }}
+  return host_find_first(g, path, data);
+}}
+static uint64_t host_temp_name(Guest* g, uint64_t path, uint64_t prefix, uint32_t unique, uint64_t buf) {{
+  host_io_error = 0;
+  if (unique > 0xffffu) {{ host_io_error = {bad}; return 0; }}
+  if (!host_file_root_set) {{ host_io_error = {missing_path}; return 0; }}
+  char name[260];
+  char pre[260];
+  char full[1024];
+  if (!host_simple_name(g, path, name, 260) || !host_join_root(full, 1024, name)) {{ host_io_error = {bad}; return 0; }}
+  struct stat st;
+  if (stat(full, &st) != 0 || !S_ISDIR(st.st_mode)) {{ host_io_error = {missing_path}; return 0; }}
+  if (!host_simple_name(g, prefix, pre, 260)) {{ host_io_error = {bad}; return 0; }}
+  pre[3] = 0;
+  uint32_t id = unique == 0 ? 1u : unique;
+  char leaf[16];
+  snprintf(leaf, sizeof(leaf), "%s%04x.TMP", pre, id);
+  if (unique == 0) {{
+    char made[1100];
+    int wrote = snprintf(made, sizeof(made), "%s/%s", full, leaf);
+    if (wrote <= 0 || wrote >= (int)sizeof(made)) {{ host_io_error = {bad}; return 0; }}
+    FILE* created = fopen(made, "wb");
+    if (!created) {{ host_io_error = {bad}; return 0; }}
+    fclose(created);
+  }}
+  char rel[520];
+  char shown[260];
+  snprintf(rel, sizeof(rel), "%s/%s", name, leaf);
+  host_display(rel, shown, 260);
+  if (host_write_display(g, buf, 260, shown) == 0 || host_io_error != 0) return 0;
+  return id;
+}}
+"#,
+        not_found = ERROR_FILE_NOT_FOUND,
+        denied = ERROR_ACCESS_DENIED,
+        file_exists = ERROR_FILE_EXISTS,
+        exists = ERROR_ALREADY_EXISTS,
+        bad = ERROR_INVALID_PARAMETER,
+        file_handle = FILE_HANDLE,
+        bad_handle = ERROR_INVALID_HANDLE,
+        missing_path = ERROR_PATH_NOT_FOUND,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -3367,6 +3825,15 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "CreateDirectoryW") => HostFn::CreateDirectoryW,
         ("kernel32" | "kernelbase", "RemoveDirectoryW") => HostFn::RemoveDirectoryW,
         ("kernel32" | "kernelbase", "DeleteFileW") => HostFn::DeleteFileW,
+        ("kernel32" | "kernelbase", "CopyFileW") => HostFn::CopyFileW,
+        ("kernel32" | "kernelbase", "MoveFileW") => HostFn::MoveFileW,
+        ("kernel32" | "kernelbase", "MoveFileExW") => HostFn::MoveFileExW,
+        ("kernel32" | "kernelbase", "SetEndOfFile") => HostFn::SetEndOfFile,
+        ("kernel32" | "kernelbase", "FlushFileBuffers") => HostFn::FlushFileBuffers,
+        ("kernel32" | "kernelbase", "GetFileInformationByHandle") => HostFn::GetFileInformationByHandle,
+        ("kernel32" | "kernelbase", "SetFilePointerEx") => HostFn::SetFilePointerEx,
+        ("kernel32" | "kernelbase", "FindFirstFileExW") => HostFn::FindFirstFileExW,
+        ("kernel32" | "kernelbase", "GetTempFileNameW") => HostFn::GetTempFileNameW,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -3738,6 +4205,22 @@ fn std_handle(id: u64) -> u64 {
 
 fn console_slot(handle: u64) -> Option<usize> {
     STD_HANDLES.iter().position(|slot| *slot == handle)
+}
+
+fn transfer_error(err: &io::Error, copy: bool) -> u32 {
+    match err.kind() {
+        io::ErrorKind::NotFound => ERROR_FILE_NOT_FOUND,
+        io::ErrorKind::AlreadyExists => {
+            if copy {
+                ERROR_FILE_EXISTS
+            } else {
+                ERROR_ALREADY_EXISTS
+            }
+        }
+        io::ErrorKind::PermissionDenied | io::ErrorKind::IsADirectory => ERROR_ACCESS_DENIED,
+        io::ErrorKind::InvalidInput => ERROR_INVALID_PARAMETER,
+        _ => io_error(err),
+    }
 }
 
 fn dir_edit_error(err: &io::Error, deleting_file: bool) -> u32 {
@@ -5304,6 +5787,168 @@ fn mkdir_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// Synthetic program that copies a file and renames it twice. This is not a game binary.
+pub fn guest_program_copy() -> Vec<u8> {
+    let src = utf16_z("guest.txt");
+    let copy = utf16_z("copy.txt");
+    let moved = utf16_z("moved.txt");
+    let final_name = utf16_z("final.txt");
+    build_guest(
+        "KERNEL32.dll",
+        COPY_NAMES,
+        &copy_code(),
+        &[
+            (COPY_SRC_RVA, src.as_slice()),
+            (COPY_COPY_RVA, copy.as_slice()),
+            (COPY_MOVED_RVA, moved.as_slice()),
+            (COPY_FINAL_RVA, final_name.as_slice()),
+        ],
+        &[],
+    )
+}
+
+fn copy_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| COPY_IAT + index * 8;
+    a.lea(0x0D, COPY_SRC_RVA);
+    a.lea(0x15, COPY_COPY_RVA);
+    a.bytes(&[0x45, 0x33, 0xC0]);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(1, &mut fail);
+    a.lea(0x0D, COPY_COPY_RVA);
+    a.lea(0x15, COPY_MOVED_RVA);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.lea(0x0D, COPY_MOVED_RVA);
+    a.lea(0x15, COPY_FINAL_RVA);
+    a.bytes(&[0x45, 0x33, 0xC0]);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that truncates an open file and reads its information.
+/// This is not a game binary.
+pub fn guest_program_end() -> Vec<u8> {
+    let path = utf16_z("guest.txt");
+    build_guest("KERNEL32.dll", END_NAMES, &end_code(), &[(END_PATH_RVA, path.as_slice())], &[])
+}
+
+fn end_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| END_IAT + index * 8;
+    a.lea(0x0D, END_PATH_RVA);
+    a.mov_imm32(false, 2, (GENERIC_READ | GENERIC_WRITE) as u32);
+    a.bytes(&[0x45, 0x33, 0xC0, 0x45, 0x33, 0xC9]);
+    a.mov_imm32(false, 0, OPEN_EXISTING as u32);
+    a.store_rsp_rax(0x20);
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x28);
+    a.store_rsp_rax(0x30);
+    a.call_iat(slot(0));
+    a.cmp_rax_u64(FILE_HANDLE, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.lea(0x15, END_INFO_RVA);
+    a.call_iat(slot(3));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(END_INFO_RVA);
+    a.bytes(&[0x83, 0xF8, 0x20]);
+    fail.push(a.jcc32(5));
+    a.mov_eax_rip(END_INFO_RVA + 36);
+    a.fail_if_rax_nonzero(&mut fail);
+
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.call_iat(slot(4));
+    a.cmp_rax_i8(1, &mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that seeks, lists, and forms a temp name. This is not a game binary.
+pub fn guest_program_search() -> Vec<u8> {
+    let path = utf16_z("guest.txt");
+    let star = utf16_z("*");
+    let dir = utf16_z("Game");
+    let prefix = utf16_z("er");
+    build_guest(
+        "KERNEL32.dll",
+        SEARCH_NAMES,
+        &search_code(),
+        &[
+            (SEARCH_PATH_RVA, path.as_slice()),
+            (SEARCH_STAR_RVA, star.as_slice()),
+            (SEARCH_DIR_RVA, dir.as_slice()),
+            (SEARCH_PREFIX_RVA, prefix.as_slice()),
+        ],
+        &[],
+    )
+}
+
+fn search_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| SEARCH_IAT + index * 8;
+    a.lea(0x0D, SEARCH_PATH_RVA);
+    a.mov_imm32(false, 2, GENERIC_READ as u32);
+    a.bytes(&[0x45, 0x33, 0xC0, 0x45, 0x33, 0xC9]);
+    a.mov_imm32(false, 0, OPEN_EXISTING as u32);
+    a.store_rsp_rax(0x20);
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x28);
+    a.store_rsp_rax(0x30);
+    a.call_iat(slot(0));
+    a.cmp_rax_u64(FILE_HANDLE, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.mov_imm32(false, 2, 1);
+    a.lea_rex(0x4C, 0x05, SEARCH_PTR_RVA);
+    a.bytes(&[0x45, 0x33, 0xC9]);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_rax_rip(SEARCH_PTR_RVA);
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.lea(0x0D, SEARCH_STAR_RVA);
+    a.bytes(&[0x33, 0xD2]);
+    a.lea_rex(0x4C, 0x05, SEARCH_DATA_RVA);
+    a.bytes(&[0x45, 0x33, 0xC9]);
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x20);
+    a.store_rsp_rax(0x28);
+    a.call_iat(slot(3));
+    a.cmp_rax_u64(FIND_HANDLE, &mut fail);
+
+    a.mov_rcx_u64(FIND_HANDLE);
+    a.call_iat(slot(4));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.lea(0x0D, SEARCH_DIR_RVA);
+    a.lea(0x15, SEARCH_PREFIX_RVA);
+    a.mov_imm32(true, 0, 1);
+    a.lea_rex(0x4C, 0x0D, SEARCH_DATA_RVA);
+    a.call_iat(slot(5));
+    a.cmp_rax_i8(1, &mut fail);
+    a.movzx_eax_word_rip(SEARCH_DATA_RVA);
+    a.bytes(&[0x83, 0xF8, b'\\']);
+    fail.push(a.jcc32(5));
+    a.ret_42(fail)
+}
+
 fn hint_span(name: &str) -> u32 {
     let n = 2 + name.len() + 1;
     (n + (n & 1)) as u32
@@ -6831,6 +7476,246 @@ mod tests {
         std::fs::write(root.join("Save").join("a.txt"), b"z").unwrap();
         assert_eq!(table.invoke(MKDIR_IAT + 16, dir, base, &mut mem), 0);
         assert_eq!(teb::get_last_error(), ERROR_DIR_NOT_EMPTY);
+        assert!(table.log().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn wide_text(mem: &[u8], rva: usize) -> String {
+        let mut out = String::new();
+        let mut at = rva;
+        while at + 1 < mem.len() {
+            let unit = u16::from_le_bytes([mem[at], mem[at + 1]]);
+            if unit == 0 {
+                break;
+            }
+            out.push(char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}'));
+            at += 2;
+        }
+        out
+    }
+
+    #[test]
+    fn copy_thunks_transfer_files_under_the_root() {
+        let _reset = ResetLastError;
+        let file = guest_program_copy();
+        assert!(copy_code().len() <= 0x400, "code {}", copy_code().len());
+        assert_eq!(import_names(&file), COPY_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, COPY_IAT);
+        let root = std::env::temp_dir().join(format!("er-runtime-copy-thunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("guest.txt"), b"Hi").unwrap();
+        std::fs::create_dir(root.join("Save")).unwrap();
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let src = GuestArgs { rcx: base + COPY_SRC_RVA as u64, rdx: base + COPY_COPY_RVA as u64, ..GuestArgs::default() };
+        assert_eq!(table.invoke(COPY_IAT, src, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_PATH_NOT_FOUND);
+        table.set_file_root(&root);
+        put_wstr(&mut mem, 0x2500, "missing.txt");
+        assert_eq!(
+            table.invoke(COPY_IAT, GuestArgs { rcx: base + 0x2500, ..src }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_FILE_NOT_FOUND);
+        put_wstr(&mut mem, 0x2500, "Save");
+        assert_eq!(
+            table.invoke(COPY_IAT, GuestArgs { rcx: base + 0x2500, ..src }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_ACCESS_DENIED);
+        put_wstr(&mut mem, 0x2500, r"..\..\nope");
+        assert_eq!(
+            table.invoke(COPY_IAT, GuestArgs { rcx: base + 0x2500, ..src }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(COPY_IAT, src, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(std::fs::read(root.join("copy.txt")).unwrap(), b"Hi");
+        assert_eq!(table.invoke(COPY_IAT, GuestArgs { r8: 1, ..src }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_FILE_EXISTS);
+        std::fs::write(root.join("moved.txt"), b"old").unwrap();
+        let collide = GuestArgs { rcx: base + COPY_COPY_RVA as u64, rdx: base + COPY_MOVED_RVA as u64, ..GuestArgs::default() };
+        assert_eq!(table.invoke(COPY_IAT + 8, collide, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_ALREADY_EXISTS);
+        assert_eq!(
+            table.invoke(COPY_IAT + 16, GuestArgs { r8: 4, ..collide }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(COPY_IAT + 16, GuestArgs { r8: 1, ..collide }, base, &mut mem), 1);
+        assert!(!root.join("copy.txt").exists());
+        assert_eq!(std::fs::read(root.join("moved.txt")).unwrap(), b"Hi");
+        let finish = GuestArgs { rcx: base + COPY_MOVED_RVA as u64, rdx: base + COPY_FINAL_RVA as u64, r8: MOVEFILE_COPY_ALLOWED, ..GuestArgs::default() };
+        assert_eq!(table.invoke(COPY_IAT + 16, finish, base, &mut mem), 1);
+        assert_eq!(std::fs::read(root.join("final.txt")).unwrap(), b"Hi");
+        assert!(!root.join("moved.txt").exists());
+        assert!(table.log().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn end_thunks_truncate_and_describe_the_open_file() {
+        let _reset = ResetLastError;
+        let file = guest_program_end();
+        assert!(end_code().len() <= 0x400, "code {}", end_code().len());
+        assert_eq!(import_names(&file), END_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, END_IAT);
+        let root = std::env::temp_dir().join(format!("er-runtime-end-thunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("guest.txt"), b"Hi").unwrap();
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let rsp = base + 0x3E00;
+        mem[0x3E20..0x3E28].copy_from_slice(&OPEN_EXISTING.to_le_bytes());
+        let path = base + END_PATH_RVA as u64;
+        let open = GuestArgs { rcx: path, rdx: GENERIC_READ, rsp, ..GuestArgs::default() };
+        assert_eq!(table.invoke(END_IAT, open, base, &mut mem), INVALID_HANDLE);
+        assert_eq!(teb::get_last_error(), ERROR_PATH_NOT_FOUND);
+        table.set_file_root(&root);
+        assert_eq!(table.invoke(END_IAT, open, base, &mut mem), FILE_HANDLE);
+        assert_eq!(table.invoke(END_IAT + 8, GuestArgs { rcx: FILE_HANDLE, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_ACCESS_DENIED);
+        assert_eq!(std::fs::read(root.join("guest.txt")).unwrap(), b"Hi");
+        assert_eq!(table.invoke(END_IAT + 32, GuestArgs { rcx: FILE_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+        let writable = GuestArgs { rcx: path, rdx: GENERIC_READ | GENERIC_WRITE, rsp, ..GuestArgs::default() };
+        assert_eq!(table.invoke(END_IAT, writable, base, &mut mem), FILE_HANDLE);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(END_IAT + 8, GuestArgs { rcx: FILE_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert!(std::fs::read(root.join("guest.txt")).unwrap().is_empty());
+        assert_eq!(table.invoke(END_IAT + 16, GuestArgs { rcx: FILE_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        let info = GuestArgs { rcx: FILE_HANDLE, rdx: base + END_INFO_RVA as u64, ..GuestArgs::default() };
+        assert_eq!(table.invoke(END_IAT + 24, info, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u32::from_le_bytes(mem[0x3000..0x3004].try_into().unwrap()), 0x20);
+        assert_eq!(u32::from_le_bytes(mem[0x3020..0x3024].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(mem[0x3024..0x3028].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(mem[0x3028..0x302C].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x3030..0x3034].try_into().unwrap()), 1);
+        assert_eq!(table.invoke(END_IAT + 8, GuestArgs { rcx: 1, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.invoke(END_IAT + 16, GuestArgs { rcx: 1, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.invoke(END_IAT + 24, GuestArgs { rcx: 1, ..info }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.invoke(END_IAT + 24, GuestArgs { rdx: 0, ..info }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(END_IAT + 32, GuestArgs { rcx: FILE_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert!(table.log().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_thunks_seek_list_and_name_a_temp_file() {
+        let _reset = ResetLastError;
+        let file = guest_program_search();
+        assert!(search_code().len() <= 0x400, "code {}", search_code().len());
+        assert_eq!(import_names(&file), SEARCH_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, SEARCH_IAT);
+        let root = std::env::temp_dir().join(format!("er-runtime-search-thunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Game")).unwrap();
+        std::fs::write(root.join("guest.txt"), b"Hi").unwrap();
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let rsp = base + 0x3E00;
+        mem[0x3E20..0x3E28].copy_from_slice(&OPEN_EXISTING.to_le_bytes());
+        let open = GuestArgs { rcx: base + SEARCH_PATH_RVA as u64, rdx: GENERIC_READ, rsp, ..GuestArgs::default() };
+        let temp_early = GuestArgs {
+            rcx: base + SEARCH_DIR_RVA as u64,
+            rdx: base + SEARCH_PREFIX_RVA as u64,
+            r8: 1,
+            r9: base + SEARCH_DATA_RVA as u64,
+            ..GuestArgs::default()
+        };
+        assert_eq!(table.invoke(SEARCH_IAT + 40, temp_early, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_PATH_NOT_FOUND);
+        table.set_file_root(&root);
+        assert_eq!(table.invoke(SEARCH_IAT, open, base, &mut mem), FILE_HANDLE);
+        let seek = GuestArgs {
+            rcx: FILE_HANDLE,
+            rdx: 1,
+            r8: base + SEARCH_PTR_RVA as u64,
+            r9: u64::from(FILE_BEGIN),
+            ..GuestArgs::default()
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(SEARCH_IAT + 8, seek, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u64::from_le_bytes(mem[0x3000..0x3008].try_into().unwrap()), 1);
+        assert_eq!(table.invoke(SEARCH_IAT + 8, GuestArgs { r8: 0, r9: u64::from(FILE_CURRENT), rdx: 0, ..seek }, base, &mut mem), 1);
+        assert_eq!(u64::from_le_bytes(mem[0x3000..0x3008].try_into().unwrap()), 1);
+        assert_eq!(table.invoke(SEARCH_IAT + 8, GuestArgs { rdx: 5, r9: u64::from(FILE_BEGIN), ..seek }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(SEARCH_IAT + 8, GuestArgs { r9: 3, ..seek }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(SEARCH_IAT + 8, GuestArgs { rcx: 1, ..seek }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.invoke(SEARCH_IAT + 16, GuestArgs { rcx: FILE_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+
+        let data = base + SEARCH_DATA_RVA as u64;
+        let found = GuestArgs { rcx: base + SEARCH_STAR_RVA as u64, rdx: 0, r8: data, r9: 0, rsp, ..GuestArgs::default() };
+        mem[0x3E20..0x3E28].copy_from_slice(&1u64.to_le_bytes());
+        assert_eq!(table.invoke(SEARCH_IAT + 24, found, base, &mut mem), INVALID_HANDLE);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        mem[0x3E20..0x3E28].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(table.invoke(SEARCH_IAT + 24, GuestArgs { rdx: 2, ..found }, base, &mut mem), INVALID_HANDLE);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(SEARCH_IAT + 24, GuestArgs { r9: 1, ..found }, base, &mut mem), INVALID_HANDLE);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(SEARCH_IAT + 24, found, base, &mut mem), FIND_HANDLE);
+        assert_eq!(table.invoke(SEARCH_IAT + 24, GuestArgs { rdx: 1, ..found }, base, &mut mem), INVALID_HANDLE);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(SEARCH_IAT + 32, GuestArgs { rcx: FIND_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+
+        let temp = GuestArgs {
+            rcx: base + SEARCH_DIR_RVA as u64,
+            rdx: base + SEARCH_PREFIX_RVA as u64,
+            r8: 1,
+            r9: data,
+            ..GuestArgs::default()
+        };
+        put_wstr(&mut mem, 0x2500, "Missing");
+        assert_eq!(table.invoke(SEARCH_IAT + 40, GuestArgs { rcx: base + 0x2500, ..temp }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_PATH_NOT_FOUND);
+        assert_eq!(table.invoke(SEARCH_IAT + 40, GuestArgs { rcx: 0, ..temp }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        put_wstr(&mut mem, 0x2500, r"..\..\nope");
+        assert_eq!(table.invoke(SEARCH_IAT + 40, GuestArgs { rcx: base + 0x2500, ..temp }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        put_wstr(&mut mem, 0x2520, "");
+        assert_eq!(table.invoke(SEARCH_IAT + 40, GuestArgs { rdx: base + 0x2520, ..temp }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(SEARCH_IAT + 40, GuestArgs { r8: 0x1_0000, ..temp }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(SEARCH_IAT + 40, temp, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(wide_text(&mem, SEARCH_DATA_RVA as usize), r"\Game\er0001.TMP");
+        assert!(!root.join("Game").join("er0001.TMP").exists());
+        assert_eq!(table.invoke(SEARCH_IAT + 40, GuestArgs { r8: 0, ..temp }, base, &mut mem), 1);
+        assert_eq!(std::fs::read(root.join("Game").join("er0001.TMP")).unwrap(), b"");
+        put_wstr(&mut mem, 0x2520, "toolong");
+        assert_eq!(
+            table.invoke(SEARCH_IAT + 40, GuestArgs { rdx: base + 0x2520, r8: 2, ..temp }, base, &mut mem),
+            2
+        );
+        assert_eq!(wide_text(&mem, SEARCH_DATA_RVA as usize), r"\Game\too0002.TMP");
+        assert!(!root.join("Game").join("too0002.TMP").exists());
         assert!(table.log().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
