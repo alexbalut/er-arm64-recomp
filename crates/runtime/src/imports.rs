@@ -128,6 +128,15 @@ const ERROR_OPERATION_ABORTED: u32 = 995;
 const ERROR_IO_INCOMPLETE: u32 = 996;
 const OVERLAPPED_CB: u64 = 32;
 const CANCEL_CAP: usize = 8;
+const HANDLE_FLAG_INHERIT: u32 = 1;
+const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 2;
+const HANDLE_FLAG_MASK: u32 = HANDLE_FLAG_INHERIT | HANDLE_FLAG_PROTECT_FROM_CLOSE;
+const DUPLICATE_CLOSE_SOURCE: u32 = 1;
+const DUPLICATE_SAME_ACCESS: u32 = 2;
+const DUPLICATE_OPTIONS: u32 = DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS;
+const DUP_CAP: usize = 4;
+const DUP_HANDLE_BASE: u64 = 0x0000_0001_0000_00B0;
+const FLAG_CAP: usize = 16;
 const INVALID_HANDLE: u64 = u64::MAX;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
@@ -562,6 +571,17 @@ pub const IO_OVERLAPPED_RVA: u32 = 0x3020;
 /// `.data` byte-count dword. `GetOverlappedResult` leaves it unchanged.
 pub const IO_TRANSFERRED_RVA: u32 = 0x3040;
 
+/// IAT base of [`guest_program_handle`].
+pub const HANDLE_IAT: u32 = 0x2048;
+/// KERNEL32 names imported by [`guest_program_handle`], in call order.
+pub const HANDLE_NAMES: &[&str] = &["CreatePipe", "DuplicateHandle", "SetHandleInformation"];
+/// `.data` read handle filled by `CreatePipe` in [`guest_program_handle`].
+pub const HANDLE_READ_RVA: u32 = 0x3000;
+/// `.data` write handle filled by `CreatePipe` in [`guest_program_handle`].
+pub const HANDLE_WRITE_RVA: u32 = 0x3008;
+/// `.data` handle filled by `DuplicateHandle`.
+pub const HANDLE_DUP_RVA: u32 = 0x3010;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -713,6 +733,8 @@ enum HostFn {
     GetDiskFreeSpaceW,
     CancelIo,
     GetOverlappedResult,
+    DuplicateHandle,
+    SetHandleInformation,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -781,6 +803,13 @@ struct GuestPipe {
     write: u64,
 }
 
+/// A `DuplicateHandle` result. The source is recorded and is not a second cursor.
+#[allow(dead_code)]
+struct GuestDup {
+    handle: u64,
+    source: u64,
+}
+
 /// One thunk per IAT slot, plus a log of imports this runtime does not implement.
 #[derive(Default)]
 pub struct ThunkTable {
@@ -806,6 +835,8 @@ pub struct ThunkTable {
     ctrl_handlers: Vec<u64>,
     pipes: Vec<GuestPipe>,
     cancelled: Vec<u64>,
+    dups: Vec<GuestDup>,
+    info: Vec<(u64, u32)>,
 }
 
 impl ThunkTable {
@@ -850,6 +881,8 @@ impl ThunkTable {
             ctrl_handlers: Vec::new(),
             pipes: Vec::new(),
             cancelled: Vec::new(),
+            dups: Vec::new(),
+            info: Vec::new(),
         })
     }
 
@@ -970,6 +1003,8 @@ impl ThunkTable {
                 HostFn::GetDiskFreeSpaceW => Action::GetDiskFreeSpaceW,
                 HostFn::CancelIo => Action::CancelIo,
                 HostFn::GetOverlappedResult => Action::GetOverlappedResult,
+                HostFn::DuplicateHandle => Action::DuplicateHandle,
+                HostFn::SetHandleInformation => Action::SetHandleInformation,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1117,6 +1152,8 @@ impl ThunkTable {
             Action::GetDiskFreeSpaceW => self.disk_free(args, mem_base, mem),
             Action::CancelIo => self.cancel_io(args.rcx),
             Action::GetOverlappedResult => self.overlapped_result(args, mem_base, mem),
+            Action::DuplicateHandle => self.duplicate(args, mem_base, mem),
+            Action::SetHandleInformation => self.set_information(args.rcx, args.rdx, args.r8),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1434,6 +1471,12 @@ impl ThunkTable {
                 ),
                 HostFn::GetOverlappedResult => out.push_str(
                     "      g->gpr[0] = host_overlapped(g, g->gpr[1], g->gpr[2], g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::DuplicateHandle => out.push_str(
+                    "      g->gpr[0] = host_duplicate(g, g->gpr[1], g->gpr[2], g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::SetHandleInformation => out.push_str(
+                    "      g->gpr[0] = host_set_information(g->gpr[1], (uint32_t)g->gpr[2], (uint32_t)g->gpr[8]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -2253,6 +2296,106 @@ impl ThunkTable {
         0
     }
 
+    fn flag_value(&self, handle: u64) -> u32 {
+        self.info.iter().find(|slot| slot.0 == handle).map(|slot| slot.1).unwrap_or(0)
+    }
+
+    fn store_flags(&mut self, handle: u64, flags: u32) -> bool {
+        if let Some(slot) = self.info.iter_mut().find(|slot| slot.0 == handle) {
+            slot.1 = flags;
+            return true;
+        }
+        if self.info.len() >= FLAG_CAP {
+            return false;
+        }
+        self.info.push((handle, flags));
+        true
+    }
+
+    fn known_handle(&self, handle: u64) -> bool {
+        self.io_handle(handle) || self.dups.iter().any(|dup| dup.handle == handle) || self.std_handles.contains(&handle)
+    }
+
+    fn duplicate(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if args.rcx != CURRENT_PROCESS || args.r8 != CURRENT_PROCESS {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if !self.known_handle(args.rdx) {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if guest_off(mem_base, mem.len(), args.r9, 8).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let Some(access) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let Some(inherit) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x28)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let Some(options) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x30)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let access = access as u32;
+        let options = options as u32;
+        if options & !DUPLICATE_OPTIONS != 0 || (options & DUPLICATE_SAME_ACCESS == 0 && access != 0) {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let close_source = options & DUPLICATE_CLOSE_SOURCE != 0;
+        if close_source && (args.rdx != FILE_HANDLE || self.open_file.is_none()) {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if close_source && self.flag_value(args.rdx) & HANDLE_FLAG_PROTECT_FROM_CLOSE != 0 {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if self.dups.len() >= DUP_CAP || self.info.len() >= FLAG_CAP {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let handle = DUP_HANDLE_BASE + self.dups.len() as u64;
+        if write_u64(mem_base, mem, args.r9, handle).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let flags = if (inherit as u32) != 0 { HANDLE_FLAG_INHERIT } else { 0 };
+        self.dups.push(GuestDup { handle, source: args.rdx });
+        if !self.store_flags(handle, flags) {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if close_source {
+            self.open_file = None;
+        }
+        1
+    }
+
+    fn set_information(&mut self, handle: u64, mask: u64, flags: u64) -> u64 {
+        if !self.known_handle(handle) {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let mask = mask as u32;
+        let flags = flags as u32;
+        if mask & !HANDLE_FLAG_MASK != 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let next = (self.flag_value(handle) & !mask) | (flags & mask);
+        if !self.store_flags(handle, next) {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        1
+    }
+
     fn create_directory(&self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
         if args.rdx != 0 {
             teb::set_last_error(ERROR_INVALID_PARAMETER);
@@ -2545,7 +2688,12 @@ impl ThunkTable {
     }
 
     fn close_handle(&mut self, handle: u64) -> u64 {
-        if handle == FILE_HANDLE && self.open_file.take().is_some() {
+        if handle == FILE_HANDLE && self.open_file.is_some() {
+            if self.flag_value(handle) & HANDLE_FLAG_PROTECT_FROM_CLOSE != 0 {
+                teb::set_last_error(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+            self.open_file = None;
             return 1;
         }
         teb::set_last_error(ERROR_INVALID_HANDLE);
@@ -3065,6 +3213,8 @@ enum Action {
     GetDiskFreeSpaceW,
     CancelIo,
     GetOverlappedResult,
+    DuplicateHandle,
+    SetHandleInformation,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -3468,9 +3618,11 @@ static uint64_t host_write_file(Guest* g, uint64_t handle, uint64_t src, uint64_
   if (!host_write_u32(g, written, (uint32_t)count)) {{ host_io_error = {bad}; return 0; }}
   return 1;
 }}
+static int host_handle_protected(uint64_t handle);
 static uint64_t host_close_handle(uint64_t handle) {{
   host_io_error = 0;
   if (host_file_open && handle == {file_handle}ull) {{
+    if (host_handle_protected(handle)) {{ host_io_error = {bad_handle}; return 0; }}
     host_file_open = 0;
     host_file_len = 0;
     host_file_pos = 0;
@@ -3532,6 +3684,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_pipe_support());
     out.push_str(&emit_disk_support());
     out.push_str(&emit_io_support());
+    out.push_str(&emit_handle_support());
     out
 }
 
@@ -4907,6 +5060,99 @@ static uint64_t host_overlapped(Guest* g, uint64_t handle, uint64_t overlapped, 
     )
 }
 
+fn emit_handle_support() -> String {
+    format!(
+        r#"static uint64_t host_dup_source[4];
+static uint64_t host_dup_handle[4];
+static int host_dup_n;
+static uint64_t host_flag_handle[16];
+static uint32_t host_flag_value[16];
+static int host_flag_n;
+static uint32_t host_flag_get(uint64_t handle) {{
+  for (int i = 0; i < host_flag_n; i++) if (host_flag_handle[i] == handle) return host_flag_value[i];
+  return 0;
+}}
+static int host_store_flags(uint64_t handle, uint32_t flags) {{
+  for (int i = 0; i < host_flag_n; i++) {{
+    if (host_flag_handle[i] == handle) {{ host_flag_value[i] = flags; return 1; }}
+  }}
+  if (host_flag_n >= {flag_cap}) return 0;
+  host_flag_handle[host_flag_n] = handle;
+  host_flag_value[host_flag_n++] = flags;
+  return 1;
+}}
+static int host_handle_protected(uint64_t handle) {{
+  return (host_flag_get(handle) & {protect}u) != 0;
+}}
+static int host_is_dup(uint64_t handle) {{
+  for (int i = 0; i < host_dup_n; i++) if (host_dup_handle[i] == handle) return 1;
+  return 0;
+}}
+static int host_is_std(uint64_t handle) {{
+  for (int i = 0; i < 3; i++) if (host_std_value[i] == handle) return 1;
+  return 0;
+}}
+static int host_known_handle(uint64_t handle) {{
+  return host_io_handle(handle) || host_is_dup(handle) || host_is_std(handle);
+}}
+static uint64_t host_duplicate(Guest* g, uint64_t process, uint64_t source, uint64_t target_process, uint64_t out_ptr) {{
+  host_io_error = 0;
+  if (process != {current}ull || target_process != {current}ull) {{ host_io_error = {bad_handle}; return 0; }}
+  if (!host_known_handle(source)) {{ host_io_error = {bad_handle}; return 0; }}
+  uint64_t ignore = 0;
+  if (!host_range(g, out_ptr, 8, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  uint64_t access = 1;
+  uint64_t inherit = 1;
+  uint64_t options = 1;
+  if (!host_read_u64(g, g->gpr[4] + 0x20ull, &access) || !host_read_u64(g, g->gpr[4] + 0x28ull, &inherit) || !host_read_u64(g, g->gpr[4] + 0x30ull, &options)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  uint32_t access32 = (uint32_t)access;
+  uint32_t options32 = (uint32_t)options;
+  if ((options32 & ~{options_mask}u) != 0 || ((options32 & {same_access}u) == 0 && access32 != 0)) {{ host_io_error = {bad}; return 0; }}
+  int close_source = (options32 & {close_source}u) != 0;
+  if (close_source && (source != {file_handle}ull || !host_file_open)) {{ host_io_error = {bad}; return 0; }}
+  if (close_source && host_handle_protected(source)) {{ host_io_error = {bad_handle}; return 0; }}
+  if (host_dup_n >= {dup_cap} || host_flag_n >= {flag_cap}) {{ host_io_error = {bad}; return 0; }}
+  uint64_t handle = {dup_base}ull + (uint64_t)host_dup_n;
+  if (!host_write_u64(g, out_ptr, handle)) {{ host_io_error = {bad}; return 0; }}
+  uint32_t flags = ((uint32_t)inherit) != 0 ? {inherit_flag}u : 0;
+  host_dup_source[host_dup_n] = source;
+  host_dup_handle[host_dup_n++] = handle;
+  if (host_dup_source[host_dup_n - 1] != source || !host_store_flags(handle, flags)) {{ host_io_error = {bad}; return 0; }}
+  if (close_source) {{
+    host_file_open = 0;
+    host_file_len = 0;
+    host_file_pos = 0;
+  }}
+  return 1;
+}}
+static uint64_t host_set_information(uint64_t handle, uint32_t mask, uint32_t flags) {{
+  host_io_error = 0;
+  if (!host_known_handle(handle)) {{ host_io_error = {bad_handle}; return 0; }}
+  if ((mask & ~{flag_mask}u) != 0) {{ host_io_error = {bad}; return 0; }}
+  uint32_t next = (host_flag_get(handle) & ~mask) | (flags & mask);
+  if (!host_store_flags(handle, next)) {{ host_io_error = {bad}; return 0; }}
+  return 1;
+}}
+"#,
+        flag_cap = FLAG_CAP,
+        protect = HANDLE_FLAG_PROTECT_FROM_CLOSE,
+        current = CURRENT_PROCESS,
+        bad_handle = ERROR_INVALID_HANDLE,
+        bad = ERROR_INVALID_PARAMETER,
+        options_mask = DUPLICATE_OPTIONS,
+        same_access = DUPLICATE_SAME_ACCESS,
+        close_source = DUPLICATE_CLOSE_SOURCE,
+        file_handle = FILE_HANDLE,
+        dup_cap = DUP_CAP,
+        dup_base = DUP_HANDLE_BASE,
+        inherit_flag = HANDLE_FLAG_INHERIT,
+        flag_mask = HANDLE_FLAG_MASK,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -5022,6 +5268,8 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "GetDiskFreeSpaceW") => HostFn::GetDiskFreeSpaceW,
         ("kernel32" | "kernelbase", "CancelIo") => HostFn::CancelIo,
         ("kernel32" | "kernelbase", "GetOverlappedResult") => HostFn::GetOverlappedResult,
+        ("kernel32" | "kernelbase", "DuplicateHandle") => HostFn::DuplicateHandle,
+        ("kernel32" | "kernelbase", "SetHandleInformation") => HostFn::SetHandleInformation,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -7696,6 +7944,47 @@ fn io_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// Synthetic program that duplicates a pipe inside the current process.
+/// The copy is a recorded handle, not a second cursor.
+pub fn guest_program_handle() -> Vec<u8> {
+    build_guest("KERNEL32.dll", HANDLE_NAMES, &handle_code(), &[], &[])
+}
+
+fn handle_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| HANDLE_IAT + index * 8;
+    a.lea(0x0D, HANDLE_READ_RVA);
+    a.lea(0x15, HANDLE_WRITE_RVA);
+    a.bytes(&[0x45, 0x33, 0xC0, 0x45, 0x33, 0xC9]);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x20);
+    a.mov_imm32(false, 0, 1);
+    a.store_rsp_rax(0x28);
+    a.mov_imm32(false, 0, DUPLICATE_SAME_ACCESS);
+    a.store_rsp_rax(0x30);
+    a.mov_rax_rip(HANDLE_READ_RVA);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+    a.lea_rex(0x4C, 0x0D, HANDLE_DUP_RVA);
+    a.mov_rcx_u64(CURRENT_PROCESS);
+    a.bytes(&[0x49, 0x89, 0xC8, 0x48, 0x89, 0xDA]);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_rax_rip(HANDLE_DUP_RVA);
+    a.cmp_rax_u64(DUP_HANDLE_BASE, &mut fail);
+
+    a.mov_rax_rip(HANDLE_DUP_RVA);
+    a.bytes(&[0x48, 0x89, 0xC1]);
+    a.mov_imm32(false, 2, HANDLE_FLAG_PROTECT_FROM_CLOSE);
+    a.mov_imm32(true, 0, HANDLE_FLAG_PROTECT_FROM_CLOSE);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+    a.ret_42(fail)
+}
+
 fn hint_span(name: &str) -> u32 {
     let n = 2 + name.len() + 1;
     (n + (n & 1)) as u32
@@ -10126,5 +10415,171 @@ mod tests {
         assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
         assert!(table.log().is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn handle_thunks_duplicate_in_process_and_record_flags() {
+        fn flags_of(table: &ThunkTable, handle: u64) -> u32 {
+            table.info.iter().find(|slot| slot.0 == handle).map(|slot| slot.1).unwrap_or(0)
+        }
+        fn put_stack(mem: &mut [u8], access: u64, inherit: u64, options: u64) {
+            mem[0x3E20..0x3E28].copy_from_slice(&access.to_le_bytes());
+            mem[0x3E28..0x3E30].copy_from_slice(&inherit.to_le_bytes());
+            mem[0x3E30..0x3E38].copy_from_slice(&options.to_le_bytes());
+        }
+
+        let _reset = ResetLastError;
+        let file = guest_program_handle();
+        assert!(handle_code().len() <= 0x400, "code {}", handle_code().len());
+        assert_eq!(import_names(&file), HANDLE_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, HANDLE_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let rsp = base + 0x3E00;
+        mem[0x3010..0x3018].copy_from_slice(&u64::MAX.to_le_bytes());
+        put_stack(&mut mem, 0, 0, u64::from(DUPLICATE_SAME_ACCESS));
+        let missing = GuestArgs {
+            rcx: CURRENT_PROCESS,
+            rdx: FILE_HANDLE,
+            r8: CURRENT_PROCESS,
+            r9: base + HANDLE_DUP_RVA as u64,
+            rsp,
+        };
+        assert_eq!(table.invoke(HANDLE_IAT + 8, missing, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(u64::from_le_bytes(mem[0x3010..0x3018].try_into().unwrap()), u64::MAX);
+
+        let opened = GuestArgs {
+            rcx: base + HANDLE_READ_RVA as u64,
+            rdx: base + HANDLE_WRITE_RVA as u64,
+            ..GuestArgs::default()
+        };
+        assert_eq!(table.invoke(HANDLE_IAT, opened, base, &mut mem), 1);
+        let pipe = GuestArgs { rdx: PIPE_READ_BASE, ..missing };
+        assert_eq!(table.invoke(HANDLE_IAT + 8, GuestArgs { rcx: 0, ..pipe }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.invoke(HANDLE_IAT + 8, GuestArgs { r8: CURRENT_THREAD, ..pipe }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.invoke(HANDLE_IAT + 8, GuestArgs { r9: 0, ..pipe }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(HANDLE_IAT + 8, GuestArgs { rsp: 0, ..pipe }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        put_stack(&mut mem, 0, 0, 4);
+        assert_eq!(table.invoke(HANDLE_IAT + 8, pipe, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        put_stack(&mut mem, 1, 0, 0);
+        assert_eq!(table.invoke(HANDLE_IAT + 8, pipe, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(u64::from_le_bytes(mem[0x3010..0x3018].try_into().unwrap()), u64::MAX);
+
+        put_stack(&mut mem, 0x1234, 1, u64::from(DUPLICATE_SAME_ACCESS));
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HANDLE_IAT + 8, pipe, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u64::from_le_bytes(mem[0x3010..0x3018].try_into().unwrap()), DUP_HANDLE_BASE);
+        assert_eq!(table.dups[0].handle, DUP_HANDLE_BASE);
+        assert_eq!(table.dups[0].source, PIPE_READ_BASE);
+        assert_eq!(flags_of(&table, DUP_HANDLE_BASE), HANDLE_FLAG_INHERIT);
+
+        let protect = u64::from(HANDLE_FLAG_PROTECT_FROM_CLOSE);
+        teb::set_last_error(7);
+        assert_eq!(
+            table.invoke(HANDLE_IAT + 16, GuestArgs { rcx: DUP_HANDLE_BASE, rdx: protect, r8: protect, ..GuestArgs::default() }, base, &mut mem),
+            1
+        );
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(flags_of(&table, DUP_HANDLE_BASE), HANDLE_FLAG_INHERIT | HANDLE_FLAG_PROTECT_FROM_CLOSE);
+        assert_eq!(
+            table.invoke(HANDLE_IAT + 16, GuestArgs { rcx: DUP_HANDLE_BASE, rdx: 0, r8: 0xFF, ..GuestArgs::default() }, base, &mut mem),
+            1
+        );
+        assert_eq!(flags_of(&table, DUP_HANDLE_BASE), HANDLE_FLAG_INHERIT | HANDLE_FLAG_PROTECT_FROM_CLOSE);
+        assert_eq!(
+            table.invoke(HANDLE_IAT + 16, GuestArgs { rcx: DUP_HANDLE_BASE, rdx: 4, r8: 4, ..GuestArgs::default() }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(flags_of(&table, DUP_HANDLE_BASE), HANDLE_FLAG_INHERIT | HANDLE_FLAG_PROTECT_FROM_CLOSE);
+        assert_eq!(
+            table.invoke(HANDLE_IAT + 16, GuestArgs { rcx: 1, rdx: protect, r8: protect, ..GuestArgs::default() }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(
+            table.invoke(
+                HANDLE_IAT + 16,
+                GuestArgs { rcx: DUP_HANDLE_BASE, rdx: u64::from(HANDLE_FLAG_INHERIT), r8: 0, ..GuestArgs::default() },
+                base,
+                &mut mem
+            ),
+            1
+        );
+        assert_eq!(flags_of(&table, DUP_HANDLE_BASE), HANDLE_FLAG_PROTECT_FROM_CLOSE);
+
+        mem[0x3020..0x3028].fill(0xFF);
+        put_stack(&mut mem, 0, 0, u64::from(DUPLICATE_CLOSE_SOURCE));
+        let second = GuestArgs { r9: base + 0x3020, ..pipe };
+        assert_eq!(table.invoke(HANDLE_IAT + 8, second, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.dups.len(), 1);
+        assert_eq!(u64::from_le_bytes(mem[0x3020..0x3028].try_into().unwrap()), u64::MAX);
+
+        put_stack(&mut mem, 0, 0, 0);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HANDLE_IAT + 8, GuestArgs { rdx: STDOUT_HANDLE, ..second }, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u64::from_le_bytes(mem[0x3020..0x3028].try_into().unwrap()), DUP_HANDLE_BASE + 1);
+        assert_eq!(table.dups[1].source, STDOUT_HANDLE);
+        assert_eq!(flags_of(&table, DUP_HANDLE_BASE + 1), 0);
+
+        table.open_file = Some(OpenFile { bytes: Vec::new(), pos: 0, writable: false, path: std::path::PathBuf::from("unused") });
+        assert_eq!(
+            table.invoke(HANDLE_IAT + 16, GuestArgs { rcx: FILE_HANDLE, rdx: protect, r8: protect, ..GuestArgs::default() }, base, &mut mem),
+            1
+        );
+        assert_eq!(table.close_handle(FILE_HANDLE), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert!(table.open_file.is_some());
+        mem[0x3028..0x3030].fill(0xFF);
+        put_stack(&mut mem, 0, 0, u64::from(DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS));
+        let file_dup = GuestArgs { rdx: FILE_HANDLE, r9: base + 0x3028, ..pipe };
+        assert_eq!(table.invoke(HANDLE_IAT + 8, file_dup, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert!(table.open_file.is_some());
+        assert_eq!(table.dups.len(), 2);
+        assert_eq!(u64::from_le_bytes(mem[0x3028..0x3030].try_into().unwrap()), u64::MAX);
+
+        assert_eq!(
+            table.invoke(HANDLE_IAT + 16, GuestArgs { rcx: FILE_HANDLE, rdx: protect, r8: 0, ..GuestArgs::default() }, base, &mut mem),
+            1
+        );
+        assert_eq!(table.close_handle(FILE_HANDLE), 1);
+        assert!(table.open_file.is_none());
+        table.open_file = Some(OpenFile { bytes: Vec::new(), pos: 0, writable: false, path: std::path::PathBuf::from("unused") });
+        put_stack(&mut mem, 0, 1, u64::from(DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS));
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HANDLE_IAT + 8, file_dup, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert!(table.open_file.is_none());
+        assert_eq!(u64::from_le_bytes(mem[0x3028..0x3030].try_into().unwrap()), DUP_HANDLE_BASE + 2);
+        assert_eq!(table.dups[2].source, FILE_HANDLE);
+        assert_eq!(flags_of(&table, DUP_HANDLE_BASE + 2), HANDLE_FLAG_INHERIT);
+        assert_eq!(table.invoke(HANDLE_IAT + 8, file_dup, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+
+        mem[0x3030..0x3038].fill(0xFF);
+        put_stack(&mut mem, 0, 0, u64::from(DUPLICATE_SAME_ACCESS));
+        assert_eq!(table.invoke(HANDLE_IAT + 8, GuestArgs { rdx: DUP_HANDLE_BASE, r9: base + 0x3030, ..pipe }, base, &mut mem), 1);
+        assert_eq!(u64::from_le_bytes(mem[0x3030..0x3038].try_into().unwrap()), DUP_HANDLE_BASE + 3);
+        assert_eq!(table.dups.len(), 4);
+        mem[0x3038..0x3040].fill(0xFF);
+        assert_eq!(table.invoke(HANDLE_IAT + 8, GuestArgs { rdx: DUP_HANDLE_BASE, r9: base + 0x3038, ..pipe }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.dups.len(), 4);
+        assert_eq!(u64::from_le_bytes(mem[0x3038..0x3040].try_into().unwrap()), u64::MAX);
+        assert!(table.log().is_empty());
     }
 }
