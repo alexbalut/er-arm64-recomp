@@ -14,9 +14,12 @@ PE32+ metadata and the read-only protection measurements. The lifter decodes
 a core x86-64 / SSE / AVX subset (including mul/div, cdqe, leave, xchg, and
 two jump-table shapes), lifts it to IR, interprets it, and emits
 C++ that clang compiles for ARM64. The runtime loads a synthetic image,
-keeps a per-thread TEB, and `er-window` opens an AppKit window. LLVM IR,
-D3D12-to-Metal, and playing the game are not done. The 6–12 month / 1–3 year
-timeline still holds.
+keeps a per-thread TEB, resolves an import thunk table (last-error, timing,
+VirtualAlloc, and module lookup; other imports are logged), and `er-window`
+opens an AppKit window. Two small synthetic Windows x64 programs are
+recompiled and run on Apple Silicon.
+LLVM IR, D3D12-to-Metal, and playing the game are not done. The 6–12 month
+/ 1–3 year timeline still holds.
 
 ## Clean-room and anti-cheat policy
 
@@ -160,6 +163,9 @@ cargo run -p runtime --bin er-window -- --check
 interpreter. `er-window --check` loads a synthetic PE32+ (relocations and a
 recorded TLS callback), installs a TEB, opens a window, and closes it.
 `er-window` without `--check` leaves the window up for two seconds.
+`cargo test -p runtime --test recomp` recompiles two synthetic Windows x64
+programs to ARM64 and runs them. One returns the last error. The other
+checks the performance frequency, VirtualAlloc, and module lookup.
 Neither tool reads a game file. D3D12 is not started.
 
 ## Documentation

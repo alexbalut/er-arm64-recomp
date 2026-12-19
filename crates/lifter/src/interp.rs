@@ -154,6 +154,7 @@ fn exec_op(cpu: &mut Cpu, op: &Ir) -> Result<(), String> {
         Ir::WideMul { src, size, signed } => exec_wide_mul(cpu, src, *size, *signed),
         Ir::WideDiv { src, size, signed } => exec_wide_div(cpu, src, *size, *signed),
         Ir::Cqo { size } => exec_cqo(cpu, *size),
+        Ir::Import { iat_rva } => Err(format!("import slot 0x{iat_rva:x} is resolved by the runtime thunk table")),
         Ir::Jmp { .. } | Ir::Jcc { .. } | Ir::Call { .. } | Ir::Switch { .. } | Ir::Ret | Ir::Unsupported { .. } => Ok(()),
     }
 }

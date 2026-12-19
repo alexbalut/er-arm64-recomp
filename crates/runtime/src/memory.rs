@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const GUEST_PAGE: u64 = 4096;
 pub const ALLOC_GRANULARITY: u64 = 64 * 1024;
+/// First `VirtualAlloc` base in a fresh process. The thunk emitter's C copy starts here too.
+pub const VM_BASE: u64 = 0x0000_0002_0000_0000;
 
-static NEXT_BASE: AtomicU64 = AtomicU64::new(0x0000_0002_0000_0000);
+static NEXT_BASE: AtomicU64 = AtomicU64::new(VM_BASE);
 
 extern "C" {
     fn getpagesize() -> i32;

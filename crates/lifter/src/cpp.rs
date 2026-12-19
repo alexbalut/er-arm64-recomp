@@ -1,8 +1,9 @@
 //! C++ lowering of lifted IR, for an ARM64 host compile.
 //!
 //! The prelude matches the interpreter's flag and memory rules. Direct calls
-//! are host calls. `er_dispatch` is the indirect-branch table: known guest
-//! addresses call the lifted function, everything else is unresolved.
+//! are host calls. Import slots call `host_import`, which the runtime defines.
+//! `er_dispatch` is the indirect-branch table: known guest addresses call the
+//! lifted function, everything else is unresolved.
 
 use std::collections::BTreeMap;
 
@@ -86,6 +87,7 @@ fn emit_op(prefix: &str, op: &Ir) -> String {
             cond.0
         ),
         Ir::Call { target } => format!("  {prefix}_f_{target:x}(g);\n"),
+        Ir::Import { iat_rva } => format!("  host_import(g, 0x{iat_rva:x}u);\n"),
         Ir::Xchg { a, b } => format!(
             "  do {{ uint64_t va = {va}; uint64_t vb = {vb}; {wa}; {wb}; }} while (0);\n",
             va = read_dst(a),
@@ -433,6 +435,8 @@ struct Guest {
     uint8_t gs[256];
     uint32_t steps;
 };
+
+static void host_import(Guest* g, uint32_t iat_rva);
 
 static uint64_t mask_of(int size) {
     if (size == 1) return 0xffull;

@@ -82,12 +82,15 @@ Exit criteria: met for the synthetic suite (`cargo test -p lifter` and
 
 ## Phase 3 - Win32 / CRT runtime bring-up
 
-Status: started. A window can open. The recompiled-program milestone and game startup are not done.
+Status: started. A window can open. A synthetic program recompiles and runs. Game startup is not done.
 
 - [x] Image loader: map sections, apply DIR64 and HIGHLOW relocations, copy the
       TLS template, and record TLS callback addresses. Callback bytes are not executed.
 - [x] Emulated TEB (stack base/limit, self, TLS pointer, last-error) on each host thread.
-- [ ] Import thunk table; unimplemented-import logging.
+- [x] Import thunk table; unimplemented-import logging. Implemented names:
+      last-error, GetTickCount64, QueryPerformanceCounter,
+      QueryPerformanceFrequency, VirtualAlloc, GetModuleHandleA/W,
+      LoadLibraryA/W, and GetProcAddress.
 - [x] Core kernel32 subset: virtual memory tracked at 4 KB guest pages, 64 KB
       reserve granularity, and host-page rounding; backslash paths with
       case-insensitive lookup; QueryPerformanceCounter and GetTickCount64.
@@ -98,9 +101,10 @@ Status: started. A window can open. The recompiled-program milestone and game st
       running, and there is no network and no ownership check.
 - [x] `er-window` loads the synthetic image, installs a TEB, and opens an
       AppKit window. `--check` confirms the window is visible and closes it.
-- [ ] Milestone: a small synthetic Windows x64 program recompiled and running
-      on Apple Silicon, then gradually more of the game's startup path using
-      the user's local install.
+- [x] Milestone: a small synthetic Windows x64 program recompiled and running
+      on Apple Silicon.
+- [ ] Gradually more of the game's startup path, using the user's local install.
+      Game bytes stay out of the repo.
 
 ## Phase 4 - DX12-to-Metal and shaders
 

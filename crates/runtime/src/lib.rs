@@ -1,18 +1,20 @@
-//! Host runtime for recompiled Windows x64 code (Phase 3 start).
+//! Host runtime for recompiled Windows x64 code (Phase 3).
 //!
 //! Implemented here: an image loader (sections, DIR64 and HIGHLOW relocations,
 //! TLS template, recorded TLS callbacks), a per-thread TEB, a kernel32 subset
-//! (4 KiB guest pages against the host page size, files, timing), a thread
-//! and an event, a CRT startup hook, a range-only exception dispatcher, an
-//! offline Steam stand-in, and an AppKit window.
+//! (4 KiB guest pages against the host page size, files, timing), an import
+//! thunk table that logs unimplemented imports, a thread and an event, a CRT
+//! startup hook, a range-only exception dispatcher, an offline Steam stand-in,
+//! and an AppKit window.
 //!
-//! Not started: import thunks, full .xdata unwind, D3D12/Metal, shaders,
-//! input, and audio. Guest bytes from a loaded image are never executed.
-//! No Easy Anti-Cheat work.
+//! Not started: full .xdata unwind, D3D12/Metal, shaders, input, and audio.
+//! Thunks call host implementations. Guest bytes from a loaded image are
+//! never executed. No Easy Anti-Cheat work.
 
 pub mod clock;
 pub mod crt;
 pub mod files;
+pub mod imports;
 pub mod loader;
 pub mod memory;
 pub mod seh;
@@ -50,7 +52,7 @@ pub fn planned_subsystems() -> Vec<Subsystem> {
 
 /// Human-readable status of this crate.
 pub fn status() -> &'static str {
-    "runtime: phase 3 start (loader, TEB, kernel32 subset, offline Steam stub, window). D3D12/Metal is not started."
+    "runtime: phase 3 (loader, TEB, kernel32 subset, import thunks, offline Steam stub, window). D3D12/Metal is not started."
 }
 
 #[cfg(test)]

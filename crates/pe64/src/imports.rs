@@ -29,6 +29,9 @@ pub struct ImportedDll {
     pub name: String,
     /// RVA of the thunk table that was walked (INT, or IAT as fallback).
     pub thunk_table_rva: u32,
+    /// RVA of the IAT (`FirstThunk`). Zero when the descriptor has no address table.
+    /// Symbol `i` occupies `iat_rva + i * 8` when every thunk was parsed.
+    pub iat_rva: u32,
     /// True if OriginalFirstThunk was zero and FirstThunk (IAT) was used.
     pub used_iat_fallback: bool,
     pub symbols: Vec<ImportSymbol>,
@@ -211,7 +214,13 @@ fn parse_imports(img: &PeImage, data: &[u8]) -> ImportTable {
         } else {
             walk_thunks(img, data, thunk_rva, label, &name, &mut t.warnings, None)
         };
-        t.dlls.push(ImportedDll { name, thunk_table_rva: thunk_rva, used_iat_fallback: fallback, symbols });
+        t.dlls.push(ImportedDll {
+            name,
+            thunk_table_rva: thunk_rva,
+            iat_rva: ft,
+            used_iat_fallback: fallback,
+            symbols,
+        });
     }
     if !terminated {
         t.warnings.push(format!(
@@ -299,7 +308,13 @@ fn parse_delay_imports(img: &PeImage, data: &[u8]) -> ImportTable {
         } else {
             walk_thunks(img, data, thunk_rva, label, &name, &mut t.warnings, if rva_based { None } else { Some(image_base) })
         };
-        t.dlls.push(ImportedDll { name, thunk_table_rva: thunk_rva, used_iat_fallback: fallback, symbols });
+        t.dlls.push(ImportedDll {
+            name,
+            thunk_table_rva: thunk_rva,
+            iat_rva: iat,
+            used_iat_fallback: fallback,
+            symbols,
+        });
     }
     if !terminated {
         t.warnings.push(format!(

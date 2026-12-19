@@ -101,6 +101,9 @@ pub enum Ir {
     /// Direct call. The guest return address is not pushed; the lowering is a
     /// host call. Code that inspects that slot is unsupported.
     Call { target: u32 },
+    /// Rip-relative call through an IAT slot. The runtime defines `host_import`.
+    /// The interpreter does not execute it.
+    Import { iat_rva: u32 },
     Switch { index: Val, cases: Vec<(u64, u32)>, default_rva: u32 },
     /// Both sides are read before either is written. A memory operand is `SeqCst`
     /// because x86 `xchg` with memory has an implicit lock.

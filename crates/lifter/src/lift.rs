@@ -1,13 +1,16 @@
 //! Lower decoded instructions into IR.
 //!
 //! Direct calls become host calls: the guest return address is not pushed.
+//! A rip-relative call whose target is an IAT slot becomes an import.
 //! Indirect jumps stay unresolved unless discovery recovered a jump table.
+
+use std::collections::BTreeSet;
 
 use crate::decode::{Insn, Kind, Op, RegClass, Seg as DecSeg};
 use crate::discover::{Function, Switch};
 use crate::ir::*;
 
-pub fn lift_function(func: &Function, image_base: u64) -> IrFunc {
+pub fn lift_function(func: &Function, image_base: u64, iat: &BTreeSet<u32>) -> IrFunc {
     let name = fn_name(func.rva);
     if func.opaque {
         return IrFunc {
@@ -43,7 +46,7 @@ pub fn lift_function(func: &Function, image_base: u64) -> IrFunc {
             }
             continue;
         }
-        let (ops, falls) = lower_insn(*rva, decoded, image_base);
+        let (ops, falls) = lower_insn(*rva, decoded, image_base, iat);
         unsupported += ops.iter().filter(|op| matches!(op, Ir::Unsupported { .. })).count();
         let next = rva.wrapping_add(decoded.len as u32);
         insns.push(IrInsn {
@@ -65,7 +68,7 @@ fn lower_switch(sw: &Switch) -> Ir {
     }
 }
 
-fn lower_insn(rva: u32, insn: &Insn, image_base: u64) -> (Vec<Ir>, bool) {
+fn lower_insn(rva: u32, insn: &Insn, image_base: u64, iat: &BTreeSet<u32>) -> (Vec<Ir>, bool) {
     let fail = |reason: String| (vec![Ir::Unsupported { reason }], false);
     match insn.kind {
         Kind::Nop => (Vec::new(), true),
@@ -152,6 +155,14 @@ fn lower_insn(rva: u32, insn: &Insn, image_base: u64) -> (Vec<Ir>, bool) {
             Some(Op::Rel(rel)) => {
                 let target = rva.wrapping_add(insn.len as u32).wrapping_add(*rel as u32);
                 (vec![Ir::Call { target }], true)
+            }
+            Some(Op::Mem(mem)) if mem.rip_relative => {
+                let slot = rva.wrapping_add(insn.len as u32).wrapping_add(mem.disp as u32);
+                if iat.contains(&slot) {
+                    (vec![Ir::Import { iat_rva: slot }], true)
+                } else {
+                    fail(format!("indirect call at 0x{rva:x}"))
+                }
             }
             _ => fail(format!("indirect call at 0x{rva:x}")),
         },
