@@ -116,6 +116,10 @@ const PIPE_CAP: usize = 2;
 const PIPE_DEFAULT: u32 = 256;
 const PIPE_SIZE_CAP: u64 = 4096;
 const PIPE_READ_BASE: u64 = 0x0000_0001_0000_00A0;
+const DRIVE_NO_ROOT_DIR: u64 = 1;
+const DRIVE_FIXED: u64 = 3;
+const DISK_FREE: u64 = 0x4000_0000;
+const DISK_TOTAL: u64 = 0x8000_0000;
 const INVALID_HANDLE: u64 = u64::MAX;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
@@ -512,6 +516,23 @@ pub const PIPE_READ_RVA: u32 = 0x3040;
 /// `.data` write handle filled by `CreatePipe`.
 pub const PIPE_WRITE_RVA: u32 = 0x3048;
 
+/// IAT base of [`guest_program_disk`].
+pub const DISK_IAT: u32 = 0x2050;
+/// KERNEL32 names imported by [`guest_program_disk`], in call order.
+pub const DISK_NAMES: &[&str] = &["CreatePipe", "PeekNamedPipe", "GetDriveTypeW", "GetDiskFreeSpaceExW"];
+/// `.data` read handle filled by `CreatePipe` in [`guest_program_disk`].
+pub const DISK_READ_RVA: u32 = 0x3000;
+/// `.data` write handle filled by `CreatePipe` in [`guest_program_disk`].
+pub const DISK_WRITE_RVA: u32 = 0x3008;
+/// `.data` three dwords filled by `PeekNamedPipe`.
+pub const DISK_PEEK_RVA: u32 = 0x3020;
+/// `.data` free-byte count filled by `GetDiskFreeSpaceExW`.
+pub const DISK_FREE_RVA: u32 = 0x3030;
+/// `.data` total-byte count filled by `GetDiskFreeSpaceExW`.
+pub const DISK_TOTAL_RVA: u32 = 0x3038;
+/// `.data` total-free count filled by `GetDiskFreeSpaceExW`.
+pub const DISK_TOTAL_FREE_RVA: u32 = 0x3040;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -657,6 +678,9 @@ enum HostFn {
     ReadConsoleA,
     SetConsoleCtrlHandler,
     CreatePipe,
+    PeekNamedPipe,
+    GetDriveTypeW,
+    GetDiskFreeSpaceExW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -906,6 +930,9 @@ impl ThunkTable {
                 HostFn::ReadConsoleA => Action::ReadConsoleA,
                 HostFn::SetConsoleCtrlHandler => Action::SetConsoleCtrlHandler,
                 HostFn::CreatePipe => Action::CreatePipe,
+                HostFn::PeekNamedPipe => Action::PeekNamedPipe,
+                HostFn::GetDriveTypeW => Action::GetDriveTypeW,
+                HostFn::GetDiskFreeSpaceExW => Action::GetDiskFreeSpaceExW,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1047,6 +1074,9 @@ impl ThunkTable {
             Action::ReadConsoleA => self.read_console_a(args, mem_base, mem),
             Action::SetConsoleCtrlHandler => self.ctrl_handler(args.rcx, args.rdx),
             Action::CreatePipe => self.create_pipe(args, mem_base, mem),
+            Action::PeekNamedPipe => self.peek_pipe(args, mem_base, mem),
+            Action::GetDriveTypeW => self.drive_type(args, mem_base, mem),
+            Action::GetDiskFreeSpaceExW => self.disk_space(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1348,6 +1378,13 @@ impl ThunkTable {
                 ),
                 HostFn::CreatePipe => out.push_str(
                     "      g->gpr[0] = host_create_pipe(g, g->gpr[1], g->gpr[2], g->gpr[8], (uint32_t)g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::PeekNamedPipe => out.push_str(
+                    "      g->gpr[0] = host_peek_pipe(g, g->gpr[1], g->gpr[2], (uint32_t)g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetDriveTypeW => out.push_str("      g->gpr[0] = host_drive_type(g, g->gpr[1]);\n"),
+                HostFn::GetDiskFreeSpaceExW => out.push_str(
+                    "      g->gpr[0] = host_disk_space(g, g->gpr[1], g->gpr[2], g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -2001,6 +2038,87 @@ impl ThunkTable {
             return 0;
         }
         self.pipes.push(GuestPipe { size, read, write });
+        1
+    }
+
+    fn is_pipe(&self, handle: u64) -> bool {
+        self.pipes.iter().any(|pipe| pipe.read == handle || pipe.write == handle)
+    }
+
+    fn peek_pipe(&self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if !self.is_pipe(args.rcx) {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let Some(avail) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let Some(left) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x28)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let ptrs = [args.r9, avail, left];
+        if ptrs.into_iter().any(|ptr| ptr != 0 && guest_off(mem_base, mem.len(), ptr, 4).is_none()) {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        for ptr in ptrs {
+            if ptr != 0 && write_u32(mem_base, mem, ptr, 0).is_none() {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+        }
+        1
+    }
+
+    fn drive_type(&self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
+        let Some(root) = self.file_root.as_deref() else {
+            return DRIVE_NO_ROOT_DIR;
+        };
+        if args.rcx == 0 {
+            return DRIVE_FIXED;
+        }
+        let Some(text) = read_wstr(mem_base, mem, args.rcx) else {
+            return DRIVE_NO_ROOT_DIR;
+        };
+        if drive_root(&text) {
+            return DRIVE_FIXED;
+        }
+        match crate::files::dir_under(root, &text) {
+            Ok(_) => DRIVE_FIXED,
+            Err(_) => DRIVE_NO_ROOT_DIR,
+        }
+    }
+
+    fn disk_space(&self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let Some(root) = self.file_root.as_deref() else {
+            teb::set_last_error(ERROR_PATH_NOT_FOUND);
+            return 0;
+        };
+        if args.rcx != 0 {
+            let Some(text) = read_wstr(mem_base, mem, args.rcx) else {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            if !text.is_empty() && !drive_root(&text) {
+                if let Err(err) = crate::files::dir_under(root, &text) {
+                    teb::set_last_error(dir_edit_error(&err, false));
+                    return 0;
+                }
+            }
+        }
+        let slots = [(args.rdx, DISK_FREE), (args.r8, DISK_TOTAL), (args.r9, DISK_FREE)];
+        if slots.into_iter().any(|(ptr, _)| ptr != 0 && guest_off(mem_base, mem.len(), ptr, 8).is_none()) {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        for (ptr, value) in slots {
+            if ptr != 0 && write_u64(mem_base, mem, ptr, value).is_none() {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+        }
         1
     }
 
@@ -2810,6 +2928,9 @@ enum Action {
     ReadConsoleA,
     SetConsoleCtrlHandler,
     CreatePipe,
+    PeekNamedPipe,
+    GetDriveTypeW,
+    GetDiskFreeSpaceExW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -3275,6 +3396,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_text_support());
     out.push_str(&emit_thread_support());
     out.push_str(&emit_pipe_support());
+    out.push_str(&emit_disk_support());
     out
 }
 
@@ -4465,6 +4587,104 @@ static uint64_t host_create_pipe(Guest* g, uint64_t read_ptr, uint64_t write_ptr
     )
 }
 
+fn emit_disk_support() -> String {
+    format!(
+        r#"static int host_is_pipe(uint64_t handle) {{
+  if (handle < {read_base}ull || host_pipe_n <= 0) return 0;
+  return handle - {read_base}ull < (uint64_t)host_pipe_n * 2ull;
+}}
+static int host_drive_root_text(const char* name) {{
+  if (name[0] == 0) return 1;
+  if ((name[0] == '\\' || name[0] == '/') && name[1] == 0) return 1;
+  int letter = (name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z');
+  if (letter && name[1] == ':' && (name[2] == 0 || ((name[2] == '\\' || name[2] == '/') && name[3] == 0))) return 1;
+  return 0;
+}}
+static uint64_t host_peek_pipe(Guest* g, uint64_t handle, uint64_t buf, uint32_t size, uint64_t read_ptr) {{
+  host_io_error = 0;
+  (void)buf;
+  (void)size;
+  if (!host_is_pipe(handle)) {{ host_io_error = {bad_handle}; return 0; }}
+  uint64_t avail = 1;
+  uint64_t left = 1;
+  if (!host_read_u64(g, g->gpr[4] + 0x20ull, &avail) || !host_read_u64(g, g->gpr[4] + 0x28ull, &left)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  uint64_t ptrs[3] = {{ read_ptr, avail, left }};
+  uint64_t ignore = 0;
+  for (int i = 0; i < 3; i++) {{
+    if (ptrs[i] != 0 && !host_range(g, ptrs[i], 4, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  }}
+  for (int i = 0; i < 3; i++) {{
+    if (ptrs[i] != 0 && !host_write_u32(g, ptrs[i], 0)) {{ host_io_error = {bad}; return 0; }}
+  }}
+  return 1;
+}}
+static uint64_t host_drive_type(Guest* g, uint64_t path) {{
+  if (!host_file_root_set) return {no_root};
+  if (path == 0) return {fixed};
+  uint16_t first = 1;
+  if (!host_read_u16(g, path, &first)) return {no_root};
+  if (first == 0) return {fixed};
+  char name[260];
+  if (!host_wide_text(g, path, name, 260)) return {no_root};
+  if (host_drive_root_text(name)) return {fixed};
+  char full[1024];
+  if (!host_simple_name(g, path, name, 260) || !host_join_root(full, 1024, name)) return {no_root};
+  struct stat st;
+  if (stat(full, &st) != 0 || !S_ISDIR(st.st_mode)) return {no_root};
+  return {fixed};
+}}
+static uint64_t host_disk_space(Guest* g, uint64_t path, uint64_t free_ptr, uint64_t total_ptr, uint64_t total_free_ptr) {{
+  host_io_error = 0;
+  if (!host_file_root_set) {{ host_io_error = {missing_path}; return 0; }}
+  int named = 0;
+  if (path != 0) {{
+    uint16_t first = 1;
+    if (!host_read_u16(g, path, &first)) {{ host_io_error = {bad}; return 0; }}
+    if (first != 0) {{
+      char shown[260];
+      if (!host_wide_text(g, path, shown, 260)) {{ host_io_error = {bad}; return 0; }}
+      if (!host_drive_root_text(shown)) {{
+        char name[260];
+        char full[1024];
+        if (!host_simple_name(g, path, name, 260) || !host_join_root(full, 1024, name)) {{ host_io_error = {bad}; return 0; }}
+        struct stat st;
+        if (stat(full, &st) != 0) {{ host_io_error = {missing_path}; return 0; }}
+        if (!S_ISDIR(st.st_mode)) {{ host_io_error = {not_dir}; return 0; }}
+        named = 1;
+      }}
+    }}
+  }}
+  if (!named) {{
+    struct stat st;
+    if (stat(host_file_root, &st) != 0 || !S_ISDIR(st.st_mode)) {{ host_io_error = {missing_path}; return 0; }}
+  }}
+  uint64_t ptrs[3] = {{ free_ptr, total_ptr, total_free_ptr }};
+  uint64_t vals[3] = {{ {free_bytes}ull, {total_bytes}ull, {free_bytes}ull }};
+  uint64_t ignore = 0;
+  for (int i = 0; i < 3; i++) {{
+    if (ptrs[i] != 0 && !host_range(g, ptrs[i], 8, &ignore)) {{ host_io_error = {bad}; return 0; }}
+  }}
+  for (int i = 0; i < 3; i++) {{
+    if (ptrs[i] != 0 && !host_write_u64(g, ptrs[i], vals[i])) {{ host_io_error = {bad}; return 0; }}
+  }}
+  return 1;
+}}
+"#,
+        read_base = PIPE_READ_BASE,
+        bad_handle = ERROR_INVALID_HANDLE,
+        bad = ERROR_INVALID_PARAMETER,
+        no_root = DRIVE_NO_ROOT_DIR,
+        fixed = DRIVE_FIXED,
+        missing_path = ERROR_PATH_NOT_FOUND,
+        not_dir = ERROR_DIRECTORY,
+        free_bytes = DISK_FREE,
+        total_bytes = DISK_TOTAL,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -4574,6 +4794,9 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "ReadConsoleA") => HostFn::ReadConsoleA,
         ("kernel32" | "kernelbase", "SetConsoleCtrlHandler") => HostFn::SetConsoleCtrlHandler,
         ("kernel32" | "kernelbase", "CreatePipe") => HostFn::CreatePipe,
+        ("kernel32" | "kernelbase", "PeekNamedPipe") => HostFn::PeekNamedPipe,
+        ("kernel32" | "kernelbase", "GetDriveTypeW") => HostFn::GetDriveTypeW,
+        ("kernel32" | "kernelbase", "GetDiskFreeSpaceExW") => HostFn::GetDiskFreeSpaceExW,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -4684,6 +4907,15 @@ fn read_wstr(mem_base: u64, mem: &[u8], va: u64) -> Option<String> {
         cur = cur.checked_add(2)?;
     }
     None
+}
+
+fn drive_root(text: &str) -> bool {
+    let trimmed = text.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() == 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic()
 }
 
 fn heap_error(heap: u64) -> u32 {
@@ -7125,6 +7357,61 @@ fn pipe_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// Synthetic program that peeks an empty pipe and reads a fixed disk.
+/// The pipe still has no bytes to read.
+pub fn guest_program_disk() -> Vec<u8> {
+    build_guest("KERNEL32.dll", DISK_NAMES, &disk_code(), &[], &[])
+}
+
+fn disk_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| DISK_IAT + index * 8;
+    a.lea(0x0D, DISK_READ_RVA);
+    a.lea(0x15, DISK_WRITE_RVA);
+    a.bytes(&[0x45, 0x33, 0xC0, 0x45, 0x33, 0xC9]);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.mov_rax_rip(DISK_READ_RVA);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+    a.lea(0x0D, DISK_PEEK_RVA + 4);
+    a.bytes(&[0x48, 0x89, 0xC8]);
+    a.store_rsp_rax(0x20);
+    a.lea(0x0D, DISK_PEEK_RVA + 8);
+    a.bytes(&[0x48, 0x89, 0xC8]);
+    a.store_rsp_rax(0x28);
+    a.bytes(&[0x48, 0x89, 0xD9, 0x33, 0xD2, 0x45, 0x33, 0xC0]);
+    a.lea_rex(0x4C, 0x0D, DISK_PEEK_RVA);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(DISK_PEEK_RVA);
+    a.bytes(&[0x85, 0xC0]);
+    fail.push(a.jcc32(5));
+    a.mov_eax_rip(DISK_PEEK_RVA + 4);
+    a.bytes(&[0x85, 0xC0]);
+    fail.push(a.jcc32(5));
+    a.mov_eax_rip(DISK_PEEK_RVA + 8);
+    a.bytes(&[0x85, 0xC0]);
+    fail.push(a.jcc32(5));
+
+    a.bytes(&[0x33, 0xC9]);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(DRIVE_FIXED as u8, &mut fail);
+
+    a.bytes(&[0x33, 0xC9]);
+    a.lea(0x15, DISK_FREE_RVA);
+    a.lea_rex(0x4C, 0x05, DISK_TOTAL_RVA);
+    a.lea_rex(0x4C, 0x0D, DISK_TOTAL_FREE_RVA);
+    a.call_iat(slot(3));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_rax_rip(DISK_FREE_RVA);
+    a.cmp_rax_u64(DISK_FREE, &mut fail);
+    a.mov_rax_rip(DISK_TOTAL_RVA);
+    a.cmp_rax_u64(DISK_TOTAL, &mut fail);
+    a.ret_42(fail)
+}
+
 fn hint_span(name: &str) -> u32 {
     let n = 2 + name.len() + 1;
     (n + (n & 1)) as u32
@@ -9294,5 +9581,121 @@ mod tests {
         assert_eq!(table.invoke(PIPE_IAT + 16, opened, base, &mut mem), 0);
         assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
         assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn disk_thunks_peek_an_empty_pipe_and_report_fixed_space() {
+        let _reset = ResetLastError;
+        let file = guest_program_disk();
+        assert!(disk_code().len() <= 0x400, "code {}", disk_code().len());
+        assert_eq!(import_names(&file), DISK_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, DISK_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let rsp = base + 0x3E00;
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(DISK_IAT + 16, GuestArgs::default(), base, &mut mem), DRIVE_NO_ROOT_DIR);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(DISK_IAT + 24, GuestArgs::default(), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_PATH_NOT_FOUND);
+
+        let root = std::env::temp_dir().join(format!("er-runtime-disk-thunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        table.set_file_root(&root);
+        let opened = GuestArgs {
+            rcx: base + DISK_READ_RVA as u64,
+            rdx: base + DISK_WRITE_RVA as u64,
+            ..GuestArgs::default()
+        };
+        assert_eq!(table.invoke(DISK_IAT, opened, base, &mut mem), 1);
+        mem[0x3E20..0x3E28].copy_from_slice(&(base + DISK_PEEK_RVA as u64 + 4).to_le_bytes());
+        mem[0x3E28..0x3E30].copy_from_slice(&(base + DISK_PEEK_RVA as u64 + 8).to_le_bytes());
+        let peek = GuestArgs {
+            rcx: PIPE_READ_BASE,
+            rdx: 0,
+            r8: 4,
+            r9: base + DISK_PEEK_RVA as u64,
+            rsp,
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(DISK_IAT + 8, peek, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u32::from_le_bytes(mem[0x3020..0x3024].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(mem[0x3024..0x3028].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(mem[0x3028..0x302C].try_into().unwrap()), 0);
+        assert_eq!(table.invoke(DISK_IAT + 8, GuestArgs { rcx: STDOUT_HANDLE, ..peek }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.invoke(DISK_IAT + 8, GuestArgs { rsp: 0, ..peek }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(DISK_IAT + 16, GuestArgs::default(), base, &mut mem), DRIVE_FIXED);
+        assert_eq!(teb::get_last_error(), 7);
+        put_wstr(&mut mem, 0x2500, "Game");
+        assert_eq!(
+            table.invoke(DISK_IAT + 16, GuestArgs { rcx: base + 0x2500, ..GuestArgs::default() }, base, &mut mem),
+            DRIVE_NO_ROOT_DIR
+        );
+        assert_eq!(teb::get_last_error(), 7);
+        std::fs::create_dir(root.join("Game")).unwrap();
+        assert_eq!(
+            table.invoke(DISK_IAT + 16, GuestArgs { rcx: base + 0x2500, ..GuestArgs::default() }, base, &mut mem),
+            DRIVE_FIXED
+        );
+        put_wstr(&mut mem, 0x2520, r"C:\");
+        assert_eq!(
+            table.invoke(DISK_IAT + 16, GuestArgs { rcx: base + 0x2520, ..GuestArgs::default() }, base, &mut mem),
+            DRIVE_FIXED
+        );
+        std::fs::write(root.join("note.txt"), b"Hi").unwrap();
+        put_wstr(&mut mem, 0x2540, "note.txt");
+        assert_eq!(
+            table.invoke(DISK_IAT + 16, GuestArgs { rcx: base + 0x2540, ..GuestArgs::default() }, base, &mut mem),
+            DRIVE_NO_ROOT_DIR
+        );
+
+        let space = GuestArgs {
+            rcx: 0,
+            rdx: base + DISK_FREE_RVA as u64,
+            r8: base + DISK_TOTAL_RVA as u64,
+            r9: base + DISK_TOTAL_FREE_RVA as u64,
+            ..GuestArgs::default()
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(DISK_IAT + 24, space, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u64::from_le_bytes(mem[0x3030..0x3038].try_into().unwrap()), DISK_FREE);
+        assert_eq!(u64::from_le_bytes(mem[0x3038..0x3040].try_into().unwrap()), DISK_TOTAL);
+        assert_eq!(u64::from_le_bytes(mem[0x3040..0x3048].try_into().unwrap()), DISK_FREE);
+        assert_eq!(table.invoke(DISK_IAT + 24, GuestArgs { rdx: 0, r8: 0, r9: 0, ..space }, base, &mut mem), 1);
+        assert_eq!(
+            table.invoke(DISK_IAT + 24, GuestArgs { rcx: base + 0x2500, ..space }, base, &mut mem),
+            1
+        );
+        assert_eq!(
+            table.invoke(DISK_IAT + 24, GuestArgs { rcx: base + 0x2540, ..space }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_DIRECTORY);
+        put_wstr(&mut mem, 0x2560, "Missing");
+        assert_eq!(
+            table.invoke(DISK_IAT + 24, GuestArgs { rcx: base + 0x2560, ..space }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_PATH_NOT_FOUND);
+        put_wstr(&mut mem, 0x2580, r"..\..");
+        assert_eq!(
+            table.invoke(DISK_IAT + 24, GuestArgs { rcx: base + 0x2580, ..space }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(DISK_IAT + 24, GuestArgs { rdx: 1, ..space }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(table.log().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
