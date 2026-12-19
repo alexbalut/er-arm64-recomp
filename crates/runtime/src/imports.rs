@@ -86,6 +86,23 @@ const STD_HANDLES: [u64; 3] = [STDIN_HANDLE, STDOUT_HANDLE, STDERR_HANDLE];
 const CONSOLE_INPUT: &str = "Hi";
 const CONSOLE_OUT_CAP: usize = 256;
 const CONIO_STDOUT: u64 = 0x80;
+const CPINFO_CB: u64 = 18;
+const CT_CTYPE1: u64 = 1;
+const C1_UPPER: u16 = 0x0001;
+const C1_LOWER: u16 = 0x0002;
+const C1_DIGIT: u16 = 0x0004;
+const C1_SPACE: u16 = 0x0008;
+const C1_PUNCT: u16 = 0x0010;
+const C1_CNTRL: u16 = 0x0020;
+const C1_BLANK: u16 = 0x0040;
+const C1_XDIGIT: u16 = 0x0080;
+const C1_ALPHA: u16 = 0x0100;
+const C1_DEFINED: u16 = 0x0200;
+const NORM_IGNORECASE: u64 = 1;
+const CSTR_LESS_THAN: u64 = 1;
+const CSTR_EQUAL: u64 = 2;
+const CSTR_GREATER_THAN: u64 = 3;
+const LOCALE_INVARIANT: u64 = 0x007F;
 const INVALID_HANDLE: u64 = u64::MAX;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
@@ -442,6 +459,19 @@ pub const CONIO_BUF_RVA: u32 = 0x3000;
 /// `.data` dword filled by `ReadConsoleW` and `WriteConsoleW`.
 pub const CONIO_COUNT_RVA: u32 = 0x3020;
 
+/// IAT base of [`guest_program_locale`].
+pub const LOCALE_IAT: u32 = 0x2048;
+/// KERNEL32 names imported by [`guest_program_locale`], in call order.
+pub const LOCALE_NAMES: &[&str] = &["GetCPInfo", "GetStringTypeW", "CompareStringW"];
+/// `.rdata` UTF-16 character `A`.
+pub const LOCALE_UPPER_RVA: u32 = 0x2300;
+/// `.rdata` UTF-16 character `a`.
+pub const LOCALE_LOWER_RVA: u32 = 0x2320;
+/// `.data` `CPINFO`.
+pub const LOCALE_INFO_RVA: u32 = 0x3000;
+/// `.data` word filled by `GetStringTypeW`.
+pub const LOCALE_TYPE_RVA: u32 = 0x3020;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -578,6 +608,9 @@ enum HostFn {
     SetStdHandle,
     ReadConsoleW,
     WriteConsoleW,
+    GetCPInfo,
+    GetStringTypeW,
+    CompareStringW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -795,6 +828,9 @@ impl ThunkTable {
                 HostFn::SetStdHandle => Action::SetStdHandle,
                 HostFn::ReadConsoleW => Action::ReadConsoleW,
                 HostFn::WriteConsoleW => Action::WriteConsoleW,
+                HostFn::GetCPInfo => Action::GetCPInfo,
+                HostFn::GetStringTypeW => Action::GetStringTypeW,
+                HostFn::CompareStringW => Action::CompareStringW,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -927,6 +963,9 @@ impl ThunkTable {
             Action::SetStdHandle => self.set_std_handle(args.rcx, args.rdx),
             Action::ReadConsoleW => self.read_console(args, mem_base, mem),
             Action::WriteConsoleW => self.write_console(args, mem_base, mem),
+            Action::GetCPInfo => cp_info(args, mem_base, mem),
+            Action::GetStringTypeW => string_type(args, mem_base, mem),
+            Action::CompareStringW => compare_string(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1201,6 +1240,15 @@ impl ThunkTable {
                 ),
                 HostFn::WriteConsoleW => out.push_str(
                     "      g->gpr[0] = host_write_console(g, g->gpr[1], g->gpr[2], (uint32_t)g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetCPInfo => out.push_str(
+                    "      g->gpr[0] = host_cp_info(g, (uint32_t)g->gpr[1], g->gpr[2]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetStringTypeW => out.push_str(
+                    "      g->gpr[0] = host_string_type(g, (uint32_t)g->gpr[1], g->gpr[2], (int)g->gpr[8], g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::CompareStringW => out.push_str(
+                    "      g->gpr[0] = host_compare_string(g, (uint32_t)g->gpr[1], (uint32_t)g->gpr[2], g->gpr[8], (int)g->gpr[9]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -2549,6 +2597,9 @@ enum Action {
     SetStdHandle,
     ReadConsoleW,
     WriteConsoleW,
+    GetCPInfo,
+    GetStringTypeW,
+    CompareStringW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -3011,6 +3062,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_locale_support());
     out.push_str(&emit_transfer_support());
     out.push_str(&emit_conio_support());
+    out.push_str(&emit_text_support());
     out
 }
 
@@ -3941,6 +3993,119 @@ static uint64_t host_write_console(Guest* g, uint64_t handle, uint64_t buf, uint
     )
 }
 
+fn emit_text_support() -> String {
+    format!(
+        r#"static int host_read_chars(Guest* g, uint64_t src, int cch, uint16_t* out, int* nout) {{
+  if (cch < -1 || cch > {cap}) return 0;
+  if (cch == 0) {{ *nout = 0; return 1; }}
+  if (src == 0) return 0;
+  int n = 0;
+  if (cch == -1) {{
+    for (int i = 0; i < {cap}; i++) {{
+      uint16_t unit = 0;
+      if (!host_read_u16(g, src + (uint64_t)i * 2ull, &unit)) return 0;
+      if (unit == 0) {{ *nout = n; return 1; }}
+      if (unit > 0x7fu) return 0;
+      out[n++] = unit;
+    }}
+    uint16_t end = 1;
+    if (!host_read_u16(g, src + (uint64_t){cap} * 2ull, &end) || end != 0) return 0;
+    *nout = n;
+    return 1;
+  }}
+  for (int i = 0; i < cch; i++) {{
+    uint16_t unit = 0;
+    if (!host_read_u16(g, src + (uint64_t)i * 2ull, &unit) || unit > 0x7fu) return 0;
+    out[n++] = unit;
+  }}
+  *nout = n;
+  return 1;
+}}
+static uint16_t host_ctype1(uint16_t unit) {{
+  unsigned char b = (unsigned char)unit;
+  uint16_t flags = {defined};
+  if (b >= 'A' && b <= 'Z') flags = (uint16_t)(flags | {upper} | {alpha});
+  if (b >= 'a' && b <= 'z') flags = (uint16_t)(flags | {lower} | {alpha});
+  if (b >= '0' && b <= '9') flags = (uint16_t)(flags | {digit});
+  if ((b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f')) flags = (uint16_t)(flags | {xdigit});
+  if (b == ' ' || b == '\t' || b == '\n' || b == '\f' || b == '\r') flags = (uint16_t)(flags | {space});
+  if (b == ' ' || b == '\t') flags = (uint16_t)(flags | {blank});
+  if (b < 0x20 || b == 0x7f) flags = (uint16_t)(flags | {cntrl});
+  if ((b >= 0x21 && b <= 0x2f) || (b >= 0x3a && b <= 0x40) || (b >= 0x5b && b <= 0x60) || (b >= 0x7b && b <= 0x7e)) flags = (uint16_t)(flags | {punct});
+  return flags;
+}}
+static uint64_t host_cp_info(Guest* g, uint32_t page, uint64_t info) {{
+  host_io_error = 0;
+  if (page != 0 && page != {page}u) {{ host_io_error = {bad}; return 0; }}
+  if (!host_zero(g, info, {cb}ull) || !host_write_u32(g, info, 4u) || !host_write_u16(g, info + 4ull, 0x003fu)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  return 1;
+}}
+static uint64_t host_string_type(Guest* g, uint32_t info, uint64_t src, int cch, uint64_t dst) {{
+  host_io_error = 0;
+  if (info != 1u) {{ host_io_error = {bad}; return 0; }}
+  uint16_t chars[{cap}];
+  int n = 0;
+  if (!host_read_chars(g, src, cch, chars, &n)) {{ host_io_error = {bad}; return 0; }}
+  for (int i = 0; i < n; i++) {{
+    if (!host_write_u16(g, dst + (uint64_t)i * 2ull, host_ctype1(chars[i]))) {{ host_io_error = {bad}; return 0; }}
+  }}
+  return 1;
+}}
+static uint64_t host_compare_string(Guest* g, uint32_t locale, uint32_t flags, uint64_t src, int cch) {{
+  host_io_error = 0;
+  if (locale != 0 && locale != {invariant}u) {{ host_io_error = {bad}; return 0; }}
+  if (flags != 0 && flags != 1u) {{ host_io_error = {bad}; return 0; }}
+  uint64_t src2 = 0;
+  uint64_t cch2q = 0;
+  if (!host_read_u64(g, g->gpr[4] + 0x20ull, &src2) || !host_read_u64(g, g->gpr[4] + 0x28ull, &cch2q)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  uint16_t left[{cap}];
+  uint16_t right[{cap}];
+  int n1 = 0;
+  int n2 = 0;
+  if (!host_read_chars(g, src, cch, left, &n1) || !host_read_chars(g, src2, (int)cch2q, right, &n2)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  int n = n1 < n2 ? n1 : n2;
+  for (int i = 0; i < n; i++) {{
+    uint16_t a = left[i];
+    uint16_t b = right[i];
+    if (flags == 1u) {{
+      if (a >= 'A' && a <= 'Z') a = (uint16_t)(a + 0x20);
+      if (b >= 'A' && b <= 'Z') b = (uint16_t)(b + 0x20);
+    }}
+    if (a < b) return 1;
+    if (a > b) return 3;
+  }}
+  if (n1 < n2) return 1;
+  if (n1 > n2) return 3;
+  return 2;
+}}
+"#,
+        cap = NAME_CAP,
+        defined = C1_DEFINED,
+        upper = C1_UPPER,
+        lower = C1_LOWER,
+        alpha = C1_ALPHA,
+        digit = C1_DIGIT,
+        xdigit = C1_XDIGIT,
+        space = C1_SPACE,
+        blank = C1_BLANK,
+        cntrl = C1_CNTRL,
+        punct = C1_PUNCT,
+        page = CP_UTF8,
+        cb = CPINFO_CB,
+        invariant = LOCALE_INVARIANT,
+        bad = ERROR_INVALID_PARAMETER,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -4041,6 +4206,9 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "SetStdHandle") => HostFn::SetStdHandle,
         ("kernel32" | "kernelbase", "ReadConsoleW") => HostFn::ReadConsoleW,
         ("kernel32" | "kernelbase", "WriteConsoleW") => HostFn::WriteConsoleW,
+        ("kernel32" | "kernelbase", "GetCPInfo") => HostFn::GetCPInfo,
+        ("kernel32" | "kernelbase", "GetStringTypeW") => HostFn::GetStringTypeW,
+        ("kernel32" | "kernelbase", "CompareStringW") => HostFn::CompareStringW,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -4197,6 +4365,163 @@ fn zero_guest(mem_base: u64, mem: &mut [u8], va: u64, n: u64) -> bool {
     };
     mem[off..off + n as usize].fill(0);
     true
+}
+
+fn ctype1(unit: u16) -> u16 {
+    let byte = unit as u8;
+    let ch = byte as char;
+    let mut flags = C1_DEFINED;
+    if ch.is_ascii_uppercase() {
+        flags |= C1_UPPER | C1_ALPHA;
+    }
+    if ch.is_ascii_lowercase() {
+        flags |= C1_LOWER | C1_ALPHA;
+    }
+    if ch.is_ascii_digit() {
+        flags |= C1_DIGIT;
+    }
+    if ch.is_ascii_hexdigit() {
+        flags |= C1_XDIGIT;
+    }
+    if ch.is_ascii_whitespace() {
+        flags |= C1_SPACE;
+    }
+    if byte == b' ' || byte == b'\t' {
+        flags |= C1_BLANK;
+    }
+    if ch.is_ascii_control() {
+        flags |= C1_CNTRL;
+    }
+    if ch.is_ascii_punctuation() {
+        flags |= C1_PUNCT;
+    }
+    flags
+}
+
+fn fold_ascii(unit: u16) -> u16 {
+    if (b'A' as u16..=b'Z' as u16).contains(&unit) { unit + 0x20 } else { unit }
+}
+
+/// Reads `cch` UTF-16 units. `-1` stops at NUL and keeps at most [`NAME_CAP`] units.
+fn read_chars(mem_base: u64, mem: &[u8], src: u64, cch: i32) -> Option<Vec<u16>> {
+    if cch < -1 || cch > NAME_CAP as i32 {
+        return None;
+    }
+    if cch == 0 {
+        return Some(Vec::new());
+    }
+    if src == 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    if cch == -1 {
+        for i in 0..NAME_CAP {
+            let unit = read_u16(mem_base, mem, src + (i as u64) * 2)?;
+            if unit == 0 {
+                return Some(out);
+            }
+            if unit > 0x7F {
+                return None;
+            }
+            out.push(unit);
+        }
+        return if read_u16(mem_base, mem, src + (NAME_CAP as u64) * 2)? == 0 { Some(out) } else { None };
+    }
+    for i in 0..cch as usize {
+        let unit = read_u16(mem_base, mem, src + (i as u64) * 2)?;
+        if unit > 0x7F {
+            return None;
+        }
+        out.push(unit);
+    }
+    Some(out)
+}
+
+fn cp_info(args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+    let page = args.rcx as u32;
+    if page != 0 && u64::from(page) != CP_UTF8 {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if !zero_guest(mem_base, mem, args.rdx, CPINFO_CB)
+        || write_u32(mem_base, mem, args.rdx, 4).is_none()
+        || write_u16(mem_base, mem, args.rdx + 4, u16::from(b'?')).is_none()
+    {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+fn string_type(args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+    if args.rcx as u32 != CT_CTYPE1 as u32 {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(chars) = read_chars(mem_base, mem, args.rdx, args.r8 as i32) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let bytes = (chars.len() as u64).saturating_mul(2);
+    if bytes != 0 && guest_off(mem_base, mem.len(), args.r9, bytes).is_none() {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    for (i, unit) in chars.iter().enumerate() {
+        if write_u16(mem_base, mem, args.r9 + (i as u64) * 2, ctype1(*unit)).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    }
+    1
+}
+
+fn compare_string(args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
+    let locale = args.rcx as u32;
+    if locale != 0 && u64::from(locale) != LOCALE_INVARIANT {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let flags = args.rdx as u32;
+    if flags != 0 && u64::from(flags) != NORM_IGNORECASE {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(src2) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(cch2) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x28)) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(left) = read_chars(mem_base, mem, args.r8, args.r9 as i32) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(right) = read_chars(mem_base, mem, src2, cch2 as i32) else {
+        teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let ignore = u64::from(flags) == NORM_IGNORECASE;
+    let n = left.len().min(right.len());
+    for i in 0..n {
+        let a = if ignore { fold_ascii(left[i]) } else { left[i] };
+        let b = if ignore { fold_ascii(right[i]) } else { right[i] };
+        if a < b {
+            return CSTR_LESS_THAN;
+        }
+        if a > b {
+            return CSTR_GREATER_THAN;
+        }
+    }
+    if left.len() < right.len() {
+        return CSTR_LESS_THAN;
+    }
+    if left.len() > right.len() {
+        return CSTR_GREATER_THAN;
+    }
+    CSTR_EQUAL
 }
 
 fn stack_u32(mem_base: u64, mem: &[u8], rsp: u64, disp: u64) -> Option<u32> {
@@ -6201,6 +6526,72 @@ fn conio_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// Synthetic program that fills a `CPINFO`, classifies `A`, and compares it with `a`.
+pub fn guest_program_locale() -> Vec<u8> {
+    let upper = utf16_z("A");
+    let lower = utf16_z("a");
+    build_guest(
+        "KERNEL32.dll",
+        LOCALE_NAMES,
+        &locale_code(),
+        &[(LOCALE_UPPER_RVA, upper.as_slice()), (LOCALE_LOWER_RVA, lower.as_slice())],
+        &[],
+    )
+}
+
+fn locale_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| LOCALE_IAT + index * 8;
+    a.mov_imm32(false, 1, CP_UTF8 as u32);
+    a.lea(0x15, LOCALE_INFO_RVA);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(LOCALE_INFO_RVA);
+    a.bytes(&[0x83, 0xF8, 0x04]);
+    fail.push(a.jcc32(5));
+    a.movzx_eax_byte_rip(LOCALE_INFO_RVA + 4);
+    a.bytes(&[0x83, 0xF8, b'?']);
+    fail.push(a.jcc32(5));
+
+    a.mov_imm32(false, 1, CT_CTYPE1 as u32);
+    a.lea(0x15, LOCALE_UPPER_RVA);
+    a.mov_imm32(true, 0, 1);
+    a.lea_rex(0x4C, 0x0D, LOCALE_TYPE_RVA);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.movzx_eax_word_rip(LOCALE_TYPE_RVA);
+    // 0x0381 does not fit in a signed imm8.
+    a.mov_imm32(false, 1, (C1_UPPER | C1_XDIGIT | C1_ALPHA | C1_DEFINED) as u32);
+    a.bytes(&[0x39, 0xC8]);
+    fail.push(a.jcc32(5));
+
+    a.lea(0x0D, LOCALE_LOWER_RVA);
+    a.bytes(&[0x48, 0x89, 0xCB]);
+    a.bytes(&[0x33, 0xC9]);
+    a.bytes(&[0x33, 0xD2]);
+    a.lea_rex(0x4C, 0x05, LOCALE_UPPER_RVA);
+    a.mov_imm32(true, 1, 1);
+    a.bytes(&[0x48, 0x89, 0xD8]);
+    a.store_rsp_rax(0x20);
+    a.mov_imm32(false, 0, 1);
+    a.store_rsp_rax(0x28);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.bytes(&[0x33, 0xC9]);
+    a.mov_imm32(false, 2, NORM_IGNORECASE as u32);
+    a.lea_rex(0x4C, 0x05, LOCALE_UPPER_RVA);
+    a.mov_imm32(true, 1, 1);
+    a.bytes(&[0x48, 0x89, 0xD8]);
+    a.store_rsp_rax(0x20);
+    a.mov_imm32(false, 0, 1);
+    a.store_rsp_rax(0x28);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(2, &mut fail);
+    a.ret_42(fail)
+}
+
 fn hint_span(name: &str) -> u32 {
     let n = 2 + name.len() + 1;
     (n + (n & 1)) as u32
@@ -8062,6 +8453,124 @@ mod tests {
         assert_eq!(u32::from_le_bytes(mem[0x3020..0x3024].try_into().unwrap()), CONSOLE_MODE_OUTPUT);
         assert_eq!(table.console_mode(GuestArgs { rcx: STDOUT_HANDLE, ..replaced }, base, &mut mem), 0);
         assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn locale_thunks_classify_and_compare() {
+        let _reset = ResetLastError;
+        let file = guest_program_locale();
+        assert!(locale_code().len() <= 0x400, "code {}", locale_code().len());
+        assert_eq!(import_names(&file), LOCALE_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, LOCALE_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let rsp = base + 0x3E00;
+        let lower = base + LOCALE_LOWER_RVA as u64;
+        mem[0x3E20..0x3E28].copy_from_slice(&lower.to_le_bytes());
+        mem[0x3E28..0x3E30].copy_from_slice(&1u64.to_le_bytes());
+        let info = base + LOCALE_INFO_RVA as u64;
+        teb::set_last_error(7);
+        assert_eq!(
+            table.invoke(LOCALE_IAT, GuestArgs { rcx: CP_UTF8, rdx: info, ..GuestArgs::default() }, base, &mut mem),
+            1
+        );
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u32::from_le_bytes(mem[0x3000..0x3004].try_into().unwrap()), 4);
+        assert_eq!(mem[0x3004], b'?');
+        assert_eq!(mem[0x3005], 0);
+        assert!(mem[0x3006..0x3012].iter().all(|byte| *byte == 0));
+        mem[0x3000..0x3012].fill(0xAB);
+        assert_eq!(table.invoke(LOCALE_IAT, GuestArgs { rcx: 0, rdx: info, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x3000..0x3004].try_into().unwrap()), 4);
+        assert_eq!(mem[0x3004], b'?');
+        mem[0x3000..0x3012].fill(0xAB);
+        assert_eq!(
+            table.invoke(LOCALE_IAT, GuestArgs { rcx: 1252, rdx: info, ..GuestArgs::default() }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(mem[0x3000..0x3012].iter().all(|byte| *byte == 0xAB));
+        assert_eq!(
+            table.invoke(LOCALE_IAT, GuestArgs { rcx: CP_UTF8, rdx: 0, ..GuestArgs::default() }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        let kind = GuestArgs {
+            rcx: CT_CTYPE1,
+            rdx: base + LOCALE_UPPER_RVA as u64,
+            r8: 1,
+            r9: base + LOCALE_TYPE_RVA as u64,
+            ..GuestArgs::default()
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(LOCALE_IAT + 8, kind, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(u16::from_le_bytes(mem[0x3020..0x3022].try_into().unwrap()), 0x0381);
+        assert_eq!(table.invoke(LOCALE_IAT + 8, GuestArgs { rcx: 2, ..kind }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(u16::from_le_bytes(mem[0x3020..0x3022].try_into().unwrap()), 0x0381);
+        assert_eq!(table.invoke(LOCALE_IAT + 8, GuestArgs { r8: 0, r9: 0, ..kind }, base, &mut mem), 1);
+        put_wstr(&mut mem, 0x2500, "Ab");
+        assert_eq!(
+            table.invoke(
+                LOCALE_IAT + 8,
+                GuestArgs { rdx: base + 0x2500, r8: 0xFFFF_FFFF, r9: base + 0x3040, ..kind },
+                base,
+                &mut mem
+            ),
+            1
+        );
+        assert_eq!(u16::from_le_bytes(mem[0x3040..0x3042].try_into().unwrap()), 0x0381);
+        assert_eq!(
+            u16::from_le_bytes(mem[0x3042..0x3044].try_into().unwrap()),
+            C1_LOWER | C1_XDIGIT | C1_ALPHA | C1_DEFINED
+        );
+        mem[0x2560] = 0x80;
+        mem[0x2561] = 0;
+        assert_eq!(
+            table.invoke(LOCALE_IAT + 8, GuestArgs { rdx: base + 0x2560, r8: 1, ..kind }, base, &mut mem),
+            0
+        );
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(LOCALE_IAT + 8, GuestArgs { r8: -2i32 as u32 as u64, ..kind }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        let cmp = GuestArgs {
+            rcx: 0,
+            rdx: 0,
+            r8: base + LOCALE_UPPER_RVA as u64,
+            r9: 1,
+            rsp,
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(LOCALE_IAT + 16, cmp, base, &mut mem), CSTR_LESS_THAN);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(LOCALE_IAT + 16, GuestArgs { rdx: NORM_IGNORECASE, ..cmp }, base, &mut mem), CSTR_EQUAL);
+        assert_eq!(
+            table.invoke(LOCALE_IAT + 16, GuestArgs { rcx: LOCALE_INVARIANT, rdx: NORM_IGNORECASE, ..cmp }, base, &mut mem),
+            CSTR_EQUAL
+        );
+        assert_eq!(table.invoke(LOCALE_IAT + 16, GuestArgs { rcx: 1, ..cmp }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(LOCALE_IAT + 16, GuestArgs { rdx: 3, ..cmp }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(LOCALE_IAT + 16, GuestArgs { r9: 0, ..cmp }, base, &mut mem), CSTR_LESS_THAN);
+        put_wstr(&mut mem, 0x2580, "AB");
+        mem[0x3E20..0x3E28].copy_from_slice(&(base + 0x2580).to_le_bytes());
+        mem[0x3E28..0x3E30].copy_from_slice(&2u64.to_le_bytes());
+        assert_eq!(table.invoke(LOCALE_IAT + 16, cmp, base, &mut mem), CSTR_LESS_THAN);
+        mem[0x3E28..0x3E30].copy_from_slice(&1u64.to_le_bytes());
+        assert_eq!(
+            table.invoke(LOCALE_IAT + 16, GuestArgs { r8: base + 0x2580, r9: 2, ..cmp }, base, &mut mem),
+            CSTR_GREATER_THAN
+        );
+        assert_eq!(table.invoke(LOCALE_IAT + 16, GuestArgs { rsp: 0, ..cmp }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
         assert!(table.log().is_empty());
     }
 }
