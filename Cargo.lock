@@ -23,3 +23,6 @@ version = "0.0.1"
 [[package]]
 name = "runtime"
 version = "0.0.1"
+dependencies = [
+ "pe64",
+]

@@ -9,12 +9,15 @@
 
 use std::fmt;
 
+pub mod density;
+pub mod entropy;
 pub mod flow;
 pub mod functions;
 pub mod imports;
-pub mod entropy;
+pub mod key;
 pub mod ldec;
 pub mod meta;
+pub mod opaque;
 pub mod notes;
 pub mod sha256;
 pub mod xrefs;

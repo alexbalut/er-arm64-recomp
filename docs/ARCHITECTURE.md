@@ -65,8 +65,10 @@ Sections of interest: .text (code), .rdata (read-only data, import tables,
 vtables, jump tables), .data, .pdata (exception directory), .xdata
 (unwind info), .reloc, .tls, and resource sections.
 
-The v0 parser validates structure and bounds and reports anomalies as
-warnings. It does not parse directory contents yet (Phase 1).
+The parser validates structure and bounds and reports anomalies as
+warnings. Phase 1 reads the directory contents (imports, exports, relocations,
+TLS, debug, version, exception directory). Phase 1.5 adds read-only entropy,
+cross-reference, detour, stub, and jump-back measurements.
 
 ### 1.2 CFG and function discovery
 
@@ -108,6 +110,8 @@ are code versus data.
      host compiler (clang) for ARM64 optimisation.
   2. Emit **LLVM IR** and let LLVM optimise and generate ARM64. Better
      optimisation potential, larger toolchain dependency.
+
+The Phase 2 prototype uses option 1. LLVM IR is still an open question.
 - Guest registers should map to host registers/locals as far as possible;
   flags can be computed lazily or eliminated when dead.
 - Guest memory accesses become accesses into the mapped guest address space

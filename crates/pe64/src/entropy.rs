@@ -101,6 +101,146 @@ pub fn section_raw<'a>(img: &PeImage, data: &'a [u8], idx: usize) -> &'a [u8] {
     }
 }
 
+/// One 4 KiB (or shorter tail) block of a section, for plotting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntropyBlock {
+    pub section_index: usize,
+    pub name: String,
+    pub executable: bool,
+    pub file_offset: usize,
+    pub rva: u32,
+    pub len: usize,
+    pub entropy: f64,
+}
+
+/// Per-block entropy map, keyed by the file SHA-256.
+///
+/// Unlike [block_stats], the tail block is kept so the blocks tile the
+/// section. Every section is included; `executable` marks code sections.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntropyMap {
+    pub sha256: String,
+    pub time_date_stamp: u32,
+    pub blocks: Vec<EntropyBlock>,
+}
+
+pub fn entropy_map(img: &PeImage, data: &[u8]) -> EntropyMap {
+    let mut blocks = Vec::new();
+    for i in 0..img.sections.len() {
+        let s = &img.sections[i];
+        let raw = section_raw(img, data, i);
+        if raw.is_empty() {
+            continue;
+        }
+        let executable = s.is_executable() || s.characteristics & crate::SCN_CNT_CODE != 0;
+        let name = s.name();
+        for (n, chunk) in raw.chunks(BLOCK_SIZE).enumerate() {
+            let off = n * BLOCK_SIZE;
+            blocks.push(EntropyBlock {
+                section_index: i,
+                name: name.clone(),
+                executable,
+                file_offset: s.pointer_to_raw_data as usize + off,
+                rva: s.virtual_address.wrapping_add(off as u32),
+                len: chunk.len(),
+                entropy: shannon(chunk),
+            });
+        }
+    }
+    EntropyMap {
+        sha256: crate::sha256::sha256_hex(data),
+        time_date_stamp: img.coff.time_date_stamp,
+        blocks,
+    }
+}
+
+fn csv_cell(s: &str) -> String {
+    if s.contains([',', '"', '\n']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+impl EntropyMap {
+    pub fn to_csv(&self) -> String {
+        let mut s = String::from(
+            "sha256,time_date_stamp,section_index,section_name,executable,file_offset,rva,length,entropy\n",
+        );
+        for b in &self.blocks {
+            s.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{:.6}\n",
+                self.sha256,
+                self.time_date_stamp,
+                b.section_index,
+                csv_cell(&b.name),
+                if b.executable { 1 } else { 0 },
+                b.file_offset,
+                b.rva,
+                b.len,
+                b.entropy
+            ));
+        }
+        s
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        for b in &self.blocks {
+            blocks.push(format!(
+                "{{ \"section_index\": {}, \"name\": \"{}\", \"executable\": {}, \"file_offset\": {}, \"rva\": {}, \"length\": {}, \"entropy\": {:.6} }}",
+                b.section_index,
+                crate::json_escape(&b.name),
+                if b.executable { "true" } else { "false" },
+                b.file_offset,
+                b.rva,
+                b.len,
+                b.entropy
+            ));
+        }
+        format!(
+            "{{ \"sha256\": \"{}\", \"time_date_stamp\": {}, \"block_size\": {}, \"blocks\": [{}] }}",
+            self.sha256,
+            self.time_date_stamp,
+            BLOCK_SIZE,
+            blocks.join(", ")
+        )
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut mins = f64::INFINITY;
+        let mut maxs = f64::NEG_INFINITY;
+        for b in &self.blocks {
+            mins = mins.min(b.entropy);
+            maxs = maxs.max(b.entropy);
+        }
+        if self.blocks.is_empty() {
+            mins = 0.0;
+            maxs = 0.0;
+        }
+        let mut s = String::new();
+        s.push_str(&format!(
+            "Entropy map ({} blocks of up to {BLOCK_SIZE} bytes)\n  sha256  {}\n  blocks  {}  min {:.3}  max {:.3}\n",
+            self.blocks.len(),
+            self.sha256,
+            self.blocks.len(),
+            mins,
+            maxs
+        ));
+        let show = 4;
+        for b in self.blocks.iter().take(show) {
+            s.push_str(&format!(
+                "  #{:<3} {:<8} rva 0x{:08x}  {:>5} bytes  {:.3}\n",
+                b.section_index, b.name, b.rva, b.len, b.entropy
+            ));
+        }
+        if self.blocks.len() > show {
+            s.push_str(&format!("  ... {} more blocks (use JSON or CSV for the full map)\n", self.blocks.len() - show));
+        }
+        s
+    }
+}
+
 pub fn section_entropies(img: &PeImage, data: &[u8]) -> Vec<SectionEntropy> {
     (0..img.sections.len())
         .map(|i| {

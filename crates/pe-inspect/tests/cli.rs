@@ -356,3 +356,37 @@ fn round4_usage_errors() {
     }
     std::fs::remove_file(&p).ok();
 }
+
+#[test]
+fn phase15_flags_are_keyed_and_csv_is_a_document() {
+    let p = temp("phase15.bin", &rich::build());
+    let path = p.to_str().unwrap().to_string();
+    let flags = [
+        ("--entropy-map", "json", "Entropy map"),
+        ("--xref-density", "", "Xref density"),
+    ];
+    for (flag, extra, needle) in flags {
+        let mut args = vec![path.as_str(), flag];
+        if !extra.is_empty() {
+            args.push(extra);
+        }
+        let (code, out, _) = run(&args);
+        assert_eq!(code, 0, "{flag}\n{out}");
+        assert!(out.contains("Version key"), "{flag}\n{out}");
+        assert!(out.contains(needle), "{flag}\n{out}");
+    }
+    let (code, out, _) = run(&[&path, "--entropy-map", "csv"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.starts_with("sha256,time_date_stamp,section_index,section_name,executable,file_offset,rva,length,entropy\n"), "{out}");
+    assert!(!out.contains("Version key"), "{out}");
+    assert_eq!(run(&[&path, "--entropy-map"]).0, 2);
+    assert_eq!(run(&[&path, "--entropy-map", "foo"]).0, 2);
+    let (_, jout, _) = run(&[&path, "--all-analysis", "--json"]);
+    for key in ["\"version_key\"", "\"entropy_map\"", "\"xref_density\"", "\"detours\"", "\"stubs\"", "\"pairing\""] {
+        assert!(jout.contains(key), "missing {key}");
+    }
+    assert_eq!(jout.matches('{').count(), jout.matches('}').count(), "{jout}");
+    let (_, help, _) = run(&["--help"]);
+    assert!(help.contains("--entropy-map") && help.contains("--xref-density") && help.contains("--pairing"));
+    std::fs::remove_file(&p).ok();
+}

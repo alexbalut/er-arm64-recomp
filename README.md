@@ -9,10 +9,13 @@ native ARM64 code, linked against runtime shims (Win32/CRT/Steam stubs and a
 DX12-to-Metal translation layer), to avoid Wine/CrossOver/GPTK runtime
 translation overhead.
 
-**Status: Phase 1 in progress.** The PE32+ inspector (er-pe-inspect) reports
-headers, sections, imports (including delay-load imports) and exception
-directory functions, plus architecture and roadmap docs. No lifting, runtime
-or graphics code exists yet.
+**Status: Phase 2 prototype done, Phase 3 started.** The inspector reads
+PE32+ metadata and the read-only protection measurements. The lifter decodes
+a core x86-64 / SSE / AVX subset, lifts it to IR, interprets it, and emits
+C++ that clang compiles for ARM64. The runtime loads a synthetic image,
+keeps a per-thread TEB, and `er-window` opens an AppKit window. LLVM IR,
+D3D12-to-Metal, and playing the game are not done. The 6–12 month / 1–3 year
+timeline still holds.
 
 ## Clean-room and anti-cheat policy
 
@@ -35,8 +38,8 @@ or graphics code exists yet.
 ├── crates/
 │   ├── pe64/               # PE32+ parser library (+ tests/parse.rs)
 │   ├── pe-inspect/         # er-pe-inspect CLI (+ tests/cli.rs)
-│   ├── lifter/             # skeleton: discovery, x86-64 decode, IR lifting
-│   └── runtime/            # skeleton: Win32/CRT/Steam/D3D12->Metal runtime
+│   ├── lifter/             # decoder, IR, interpreter, C++ codegen (er-lift)
+│   └── runtime/            # loader, TEB, kernel32 subset, window (er-window)
 └── docs/
     ├── ARCHITECTURE.md     # pipeline, runtime, graphics, memory model, blockers
     └── ROADMAP.md          # phased milestones
@@ -77,7 +80,9 @@ The tool opens the input file read-only and never modifies it.
 | --version-info | RT_VERSION resource: fixed versions and StringFileInfo strings |
 | --hash | SHA-256 of the whole file and of each section's raw data |
 | --entropy | Shannon entropy per section; 4 KiB block statistics for executable sections (heuristic) |
+| --entropy-map FMT | Per-block entropy map. FMT is json or csv. csv alone prints a CSV document |
 | --xrefs | Heuristic scan for E8/E9 direct calls/jumps and FF 15/FF 25 indirect calls/jumps |
+| --xref-density | E8/E9 site density inside and outside .pdata ranges |
 | --xrefs-pdata-only | With --xrefs: scan only bytes inside .pdata function ranges (default: all bytes) |
 | --xrefs-plausible | With --xrefs: also count direct targets that are .pdata function starts |
 | --xrefs-from N | Source section index for the --xrefs detail view (default: largest executable section), and for --detours, --stubs and --pairing |
@@ -136,7 +141,25 @@ pairing is printed as well; --pairing prints it on its own.
 Exit codes: 0 success, 1 unreadable or invalid/non-PE32+ file, 2 usage error.
 PE32 (32-bit) images are rejected with a clear message.
 
+`--entropy-map`, `--xref-density`, `--detours`, `--stubs`, and `--pairing`
+print a version key (SHA-256, COFF timestamp, file size, image base) so two
+game versions can be compared. They are measurements. They do not unpack,
+decrypt, or repair anything.
+
 All fixtures used by the tests are synthetic and built inside the tests.
+
+## Lifter and window
+
+~~~sh
+cargo run -p lifter --bin er-lift -- --self-test
+cargo run -p runtime --bin er-window -- --check
+~~~
+
+`er-lift --self-test` lifts `mov rax, rcx; add rax, rdx; ret` and checks the
+interpreter. `er-window --check` loads a synthetic PE32+ (relocations and a
+recorded TLS callback), installs a TEB, opens a window, and closes it.
+`er-window` without `--check` leaves the window up for two seconds.
+Neither tool reads a game file. D3D12 is not started.
 
 ## Documentation
 

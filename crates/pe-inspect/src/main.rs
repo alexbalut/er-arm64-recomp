@@ -36,8 +36,12 @@ OPTIONS:
     --hash             SHA-256 of the file and of each section's raw data
     --entropy          Shannon entropy per section, 4 KiB block histogram for
                        executable sections (heuristic)
+    --entropy-map FMT  Per-block entropy map for plotting. FMT is json or csv.
+                       csv alone prints a CSV document; with other reports the
+                       map is included in the text or JSON result
     --xrefs            Heuristic scan for direct/indirect calls and jumps
                        between executable sections
+    --xref-density     Compare E8/E9 site density inside and outside .pdata
     --xrefs-pdata-only With --xrefs: scan only bytes inside .pdata ranges
     --xrefs-plausible  With --xrefs: also count direct targets that are .pdata
                        function starts
@@ -967,7 +971,9 @@ struct Opts {
     version: bool,
     hash: bool,
     entropy: bool,
+    entropy_map: Option<String>,
     xrefs: bool,
+    xref_density: bool,
     all_analysis: bool,
     pdata_only: bool,
     plausible: bool,
@@ -1021,7 +1027,16 @@ fn main() -> ExitCode {
             "--version-info" => o.version = true,
             "--hash" => o.hash = true,
             "--entropy" => o.entropy = true,
+            "--entropy-map" => {
+                i += 1;
+                match args.get(i).map(|s| s.as_str()) {
+                    Some(fmt @ ("json" | "csv")) => o.entropy_map = Some(fmt.to_string()),
+                    Some(fmt) => return usage_error(&format!("--entropy-map format must be json or csv, got '{fmt}'")),
+                    None => return usage_error("--entropy-map requires json or csv"),
+                }
+            }
             "--xrefs" => o.xrefs = true,
+            "--xref-density" => o.xref_density = true,
             "--all-analysis" => o.all_analysis = true,
             "--detours" => o.detours = true,
             "--list-patched" => o.list_patched = true,
@@ -1102,7 +1117,18 @@ fn main() -> ExitCode {
         }
     };
 
-    let any_new = newflow || o.exports || o.relocs || o.tls || o.debug || o.version || o.hash || o.entropy || o.xrefs || o.all_analysis;
+    let any_new = newflow
+        || o.exports
+        || o.relocs
+        || o.tls
+        || o.debug
+        || o.version
+        || o.hash
+        || o.entropy
+        || o.entropy_map.is_some()
+        || o.xrefs
+        || o.xref_density
+        || o.all_analysis;
     if !o.imports && !o.functions && !any_new {
         if o.json {
             let base = img.to_json();
@@ -1125,7 +1151,36 @@ fn main() -> ExitCode {
     let want_version = o.version || aa;
     let want_hash = o.hash || aa;
     let want_entropy = o.entropy || aa;
+    let want_entropy_map = o.entropy_map.is_some() || aa;
     let want_xrefs = o.xrefs || aa;
+    let want_density = o.xref_density || aa;
+    let want_detours = o.detours || aa;
+    let want_stubs = o.stubs || aa;
+    let want_pairs = o.pairing || aa;
+    let map_fmt = o.entropy_map.as_deref().unwrap_or("json");
+    let only_csv = want_entropy_map
+        && map_fmt == "csv"
+        && !o.json
+        && !aa
+        && !o.imports
+        && !o.functions
+        && !o.exports
+        && !o.relocs
+        && !o.tls
+        && !o.debug
+        && !o.version
+        && !o.hash
+        && !o.entropy
+        && !o.xrefs
+        && !o.xref_density
+        && !o.detours
+        && !o.stubs
+        && !o.pairing;
+    if only_csv {
+        println!("{}", pe64::entropy::entropy_map(&img, &data).to_csv());
+        return ExitCode::SUCCESS;
+    }
+    let keyed = want_entropy_map || want_density || want_detours || want_stubs || want_pairs;
 
     // Collect (key, json, text-printer) in a stable order.
     let mut json_parts: Vec<String> = Vec::new();
@@ -1139,6 +1194,12 @@ fn main() -> ExitCode {
     if !o.json {
         println!("File: {path}");
         println!();
+        if keyed {
+            print!("{}", pe64::key::version_key(&img, &data).to_text());
+            println!();
+        }
+    } else if keyed {
+        json_parts.push(format!("  \"version_key\": {}", pe64::key::version_key(&img, &data).to_json()));
     }
 
     if want_imports {
@@ -1201,6 +1262,22 @@ fn main() -> ExitCode {
         let rows = pe64::entropy::section_entropies(&img, &data);
         if o.json { json_parts.push(format!("  \"entropy\": {}", entropy_json(&rows))); } else { print_entropy(&rows); }
     }
+    if want_entropy_map {
+        sep!();
+        let map = pe64::entropy::entropy_map(&img, &data);
+        if o.json {
+            json_parts.push(format!("  \"entropy_map\": {}", map.to_json()));
+        } else if map_fmt == "csv" {
+            println!("{}", map.to_csv());
+        } else {
+            print!("{}", map.to_text());
+        }
+    }
+    if want_density {
+        sep!();
+        let d = pe64::density::xref_density(&img, &data);
+        if o.json { json_parts.push(format!("  \"xref_density\": {}", d.to_json())); } else { print!("{}", d.to_text()); }
+    }
     if want_xrefs {
         sep!();
         let xo = pe64::xrefs::XrefOptions {
@@ -1225,18 +1302,18 @@ fn main() -> ExitCode {
             print_xrefs_ext(&img, &r, o.top, &extras);
         }
     }
-    if o.detours {
+    if want_detours {
         sep!();
         let r = pe64::flow::analyze_detours(&img, &data, o.xfrom, o.xto);
         let list = !o.summary_only;
         if o.json { json_parts.push(format!("  \"detours\": {}", detours_json(&r, list))); } else { print_detours(&img, &r, o.list_patched && !o.summary_only); }
     }
-    if o.stubs {
+    if want_stubs {
         sep!();
         let r = pe64::flow::analyze_stubs(&img, &data, o.xfrom, o.xto, o.stub_window, o.top);
         if o.json { json_parts.push(format!("  \"stubs\": {}", stubs_json(&r))); } else { print_stubs(&img, &r); }
     }
-    if o.pairing {
+    if want_pairs {
         sep!();
         let r = pe64::flow::analyze_pairing(&img, &data, o.xfrom, o.xto);
         if o.json { json_parts.push(format!("  \"pairing\": {}", pairing_json(&r))); } else { print_pairing(&img, &r); }

@@ -51,41 +51,53 @@ patching, unpacking, decryption, protection removal, or anti-cheat interaction.
       top clusters, top-10/top-50 coverage, high-entropy vs normal target blocks; JSON.
 - [x] --xrefs detail view: address buckets when the source section has no .pdata (--bucket),
       and reverse-direction return pairing (also --pairing).
-- [ ] Per-block entropy map exported as JSON/CSV for plotting.
-- [ ] Compare xref density inside and outside .pdata ranges.
-- [ ] Summaries keyed by binary SHA-256 so results for different game versions can be compared.
+- [x] Per-block entropy map exported as JSON/CSV for plotting (`--entropy-map json|csv`).
+- [x] Compare xref density inside and outside .pdata ranges (`--xref-density`).
+- [x] Summaries keyed by binary SHA-256 so results for different game versions can be compared.
+- [x] Separate read-only short-stub and jump-back ranges (`pe64::opaque`). The lifter refuses
+      those ranges. Nothing is patched, unpacked, or repaired.
 
 ## Phase 2 - x86-64 decoder and lifter prototype
 
-- [ ] x86-64 decoder for the integer instruction set, then SSE/AVX (VEX/EVEX).
-- [ ] Recursive-descent disassembly from discovered function entries; jump
-      table recovery.
-- [ ] IR definition with explicit flags, registers, memory operands and
-      memory-ordering annotations.
-- [ ] Lifter for a core subset; interpreter for the IR for differential
-      testing against x86-64 execution (e.g. under emulation) on small
-      synthetic programs built by the project, not game code.
-- [ ] Indirect branch/call dispatch table design.
-- [ ] Code generation experiment: emit C++ for lifted functions and compile
-      for ARM64 on macOS.
+Status: prototype done for a core subset. EVEX and a full instruction set are not in this prototype.
 
-Exit criteria: small synthetic x86-64 test programs lift, compile to ARM64 and
-produce identical results.
+- [x] x86-64 decoder for the integer core, then a SSE and AVX VEX subset (no EVEX yet).
+- [x] Discovery from the entry point and .pdata, plus one jump-table pattern
+      (`cmp` / `jae` / `lea` / `movsxd` / `add` / `jmp`). Opaque ranges from
+      Phase 1.5 are refused, not repaired.
+- [x] IR with explicit flags, registers, memory operands, and memory-ordering annotations.
+- [x] Lifter for that subset and an IR interpreter. This Mac cannot run x86-64
+      natively, so the check is hand-computed results, the interpreter, and
+      clang-compiled ARM64, on synthetic programs only.
+- [x] Indirect-branch dispatch table (`er_dispatch`). Unrecovered indirect
+      targets stay unresolved.
+- [x] Code generation: emit C++ and compile it with the system clang for ARM64.
+      LLVM IR remains an open question.
+
+Exit criteria: met for the synthetic suite (`cargo test -p lifter` and
+`er-lift --self-test`). This is not the game.
 
 ## Phase 3 - Win32 / CRT runtime bring-up
 
-- [ ] Image loader: map sections, apply relocations, set up TLS and run TLS
-      callbacks.
-- [ ] Emulated TEB and GS-relative access lowering; per-thread state.
+Status: started. A window can open. The recompiled-program milestone and game startup are not done.
+
+- [x] Image loader: map sections, apply DIR64 and HIGHLOW relocations, copy the
+      TLS template, and record TLS callback addresses. Callback bytes are not executed.
+- [x] Emulated TEB (stack base/limit, self, TLS pointer, last-error) on each host thread.
 - [ ] Import thunk table; unimplemented-import logging.
-- [ ] Core kernel32 shims: memory (VirtualAlloc/Protect/Free with 4 KB guest
-      vs 16 KB host pages), files, paths, timing, environment.
-- [ ] Threading and synchronisation primitives.
-- [ ] MSVC CRT startup subset, heap, and SEH/C++ exception support plan.
-- [ ] Offline Steamworks stub for startup-required calls.
-- [ ] Milestone: a small synthetic Windows x64 console program (built by the
-      project) recompiled and running on Apple Silicon, then gradually more of
-      the game's startup path using the user's local install.
+- [x] Core kernel32 subset: virtual memory tracked at 4 KB guest pages, 64 KB
+      reserve granularity, and host-page rounding; backslash paths with
+      case-insensitive lookup; QueryPerformanceCounter and GetTickCount64.
+- [x] A guest thread with its own TEB, and an auto-reset event.
+- [x] CRT startup hook that records TLS callbacks and calls a host main.
+      Exception support is a RVA-range dispatcher, not .xdata unwind or C++ exceptions.
+- [x] Offline Steam stand-in: init returns true, the client is reported not
+      running, and there is no network and no ownership check.
+- [x] `er-window` loads the synthetic image, installs a TEB, and opens an
+      AppKit window. `--check` confirms the window is visible and closes it.
+- [ ] Milestone: a small synthetic Windows x64 program recompiled and running
+      on Apple Silicon, then gradually more of the game's startup path using
+      the user's local install.
 
 ## Phase 4 - DX12-to-Metal and shaders
 
@@ -113,7 +125,7 @@ produce identical results.
 
 ## Open questions
 
-- C++ emission vs LLVM IR for code generation.
+- C++ emission vs LLVM IR for code generation. The Phase 2 prototype emits C++. LLVM IR is still open.
 - Whether to reuse an existing D3D12-to-Metal layer and under what license.
 - Metal Shader Converter redistribution terms.
 - How much of the game's startup depends on components outside the main
