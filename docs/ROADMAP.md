@@ -82,7 +82,7 @@ Exit criteria: met for the synthetic suite (`cargo test -p lifter` and
 
 ## Phase 3 - Win32 / CRT runtime bring-up
 
-Status: started. A window can open. Eighteen synthetic programs recompile and run. Game startup is not done.
+Status: started. A window can open. Twenty-one synthetic programs recompile and run. Game startup is not done.
 
 - [x] Image loader: map sections, apply DIR64 and HIGHLOW relocations, copy the
       TLS template, and record TLS callback addresses. Callback bytes are not executed.
@@ -106,7 +106,9 @@ Status: started. A window can open. Eighteen synthetic programs recompile and ru
       GetEnvironmentStringsW, FreeEnvironmentStringsW, GetCurrentProcess,
       GetCurrentThread, WriteFile, GetFileAttributesExW, GetFileType,
       GetTempPathW, GetLocalTime, FileTimeToSystemTime, SystemTimeToFileTime,
-      VirtualQuery, GetTickCount, SteamAPI_Init, and
+      VirtualQuery, GetACP, GetOEMCP, IsValidCodePage, GetStdHandle,
+      GetConsoleMode, SetConsoleMode, CreateDirectoryW, RemoveDirectoryW,
+      DeleteFileW, GetTickCount, SteamAPI_Init, and
       SteamAPI_RestartAppIfNecessary.
 - [x] Core kernel32 subset: virtual memory tracked at 4 KB guest pages, 64 KB
       reserve granularity, and host-page rounding; backslash paths with
@@ -122,7 +124,10 @@ Status: started. A window can open. Eighteen synthetic programs recompile and ru
       block, the `GetCurrentProcess` / `GetCurrentThread` pseudo-handles,
       a writable file (`WriteFile`, `GetFileAttributesExW`, `GetFileType`,
       `GetTempPathW`), UTC time conversion (`GetLocalTime`,
-      `FileTimeToSystemTime`, `SystemTimeToFileTime`), and `VirtualQuery`.
+      `FileTimeToSystemTime`, `SystemTimeToFileTime`), `VirtualQuery`,
+      UTF-8 code pages (`GetACP`, `GetOEMCP`, `IsValidCodePage`), console
+      modes (`GetStdHandle`, `GetConsoleMode`, `SetConsoleMode`), and
+      directory edits (`CreateDirectoryW`, `RemoveDirectoryW`, `DeleteFileW`).
 - [x] A guest thread with its own TEB, and an auto-reset event.
 - [x] CRT startup hook that records TLS callbacks and calls a host main.
       Exception support is a RVA-range dispatcher, not .xdata unwind or C++ exceptions.
@@ -134,10 +139,10 @@ Status: started. A window can open. Eighteen synthetic programs recompile and ru
 - [x] Milestone: a small synthetic Windows x64 program recompiled and running
       on Apple Silicon.
 - [ ] Gradually more of the game's startup path, using the user's local install.
-      Game bytes stay out of the repo. Still open: code pages (`GetACP`,
-      `GetOEMCP`, `IsValidCodePage`), console handles (`GetStdHandle`,
-      `GetConsoleMode`, `SetConsoleMode`), and directory edits
-      (`CreateDirectoryW`, `RemoveDirectoryW`, `DeleteFileW`). The synthetic
+      Game bytes stay out of the repo. Still open: file transfer (`CopyFileW`,
+      `MoveFileW`, `MoveFileExW`), file end and info (`SetEndOfFile`,
+      `FlushFileBuffers`, `GetFileInformationByHandle`), and extended search
+      (`SetFilePointerEx`, `FindFirstFileExW`, `GetTempFileNameW`). The synthetic
       startup thunks above are not the game image. Do not lift the game image
       or start Phase 4. Static d3d12 imports are `D3D12SerializeRootSignature`
       plus ordinals `#101` and `#102`. dxgi imports `CreateDXGIFactory` and

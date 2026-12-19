@@ -20,9 +20,9 @@ startup info, narrow/wide conversion, a USER32 window and a short message
 loop, one read-only file, a directory walk, the current directory,
 `GetTickCount`, process and thread ids, events, a private environment block,
 process and thread pseudo-handles, a writable file, UTC time conversion,
-`VirtualQuery`, module lookup, and offline
+`VirtualQuery`, UTF-8 code pages, console modes, directory edits, module lookup, and offline
 `SteamAPI_Init` / `SteamAPI_RestartAppIfNecessary`; other imports are
-logged), and `er-window` opens an AppKit window. Eighteen small synthetic Windows
+logged), and `er-window` opens an AppKit window. Twenty-one small synthetic Windows
 x64 programs are recompiled and run on Apple Silicon.
 LLVM IR, D3D12-to-Metal, and playing the game are not done. The 6–12 month
 / 1–3 year timeline still holds.
@@ -169,15 +169,16 @@ cargo run -p runtime --bin er-window -- --check
 interpreter. `er-window --check` loads a synthetic PE32+ (relocations and a
 recorded TLS callback), installs a TEB, opens a window, and closes it.
 `er-window` without `--check` leaves the window up for two seconds.
-`cargo test -p runtime --test recomp` recompiles eighteen synthetic Windows x64
+`cargo test -p runtime --test recomp` recompiles twenty-one synthetic Windows x64
 programs to ARM64 and runs them. They check last-error, the performance
 frequency, VirtualAlloc, module lookup, the process heap, TLS, a critical
 section, VirtualProtect, startup info, the command line, narrow/wide
 conversion, a USER32 window class, `GetTickCount`, a read-only file, a
 directory listing, the current directory, process and thread ids, an event,
 an environment block, process and thread pseudo-handles, a written file, a
-time conversion, VirtualQuery, an empty message queue, and offline Steam init.
-These tools do not read a game file. D3D12 is not started.
+time conversion, VirtualQuery, a UTF-8 code page, a console mode, a directory
+edit, an empty message queue, and offline Steam init. These tools do not read
+a game file. D3D12 is not started.
 
 ## Documentation
 

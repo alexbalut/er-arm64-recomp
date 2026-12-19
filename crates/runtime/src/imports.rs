@@ -64,6 +64,20 @@ const MEM_PRIVATE: u32 = 0x20000;
 const MEM_IMAGE: u32 = 0x0100_0000;
 const PAGE_EXECUTE_READ: u32 = 0x20;
 const MBI_CB: u64 = 48;
+const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+const CONSOLE_MODE_INPUT: u32 = 7;
+const CONSOLE_MODE_OUTPUT: u32 = 3;
+const ERROR_DIR_NOT_EMPTY: u32 = 145;
+const ERROR_DIRECTORY: u32 = 267;
+/// `GetStdHandle(STD_INPUT_HANDLE)`.
+pub const STDIN_HANDLE: u64 = 0x0000_0001_0000_0070;
+/// `GetStdHandle(STD_OUTPUT_HANDLE)`.
+pub const STDOUT_HANDLE: u64 = 0x0000_0001_0000_0071;
+/// `GetStdHandle(STD_ERROR_HANDLE)`.
+pub const STDERR_HANDLE: u64 = 0x0000_0001_0000_0072;
+const STD_HANDLES: [u64; 3] = [STDIN_HANDLE, STDOUT_HANDLE, STDERR_HANDLE];
 const INVALID_HANDLE: u64 = u64::MAX;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
@@ -345,6 +359,27 @@ pub const QUERY_BYTE_RVA: u32 = 0x3000;
 /// `.data` `MEMORY_BASIC_INFORMATION`.
 pub const QUERY_MBI_RVA: u32 = 0x3100;
 
+/// IAT base of [`guest_program_cp`].
+pub const CP_IAT: u32 = 0x2048;
+/// IAT base of [`guest_program_console`].
+pub const CONSOLE_IAT: u32 = 0x2048;
+/// IAT base of [`guest_program_mkdir`].
+pub const MKDIR_IAT: u32 = 0x2048;
+
+/// KERNEL32 names imported by [`guest_program_cp`], in call order.
+pub const CP_NAMES: &[&str] = &["GetACP", "GetOEMCP", "IsValidCodePage"];
+/// KERNEL32 names imported by [`guest_program_console`], in call order.
+pub const CONSOLE_NAMES: &[&str] = &["GetStdHandle", "GetConsoleMode", "SetConsoleMode"];
+/// KERNEL32 names imported by [`guest_program_mkdir`], in call order.
+pub const MKDIR_NAMES: &[&str] = &["CreateDirectoryW", "DeleteFileW", "RemoveDirectoryW"];
+
+/// `.data` dword filled by `GetConsoleMode`.
+pub const CONSOLE_MODE_RVA: u32 = 0x3000;
+/// `.rdata` UTF-16 directory `Save` in [`guest_program_mkdir`].
+pub const MKDIR_DIR_RVA: u32 = 0x2300;
+/// `.rdata` UTF-16 file `note.txt`.
+pub const MKDIR_FILE_RVA: u32 = 0x2320;
+
 /// `.rdata` UTF-16 name `PATH` in [`guest_program_env`].
 pub const ENV_NAME_RVA: u32 = 0x2300;
 /// `.rdata` UTF-16 value `Game`.
@@ -459,6 +494,15 @@ enum HostFn {
     FileTimeToSystemTime,
     SystemTimeToFileTime,
     VirtualQuery,
+    GetACP,
+    GetOEMCP,
+    IsValidCodePage,
+    GetStdHandle,
+    GetConsoleMode,
+    SetConsoleMode,
+    CreateDirectoryW,
+    RemoveDirectoryW,
+    DeleteFileW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -527,6 +571,7 @@ pub struct ThunkTable {
     events: Vec<HostEvent>,
     env: Vec<EnvVar>,
     env_live: bool,
+    console_mode: [u32; 3],
 }
 
 impl ThunkTable {
@@ -563,6 +608,7 @@ impl ThunkTable {
             events: Vec::new(),
             env: Vec::new(),
             env_live: false,
+            console_mode: [CONSOLE_MODE_INPUT, CONSOLE_MODE_OUTPUT, CONSOLE_MODE_OUTPUT],
         })
     }
 
@@ -646,6 +692,15 @@ impl ThunkTable {
                 HostFn::FileTimeToSystemTime => Action::FileTimeToSystemTime,
                 HostFn::SystemTimeToFileTime => Action::SystemTimeToFileTime,
                 HostFn::VirtualQuery => Action::VirtualQuery,
+                HostFn::GetACP => Action::GetACP,
+                HostFn::GetOEMCP => Action::GetOEMCP,
+                HostFn::IsValidCodePage => Action::IsValidCodePage,
+                HostFn::GetStdHandle => Action::GetStdHandle,
+                HostFn::GetConsoleMode => Action::GetConsoleMode,
+                HostFn::SetConsoleMode => Action::SetConsoleMode,
+                HostFn::CreateDirectoryW => Action::CreateDirectoryW,
+                HostFn::RemoveDirectoryW => Action::RemoveDirectoryW,
+                HostFn::DeleteFileW => Action::DeleteFileW,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -757,6 +812,14 @@ impl ThunkTable {
             Action::FileTimeToSystemTime => file_time_to_system(args, mem_base, mem),
             Action::SystemTimeToFileTime => system_to_file_time(args, mem_base, mem),
             Action::VirtualQuery => self.virtual_query(args, mem_base, mem),
+            Action::GetACP | Action::GetOEMCP => CP_UTF8,
+            Action::IsValidCodePage => u64::from(args.rcx == CP_UTF8),
+            Action::GetStdHandle => std_handle(args.rcx),
+            Action::GetConsoleMode => self.console_mode(args, mem_base, mem),
+            Action::SetConsoleMode => self.set_console_mode(args.rcx, args.rdx),
+            Action::CreateDirectoryW => self.create_directory(args, mem_base, mem),
+            Action::RemoveDirectoryW => self.remove_directory(args, mem_base, mem),
+            Action::DeleteFileW => self.delete_file(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -972,6 +1035,28 @@ impl ThunkTable {
                 ),
                 HostFn::VirtualQuery => out.push_str(
                     "      g->gpr[0] = host_virtual_query(g, g->gpr[1], g->gpr[2], g->gpr[8]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetACP | HostFn::GetOEMCP => out.push_str(&format!("      g->gpr[0] = {CP_UTF8}ull;\n")),
+                HostFn::IsValidCodePage => {
+                    out.push_str(&format!("      g->gpr[0] = g->gpr[1] == {CP_UTF8}ull;\n"));
+                }
+                HostFn::GetStdHandle => out.push_str(
+                    "      g->gpr[0] = host_std_handle((uint32_t)g->gpr[1]);\n      if (g->gpr[0] == ~0ull) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetConsoleMode => out.push_str(
+                    "      g->gpr[0] = host_console_mode(g, g->gpr[1], g->gpr[2]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::SetConsoleMode => out.push_str(
+                    "      g->gpr[0] = host_set_console_mode(g->gpr[1], (uint32_t)g->gpr[2]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::CreateDirectoryW => out.push_str(
+                    "      g->gpr[0] = host_create_directory(g, g->gpr[1], g->gpr[2]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::RemoveDirectoryW => out.push_str(
+                    "      g->gpr[0] = host_remove_directory(g, g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::DeleteFileW => out.push_str(
+                    "      g->gpr[0] = host_delete_file(g, g->gpr[1]);\n      if (g->gpr[0] == 0) host_last_error = host_io_error;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -1401,6 +1486,80 @@ impl ThunkTable {
             return 0;
         }
         MBI_CB
+    }
+
+    fn console_mode(&self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let Some(index) = console_slot(args.rcx) else {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        if write_u32(mem_base, mem, args.rdx, self.console_mode[index]).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        1
+    }
+
+    fn set_console_mode(&mut self, handle: u64, mode: u64) -> u64 {
+        let Some(index) = console_slot(handle) else {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        self.console_mode[index] = mode as u32;
+        1
+    }
+
+    fn create_directory(&self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
+        if args.rdx != 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let Some(root) = self.file_root.as_deref() else {
+            teb::set_last_error(ERROR_PATH_NOT_FOUND);
+            return 0;
+        };
+        let Some(path) = read_wstr(mem_base, mem, args.rcx) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        match crate::files::create_dir_under(root, &path) {
+            Ok(_) => 1,
+            Err(err) => {
+                teb::set_last_error(dir_edit_error(&err, false));
+                0
+            }
+        }
+    }
+
+    fn remove_directory(&self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
+        self.edit_path(args.rcx, mem_base, mem, false)
+    }
+
+    fn delete_file(&self, args: GuestArgs, mem_base: u64, mem: &[u8]) -> u64 {
+        self.edit_path(args.rcx, mem_base, mem, true)
+    }
+
+    fn edit_path(&self, name: u64, mem_base: u64, mem: &[u8], file: bool) -> u64 {
+        let Some(root) = self.file_root.as_deref() else {
+            teb::set_last_error(ERROR_PATH_NOT_FOUND);
+            return 0;
+        };
+        let Some(path) = read_wstr(mem_base, mem, name) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let result = if file {
+            crate::files::delete_file_under(root, &path)
+        } else {
+            crate::files::remove_dir_under(root, &path)
+        };
+        match result {
+            Ok(()) => 1,
+            Err(err) => {
+                teb::set_last_error(dir_edit_error(&err, file));
+                0
+            }
+        }
     }
 
     fn read_file(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
@@ -1921,6 +2080,15 @@ enum Action {
     FileTimeToSystemTime,
     SystemTimeToFileTime,
     VirtualQuery,
+    GetACP,
+    GetOEMCP,
+    IsValidCodePage,
+    GetStdHandle,
+    GetConsoleMode,
+    SetConsoleMode,
+    CreateDirectoryW,
+    RemoveDirectoryW,
+    DeleteFileW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -2380,6 +2548,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_walk_support());
     out.push_str(&emit_sync_support());
     out.push_str(&emit_extra_support());
+    out.push_str(&emit_locale_support());
     out
 }
 
@@ -3017,6 +3186,100 @@ static uint64_t host_virtual_query(Guest* g, uint64_t addr, uint64_t buf, uint64
     )
 }
 
+fn emit_locale_support() -> String {
+    format!(
+        r#"#include <errno.h>
+static uint32_t host_con_mode[3] = {{ {mode_in}, {mode_out}, {mode_out} }};
+static uint64_t host_std_handle(uint32_t id) {{
+  host_io_error = 0;
+  if (id == {std_in}u) return {stdin_handle}ull;
+  if (id == {std_out}u) return {stdout_handle}ull;
+  if (id == {std_err}u) return {stderr_handle}ull;
+  host_io_error = {bad};
+  return ~0ull;
+}}
+static int host_con_slot(uint64_t handle) {{
+  if (handle == {stdin_handle}ull) return 0;
+  if (handle == {stdout_handle}ull) return 1;
+  if (handle == {stderr_handle}ull) return 2;
+  return -1;
+}}
+static uint64_t host_console_mode(Guest* g, uint64_t handle, uint64_t buf) {{
+  host_io_error = 0;
+  int slot = host_con_slot(handle);
+  if (slot < 0) {{ host_io_error = {bad_handle}; return 0; }}
+  if (!host_write_u32(g, buf, host_con_mode[slot])) {{ host_io_error = {bad}; return 0; }}
+  return 1;
+}}
+static uint64_t host_set_console_mode(uint64_t handle, uint32_t mode) {{
+  host_io_error = 0;
+  int slot = host_con_slot(handle);
+  if (slot < 0) {{ host_io_error = {bad_handle}; return 0; }}
+  host_con_mode[slot] = mode;
+  return 1;
+}}
+static int host_root_name(Guest* g, uint64_t path, char* full) {{
+  char name[260];
+  if (!host_file_root_set) {{ host_io_error = {missing_path}; return 0; }}
+  if (!host_simple_name(g, path, name, 260) || !host_join_root(full, 1024, name)) {{ host_io_error = {bad}; return 0; }}
+  return 1;
+}}
+static uint64_t host_create_directory(Guest* g, uint64_t path, uint64_t security) {{
+  host_io_error = 0;
+  if (security != 0) {{ host_io_error = {bad}; return 0; }}
+  char full[1024];
+  if (!host_root_name(g, path, full)) return 0;
+  if (mkdir(full, 0755) != 0) {{
+    host_io_error = errno == EEXIST ? {exists} : {bad};
+    return 0;
+  }}
+  return 1;
+}}
+static uint64_t host_remove_directory(Guest* g, uint64_t path) {{
+  host_io_error = 0;
+  char full[1024];
+  if (!host_root_name(g, path, full)) return 0;
+  if (rmdir(full) != 0) {{
+    if (errno == ENOENT) host_io_error = {missing_path};
+    else if (errno == ENOTEMPTY) host_io_error = {not_empty};
+    else if (errno == ENOTDIR) host_io_error = {not_dir};
+    else host_io_error = {bad};
+    return 0;
+  }}
+  return 1;
+}}
+static uint64_t host_delete_file(Guest* g, uint64_t path) {{
+  host_io_error = 0;
+  char full[1024];
+  if (!host_root_name(g, path, full)) return 0;
+  if (unlink(full) != 0) {{
+    if (errno == ENOENT) host_io_error = {not_found};
+    else if (errno == EPERM || errno == EISDIR) host_io_error = {denied};
+    else host_io_error = {bad};
+    return 0;
+  }}
+  return 1;
+}}
+"#,
+        mode_in = CONSOLE_MODE_INPUT,
+        mode_out = CONSOLE_MODE_OUTPUT,
+        std_in = STD_INPUT_HANDLE,
+        std_out = STD_OUTPUT_HANDLE,
+        std_err = STD_ERROR_HANDLE,
+        stdin_handle = STDIN_HANDLE,
+        stdout_handle = STDOUT_HANDLE,
+        stderr_handle = STDERR_HANDLE,
+        bad = ERROR_INVALID_PARAMETER,
+        bad_handle = ERROR_INVALID_HANDLE,
+        missing_path = ERROR_PATH_NOT_FOUND,
+        exists = ERROR_ALREADY_EXISTS,
+        not_empty = ERROR_DIR_NOT_EMPTY,
+        not_dir = ERROR_DIRECTORY,
+        not_found = ERROR_FILE_NOT_FOUND,
+        denied = ERROR_ACCESS_DENIED,
+    )
+}
+
 fn convert_case(to_wide: bool) -> String {
     format!(
         "      if (g->gpr[1] != 0 && g->gpr[1] != {CP_UTF8}ull) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      if (g->gpr[2] != 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      uint64_t dst = 0, capv = 0;\n      if (!host_read_u64(g, g->gpr[4] + 0x20ull, &dst) || !host_read_u64(g, g->gpr[4] + 0x28ull, &capv)) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      int n = host_convert(g, {to_wide}, g->gpr[8], (int)g->gpr[9], dst, (int)capv);\n      if (n == -2) {{ host_last_error = {ERROR_INSUFFICIENT_BUFFER}; g->gpr[0] = 0; break; }}\n      if (n < 0) {{ host_last_error = {ERROR_INVALID_PARAMETER}; g->gpr[0] = 0; break; }}\n      g->gpr[0] = (uint64_t)n;\n",
@@ -3095,6 +3358,15 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "FileTimeToSystemTime") => HostFn::FileTimeToSystemTime,
         ("kernel32" | "kernelbase", "SystemTimeToFileTime") => HostFn::SystemTimeToFileTime,
         ("kernel32" | "kernelbase", "VirtualQuery") => HostFn::VirtualQuery,
+        ("kernel32" | "kernelbase", "GetACP") => HostFn::GetACP,
+        ("kernel32" | "kernelbase", "GetOEMCP") => HostFn::GetOEMCP,
+        ("kernel32" | "kernelbase", "IsValidCodePage") => HostFn::IsValidCodePage,
+        ("kernel32" | "kernelbase", "GetStdHandle") => HostFn::GetStdHandle,
+        ("kernel32" | "kernelbase", "GetConsoleMode") => HostFn::GetConsoleMode,
+        ("kernel32" | "kernelbase", "SetConsoleMode") => HostFn::SetConsoleMode,
+        ("kernel32" | "kernelbase", "CreateDirectoryW") => HostFn::CreateDirectoryW,
+        ("kernel32" | "kernelbase", "RemoveDirectoryW") => HostFn::RemoveDirectoryW,
+        ("kernel32" | "kernelbase", "DeleteFileW") => HostFn::DeleteFileW,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -3450,6 +3722,36 @@ fn module_file_name(args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
         return nsize as u64;
     }
     (units - 1) as u64
+}
+
+fn std_handle(id: u64) -> u64 {
+    match id as u32 {
+        STD_INPUT_HANDLE => STDIN_HANDLE,
+        STD_OUTPUT_HANDLE => STDOUT_HANDLE,
+        STD_ERROR_HANDLE => STDERR_HANDLE,
+        _ => {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            INVALID_HANDLE
+        }
+    }
+}
+
+fn console_slot(handle: u64) -> Option<usize> {
+    STD_HANDLES.iter().position(|slot| *slot == handle)
+}
+
+fn dir_edit_error(err: &io::Error, deleting_file: bool) -> u32 {
+    match err.kind() {
+        io::ErrorKind::NotFound => {
+            if deleting_file { ERROR_FILE_NOT_FOUND } else { ERROR_PATH_NOT_FOUND }
+        }
+        io::ErrorKind::AlreadyExists => ERROR_ALREADY_EXISTS,
+        io::ErrorKind::PermissionDenied | io::ErrorKind::IsADirectory => ERROR_ACCESS_DENIED,
+        io::ErrorKind::NotADirectory => ERROR_DIRECTORY,
+        io::ErrorKind::DirectoryNotEmpty => ERROR_DIR_NOT_EMPTY,
+        io::ErrorKind::InvalidInput => ERROR_INVALID_PARAMETER,
+        _ => io_error(err),
+    }
 }
 
 fn io_error(err: &io::Error) -> u32 {
@@ -4913,6 +5215,95 @@ fn query_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// Synthetic program that checks the UTF-8 code page. This is not a game binary.
+pub fn guest_program_cp() -> Vec<u8> {
+    build_guest("KERNEL32.dll", CP_NAMES, &cp_code(), &[], &[])
+}
+
+fn cp_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    a.call_iat(CP_IAT);
+    a.cmp_rax_u64(CP_UTF8, &mut fail);
+    a.call_iat(CP_IAT + 8);
+    a.cmp_rax_u64(CP_UTF8, &mut fail);
+    a.mov_imm32(false, 1, CP_UTF8 as u32);
+    a.call_iat(CP_IAT + 16);
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_imm32(false, 1, 1);
+    a.call_iat(CP_IAT + 16);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that reads and changes the input console mode. This is not a game binary.
+pub fn guest_program_console() -> Vec<u8> {
+    build_guest("KERNEL32.dll", CONSOLE_NAMES, &console_code(), &[], &[])
+}
+
+fn console_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| CONSOLE_IAT + index * 8;
+    a.mov_imm32(false, 1, STD_INPUT_HANDLE);
+    a.call_iat(slot(0));
+    a.cmp_rax_u64(STDIN_HANDLE, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.lea(0x15, CONSOLE_MODE_RVA);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(CONSOLE_MODE_RVA);
+    a.bytes(&[0x83, 0xF8, CONSOLE_MODE_INPUT as u8]);
+    fail.push(a.jcc32(5));
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.mov_imm32(false, 2, 0x0F);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xD9]);
+    a.lea(0x15, CONSOLE_MODE_RVA);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(CONSOLE_MODE_RVA);
+    a.bytes(&[0x83, 0xF8, 0x0F]);
+    fail.push(a.jcc32(5));
+    a.mov_imm32(false, 1, STD_OUTPUT_HANDLE);
+    a.call_iat(slot(0));
+    a.cmp_rax_u64(STDOUT_HANDLE, &mut fail);
+    a.ret_42(fail)
+}
+
+/// Synthetic program that creates a directory, deletes a file, and removes the directory.
+/// This is not a game binary.
+pub fn guest_program_mkdir() -> Vec<u8> {
+    let dir = utf16_z("Save");
+    let file = utf16_z("note.txt");
+    build_guest(
+        "KERNEL32.dll",
+        MKDIR_NAMES,
+        &mkdir_code(),
+        &[(MKDIR_DIR_RVA, dir.as_slice()), (MKDIR_FILE_RVA, file.as_slice())],
+        &[],
+    )
+}
+
+fn mkdir_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| MKDIR_IAT + index * 8;
+    a.lea(0x0D, MKDIR_DIR_RVA);
+    a.bytes(&[0x33, 0xD2]);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(1, &mut fail);
+    a.lea(0x0D, MKDIR_FILE_RVA);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.lea(0x0D, MKDIR_DIR_RVA);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+    a.ret_42(fail)
+}
+
 fn hint_span(name: &str) -> u32 {
     let n = 2 + name.len() + 1;
     (n + (n & 1)) as u32
@@ -6326,5 +6717,121 @@ mod tests {
         assert_eq!(u32::from_le_bytes(mem[0x3120..0x3124].try_into().unwrap()), MEM_RESERVE as u32);
         assert_eq!(u32::from_le_bytes(mem[0x3124..0x3128].try_into().unwrap()), 0);
         assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn cp_thunks_report_utf8() {
+        let _reset = ResetLastError;
+        let file = guest_program_cp();
+        assert!(cp_code().len() <= 0x400, "code {}", cp_code().len());
+        assert_eq!(import_names(&file), CP_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, CP_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let mut mem = flat_guest(&file);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(CP_IAT, GuestArgs::default(), GUEST_IMAGE_BASE, &mut mem), CP_UTF8);
+        assert_eq!(table.invoke(CP_IAT + 8, GuestArgs::default(), GUEST_IMAGE_BASE, &mut mem), CP_UTF8);
+        assert_eq!(table.invoke(CP_IAT + 16, GuestArgs { rcx: CP_UTF8, ..GuestArgs::default() }, GUEST_IMAGE_BASE, &mut mem), 1);
+        assert_eq!(table.invoke(CP_IAT + 16, GuestArgs { rcx: 0, ..GuestArgs::default() }, GUEST_IMAGE_BASE, &mut mem), 0);
+        assert_eq!(table.invoke(CP_IAT + 16, GuestArgs { rcx: 1252, ..GuestArgs::default() }, GUEST_IMAGE_BASE, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn console_thunks_keep_a_mode_per_standard_handle() {
+        let _reset = ResetLastError;
+        let file = guest_program_console();
+        assert!(console_code().len() <= 0x400, "code {}", console_code().len());
+        assert_eq!(import_names(&file), CONSOLE_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, CONSOLE_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        assert_eq!(table.invoke(CONSOLE_IAT, GuestArgs { rcx: 0, ..GuestArgs::default() }, base, &mut mem), INVALID_HANDLE);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(CONSOLE_IAT, GuestArgs { rcx: u64::from(STD_INPUT_HANDLE), ..GuestArgs::default() }, base, &mut mem), STDIN_HANDLE);
+        assert_eq!(table.invoke(CONSOLE_IAT, GuestArgs { rcx: u64::from(STD_OUTPUT_HANDLE), ..GuestArgs::default() }, base, &mut mem), STDOUT_HANDLE);
+        assert_eq!(table.invoke(CONSOLE_IAT, GuestArgs { rcx: u64::from(STD_ERROR_HANDLE), ..GuestArgs::default() }, base, &mut mem), STDERR_HANDLE);
+        assert_eq!(teb::get_last_error(), 7);
+        let mode = GuestArgs { rcx: STDIN_HANDLE, rdx: base + CONSOLE_MODE_RVA as u64, ..GuestArgs::default() };
+        assert_eq!(table.invoke(CONSOLE_IAT + 8, mode, base, &mut mem), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x3000..0x3004].try_into().unwrap()), CONSOLE_MODE_INPUT);
+        assert_eq!(table.invoke(CONSOLE_IAT + 8, GuestArgs { rcx: STDOUT_HANDLE, ..mode }, base, &mut mem), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x3000..0x3004].try_into().unwrap()), CONSOLE_MODE_OUTPUT);
+        assert_eq!(table.invoke(CONSOLE_IAT + 8, GuestArgs { rdx: 0, ..mode }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.invoke(CONSOLE_IAT + 8, GuestArgs { rcx: FILE_HANDLE, ..mode }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(CONSOLE_IAT + 16, GuestArgs { rcx: STDIN_HANDLE, rdx: 0x11, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.invoke(CONSOLE_IAT + 8, mode, base, &mut mem), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x3000..0x3004].try_into().unwrap()), 0x11);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(CONSOLE_IAT + 16, GuestArgs { rcx: 1, rdx: 1, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn mkdir_thunks_create_delete_and_remove_under_the_root() {
+        let _reset = ResetLastError;
+        let file = guest_program_mkdir();
+        assert!(mkdir_code().len() <= 0x400, "code {}", mkdir_code().len());
+        assert_eq!(import_names(&file), MKDIR_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, MKDIR_IAT);
+        let root = std::env::temp_dir().join(format!("er-runtime-mkdir-thunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("note.txt"), b"x").unwrap();
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let dir = GuestArgs { rcx: base + MKDIR_DIR_RVA as u64, ..GuestArgs::default() };
+        assert_eq!(table.invoke(MKDIR_IAT, dir, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_PATH_NOT_FOUND);
+        assert_eq!(table.invoke(MKDIR_IAT, GuestArgs { rdx: 1, ..dir }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        table.set_file_root(&root);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(MKDIR_IAT, dir, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert!(root.join("Save").is_dir());
+        assert_eq!(table.invoke(MKDIR_IAT, dir, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_ALREADY_EXISTS);
+        put_wstr(&mut mem, 0x2500, r"..\..\nope");
+        assert_eq!(table.invoke(MKDIR_IAT, GuestArgs { rcx: base + 0x2500, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        put_wstr(&mut mem, 0x2500, r"Missing\Child");
+        assert_eq!(table.invoke(MKDIR_IAT, GuestArgs { rcx: base + 0x2500, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_PATH_NOT_FOUND);
+
+        let note = GuestArgs { rcx: base + MKDIR_FILE_RVA as u64, ..GuestArgs::default() };
+        assert_eq!(table.invoke(MKDIR_IAT + 8, note, base, &mut mem), 1);
+        assert!(!root.join("note.txt").exists());
+        assert_eq!(table.invoke(MKDIR_IAT + 8, note, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_FILE_NOT_FOUND);
+        assert_eq!(table.invoke(MKDIR_IAT + 8, dir, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_ACCESS_DENIED);
+        assert_eq!(table.invoke(MKDIR_IAT + 16, note, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_PATH_NOT_FOUND);
+        std::fs::write(root.join("note.txt"), b"x").unwrap();
+        assert_eq!(table.invoke(MKDIR_IAT + 16, note, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_DIRECTORY);
+        assert_eq!(table.invoke(MKDIR_IAT + 16, dir, base, &mut mem), 1);
+        assert!(!root.join("Save").exists());
+        std::fs::create_dir(root.join("Save")).unwrap();
+        std::fs::write(root.join("Save").join("a.txt"), b"z").unwrap();
+        assert_eq!(table.invoke(MKDIR_IAT + 16, dir, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_DIR_NOT_EMPTY);
+        assert!(table.log().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

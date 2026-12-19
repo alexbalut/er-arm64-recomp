@@ -59,6 +59,56 @@ pub fn write_under(root: &Path, win_path: &str, bytes: &[u8]) -> io::Result<Path
     Ok(dest)
 }
 
+/// Create one directory. The parent must already exist. A `..` that leaves the root is rejected.
+pub fn create_dir_under(root: &Path, win_path: &str) -> io::Result<PathBuf> {
+    let (parent, name) = parent_and_name(root, win_path)?;
+    match match_component(&parent, &name) {
+        Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, "exists")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let dest = parent.join(name);
+            std::fs::create_dir(&dest)?;
+            Ok(dest)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Remove an empty directory under `root`.
+pub fn remove_dir_under(root: &Path, win_path: &str) -> io::Result<()> {
+    let path = existing_strict(root, win_path)?;
+    if !std::fs::metadata(&path)?.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a directory"));
+    }
+    std::fs::remove_dir(path)
+}
+
+/// Delete one file under `root`. A directory is refused.
+pub fn delete_file_under(root: &Path, win_path: &str) -> io::Result<()> {
+    let path = existing_strict(root, win_path)?;
+    if std::fs::metadata(&path)?.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::IsADirectory, "directory"));
+    }
+    std::fs::remove_file(path)
+}
+
+fn existing_strict(root: &Path, win_path: &str) -> io::Result<PathBuf> {
+    let rel = normalize_strict(win_path)?;
+    lookup_under(root, &rel)
+}
+
+fn parent_and_name(root: &Path, win_path: &str) -> io::Result<(PathBuf, String)> {
+    let rel = normalize_strict(win_path)?;
+    let mut parts: Vec<&str> = rel.split('/').collect();
+    let Some(name) = parts.pop() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
+    };
+    let mut cur = root.to_path_buf();
+    for part in parts {
+        cur = match_component(&cur, part)?;
+    }
+    Ok((cur, name.to_string()))
+}
+
 fn normalize_strict(path: &str) -> io::Result<String> {
     let slash = path.replace('\\', "/");
     let stripped = if slash.len() >= 2 && slash.as_bytes()[1] == b':' && slash.as_bytes()[0].is_ascii_alphabetic()
@@ -216,6 +266,14 @@ mod tests {
         assert_eq!(written.file_name().unwrap(), "Save.DAT");
         assert_eq!(std::fs::read(path_under(&root, r"game\save.dat").unwrap()).unwrap(), b"slot");
         assert!(write_under(&root, r"..\..\nope", b"x").is_err());
+        let made = create_dir_under(&root, "Slot").unwrap();
+        assert!(made.is_dir());
+        assert!(create_dir_under(&root, "Slot").is_err());
+        std::fs::write(made.join("a.txt"), b"z").unwrap();
+        assert!(remove_dir_under(&root, "Slot").is_err());
+        delete_file_under(&root, r"Slot\a.txt").unwrap();
+        remove_dir_under(&root, "Slot").unwrap();
+        assert!(delete_file_under(&root, "Game").is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
