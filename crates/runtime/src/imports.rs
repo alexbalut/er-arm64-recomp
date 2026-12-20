@@ -191,6 +191,7 @@ const VERSION_BUILD: u32 = 19045;
 const VERSION_PLATFORM: u32 = 2;
 const VERSION_PRODUCT_TYPE: u8 = 1;
 const SLIST_HEADER_CB: u64 = 16;
+const SLIST_ENTRY_CB: u64 = 8;
 const SYSTEM_LPI_CB: u64 = 32;
 const SYSTEM_LPI_PROCESSOR_MASK: u64 = 1;
 const SYSTEM_INFO_CB: u64 = 48;
@@ -1000,6 +1001,10 @@ enum HostFn {
     DeleteTimerQueueTimer,
     UnregisterWait,
     GetVersionExW,
+    InterlockedPopEntrySList,
+    InterlockedPushEntrySList,
+    InterlockedFlushSList,
+    QueryDepthSList,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1369,6 +1374,10 @@ impl ThunkTable {
                 HostFn::DeleteTimerQueueTimer => Action::DeleteTimerQueueTimer,
                 HostFn::UnregisterWait => Action::UnregisterWait,
                 HostFn::GetVersionExW => Action::GetVersionExW,
+                HostFn::InterlockedPopEntrySList => Action::InterlockedPopEntrySList,
+                HostFn::InterlockedPushEntrySList => Action::InterlockedPushEntrySList,
+                HostFn::InterlockedFlushSList => Action::InterlockedFlushSList,
+                HostFn::QueryDepthSList => Action::QueryDepthSList,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1561,6 +1570,10 @@ impl ThunkTable {
             Action::DeleteTimerQueueTimer => self.delete_timer_queue_timer(args),
             Action::UnregisterWait => self.unregister_wait(args.rcx),
             Action::GetVersionExW => self.version_ex_w(args, mem_base, mem),
+            Action::InterlockedPopEntrySList => self.interlocked_pop_entry_slist(args, mem_base, mem),
+            Action::InterlockedPushEntrySList => self.interlocked_push_entry_slist(args, mem_base, mem),
+            Action::InterlockedFlushSList => self.interlocked_flush_slist(args, mem_base, mem),
+            Action::QueryDepthSList => self.query_depth_slist(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -2007,6 +2020,18 @@ impl ThunkTable {
                 HostFn::GetVersionExW => out.push_str(
                     "      g->gpr[0] = host_version_ex_w(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
                 ),
+                HostFn::InterlockedPopEntrySList => out.push_str(
+                    "      g->gpr[0] = host_slist_pop(g);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::InterlockedPushEntrySList => out.push_str(
+                    "      g->gpr[0] = host_slist_push(g);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::InterlockedFlushSList => out.push_str(
+                    "      g->gpr[0] = host_slist_flush(g);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::QueryDepthSList => out.push_str(
+                    "      g->gpr[0] = host_slist_depth(g);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
                 )),
@@ -2395,6 +2420,79 @@ impl ThunkTable {
             region[283] = 0;
         }
         1
+    }
+
+    /// Pops one entry from a synthetic x64 `SLIST_HEADER`.
+    /// The header stores depth in the low 16 bits of qword0 and `head << 4`
+    /// in qword1; each 8-byte entry stores its raw `Next` pointer. Success
+    /// preserves last error, including an empty list, and bad pointers set
+    /// `ERROR_INVALID_PARAMETER`.
+    fn interlocked_pop_entry_slist(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let Some(head_off) = guest_off(mem_base, mem.len(), args.rcx, SLIST_HEADER_CB) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let depth = u16::from_le_bytes(mem[head_off..head_off + 2].try_into().unwrap());
+        let packed = u64::from_le_bytes(mem[head_off + 8..head_off + 16].try_into().unwrap());
+        let head = packed >> 4;
+        if head == 0 {
+            return 0;
+        }
+        let Some(entry_off) = guest_off(mem_base, mem.len(), head, SLIST_ENTRY_CB) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let next = u64::from_le_bytes(mem[entry_off..entry_off + 8].try_into().unwrap());
+        let new_depth = u64::from(depth.saturating_sub(1));
+        mem[head_off..head_off + 8].copy_from_slice(&new_depth.to_le_bytes());
+        mem[head_off + 8..head_off + 16].copy_from_slice(&(next << 4).to_le_bytes());
+        head
+    }
+
+    /// Pushes an 8-byte entry onto a synthetic x64 `SLIST_HEADER` and returns
+    /// the previous raw head pointer. Writes `ListEntry->Next` and preserves
+    /// last error on success. Bad header or entry pointers set
+    /// `ERROR_INVALID_PARAMETER`.
+    fn interlocked_push_entry_slist(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let Some(head_off) = guest_off(mem_base, mem.len(), args.rcx, SLIST_HEADER_CB) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let Some(entry_off) = guest_off(mem_base, mem.len(), args.rdx, SLIST_ENTRY_CB) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let depth = u16::from_le_bytes(mem[head_off..head_off + 2].try_into().unwrap());
+        let old_head = u64::from_le_bytes(mem[head_off + 8..head_off + 16].try_into().unwrap()) >> 4;
+        mem[entry_off..entry_off + 8].copy_from_slice(&old_head.to_le_bytes());
+        let new_depth = u64::from(depth.wrapping_add(1));
+        mem[head_off..head_off + 8].copy_from_slice(&new_depth.to_le_bytes());
+        mem[head_off + 8..head_off + 16].copy_from_slice(&(args.rdx << 4).to_le_bytes());
+        old_head
+    }
+
+    /// Flushes a synthetic x64 `SLIST_HEADER`, zeroing its 16 bytes and
+    /// returning the previous raw head pointer while preserving last error.
+    fn interlocked_flush_slist(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let Some(head_off) = guest_off(mem_base, mem.len(), args.rcx, SLIST_HEADER_CB) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let packed = u64::from_le_bytes(mem[head_off + 8..head_off + 16].try_into().unwrap());
+        mem[head_off..head_off + 16].fill(0);
+        packed >> 4
+    }
+
+    /// Returns the low 16-bit depth from a synthetic x64 `SLIST_HEADER` and
+    /// preserves last error. A bad header pointer sets
+    /// `ERROR_INVALID_PARAMETER`.
+    fn query_depth_slist(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let Some(head_off) = guest_off(mem_base, mem.len(), args.rcx, SLIST_HEADER_CB) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let depth = u16::from_le_bytes(mem[head_off..head_off + 2].try_into().unwrap());
+        u64::from(depth)
     }
 
     fn virtual_alloc(&mut self, args: GuestArgs) -> u64 {
@@ -4128,6 +4226,10 @@ enum Action {
     DeleteTimerQueueTimer,
     UnregisterWait,
     GetVersionExW,
+    InterlockedPopEntrySList,
+    InterlockedPushEntrySList,
+    InterlockedFlushSList,
+    QueryDepthSList,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -4626,6 +4728,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_timer_queue_support());
     out.push_str(&emit_proc_info_support());
     out.push_str(&emit_wait_info_support());
+    out.push_str(&emit_slist_support());
     out
 }
 
@@ -6938,6 +7041,74 @@ static uint64_t host_version_ex_w(Guest* g) {{
     )
 }
 
+fn emit_slist_support() -> String {
+    format!(
+        r#"static uint64_t host_slist_pop(Guest* g) {{
+  host_io_error = 0;
+  uint64_t hoff;
+  if (!host_range(g, g->gpr[1], {slist}ull, &hoff)) {{ host_io_error = {bad}; return 0; }}
+  uint16_t depth = 0;
+  memcpy(&depth, g->mem + hoff, 2);
+  uint64_t packed = 0;
+  memcpy(&packed, g->mem + hoff + 8, 8);
+  uint64_t head = packed >> 4;
+  if (head == 0) return 0;
+  uint64_t eoff;
+  if (!host_range(g, head, {entry}ull, &eoff)) {{ host_io_error = {bad}; return 0; }}
+  uint64_t next = 0;
+  memcpy(&next, g->mem + eoff, 8);
+  uint16_t newdepth = depth > 0 ? (uint16_t)(depth - 1) : 0;
+  uint64_t dq = (uint64_t)newdepth;
+  memcpy(g->mem + hoff, &dq, 8);
+  uint64_t packed_next = next << 4;
+  memcpy(g->mem + hoff + 8, &packed_next, 8);
+  return head;
+}}
+static uint64_t host_slist_push(Guest* g) {{
+  host_io_error = 0;
+  uint64_t hoff;
+  uint64_t eoff;
+  if (!host_range(g, g->gpr[1], {slist}ull, &hoff)) {{ host_io_error = {bad}; return 0; }}
+  if (!host_range(g, g->gpr[2], {entry}ull, &eoff)) {{ host_io_error = {bad}; return 0; }}
+  uint16_t depth = 0;
+  memcpy(&depth, g->mem + hoff, 2);
+  uint64_t packed = 0;
+  memcpy(&packed, g->mem + hoff + 8, 8);
+  uint64_t old_head = packed >> 4;
+  memcpy(g->mem + eoff, &old_head, 8);
+  uint16_t newdepth = (uint16_t)(depth + 1);
+  uint64_t dq = (uint64_t)newdepth;
+  memcpy(g->mem + hoff, &dq, 8);
+  uint64_t entry = g->gpr[2];
+  uint64_t packed_entry = entry << 4;
+  memcpy(g->mem + hoff + 8, &packed_entry, 8);
+  return old_head;
+}}
+static uint64_t host_slist_flush(Guest* g) {{
+  host_io_error = 0;
+  uint64_t hoff;
+  if (!host_range(g, g->gpr[1], {slist}ull, &hoff)) {{ host_io_error = {bad}; return 0; }}
+  uint64_t packed = 0;
+  memcpy(&packed, g->mem + hoff + 8, 8);
+  uint64_t head = packed >> 4;
+  memset(g->mem + hoff, 0, {slist});
+  return head;
+}}
+static uint64_t host_slist_depth(Guest* g) {{
+  host_io_error = 0;
+  uint64_t hoff;
+  if (!host_range(g, g->gpr[1], {slist}ull, &hoff)) {{ host_io_error = {bad}; return 0; }}
+  uint16_t depth = 0;
+  memcpy(&depth, g->mem + hoff, 2);
+  return depth;
+}}
+"#,
+        slist = SLIST_HEADER_CB,
+        entry = SLIST_ENTRY_CB,
+        bad = ERROR_INVALID_PARAMETER,
+    )
+}
+
 fn encode_pointer(value: u64) -> u64 {
     value ^ POINTER_COOKIE
 }
@@ -7105,6 +7276,10 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "DeleteTimerQueueTimer") => HostFn::DeleteTimerQueueTimer,
         ("kernel32" | "kernelbase", "UnregisterWait") => HostFn::UnregisterWait,
         ("kernel32" | "kernelbase", "GetVersionExW") => HostFn::GetVersionExW,
+        ("kernel32" | "kernelbase", "InterlockedPopEntrySList") => HostFn::InterlockedPopEntrySList,
+        ("kernel32" | "kernelbase", "InterlockedPushEntrySList") => HostFn::InterlockedPushEntrySList,
+        ("kernel32" | "kernelbase", "InterlockedFlushSList") => HostFn::InterlockedFlushSList,
+        ("kernel32" | "kernelbase", "QueryDepthSList") => HostFn::QueryDepthSList,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -11159,6 +11334,106 @@ fn wait_info_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// IAT base of [`guest_program_slist`].
+pub const SLIST_IAT: u32 = 0x2050;
+/// KERNEL32 names imported by [`guest_program_slist`], in call order.
+pub const SLIST_NAMES: &[&str] = &[
+    "InterlockedPopEntrySList",
+    "InterlockedPushEntrySList",
+    "InterlockedFlushSList",
+    "QueryDepthSList",
+];
+/// `.data` x64 `SLIST_HEADER` used by the SList thunks.
+pub const SLIST_HEADER_RVA: u32 = 0x3000;
+/// `.data` first 8-byte `SLIST_ENTRY`.
+pub const SLIST_ENTRY1_RVA: u32 = 0x3040;
+/// `.data` second 8-byte `SLIST_ENTRY`.
+pub const SLIST_ENTRY2_RVA: u32 = 0x3050;
+
+/// Synthetic program that pushes two entries, queries depth, pops, flushes,
+/// then checks an empty list. The header packs depth in qword0's low 16 bits
+/// and `head << 4` in qword1; entries hold a raw 8-byte Next pointer.
+pub fn guest_program_slist() -> Vec<u8> {
+    let header = [0u8; SLIST_HEADER_CB as usize];
+    let entry = [0xFFu8; SLIST_ENTRY_CB as usize];
+    build_guest(
+        "KERNEL32.dll",
+        SLIST_NAMES,
+        &slist_code(),
+        &[],
+        &[
+            (SLIST_HEADER_RVA, header.as_slice()),
+            (SLIST_ENTRY1_RVA, entry.as_slice()),
+            (SLIST_ENTRY2_RVA, entry.as_slice()),
+        ],
+    )
+}
+
+fn slist_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| SLIST_IAT + index * 8;
+    let entry1_va = GUEST_IMAGE_BASE + SLIST_ENTRY1_RVA as u64;
+    let entry2_va = GUEST_IMAGE_BASE + SLIST_ENTRY2_RVA as u64;
+
+    // Push entry1: old head 0, depth 1, packed head, Next = 0.
+    a.lea(0x0D, SLIST_HEADER_RVA);
+    a.lea(0x15, SLIST_ENTRY1_RVA);
+    a.call_iat(slot(1));
+    a.fail_if_rax_nonzero(&mut fail);
+    a.mov_rax_rip(SLIST_HEADER_RVA);
+    a.cmp_rax_u64(1, &mut fail);
+    a.mov_rax_rip(SLIST_HEADER_RVA + 8);
+    a.cmp_rax_u64(entry1_va << 4, &mut fail);
+    a.mov_rax_rip(SLIST_ENTRY1_RVA);
+    a.fail_if_rax_nonzero(&mut fail);
+
+    // QueryDepthSList reports one entry.
+    a.lea(0x0D, SLIST_HEADER_RVA);
+    a.call_iat(slot(3));
+    a.cmp_rax_i8(1, &mut fail);
+
+    // Push entry2: old head entry1, depth 2, entry2.Next = entry1.
+    a.lea(0x0D, SLIST_HEADER_RVA);
+    a.lea(0x15, SLIST_ENTRY2_RVA);
+    a.call_iat(slot(1));
+    a.cmp_rax_u64(entry1_va, &mut fail);
+    a.mov_rax_rip(SLIST_HEADER_RVA);
+    a.cmp_rax_u64(2, &mut fail);
+    a.mov_rax_rip(SLIST_HEADER_RVA + 8);
+    a.cmp_rax_u64(entry2_va << 4, &mut fail);
+    a.mov_rax_rip(SLIST_ENTRY2_RVA);
+    a.cmp_rax_u64(entry1_va, &mut fail);
+
+    // Pop returns entry2 and leaves entry1 at the head with depth 1.
+    a.lea(0x0D, SLIST_HEADER_RVA);
+    a.call_iat(slot(0));
+    a.cmp_rax_u64(entry2_va, &mut fail);
+    a.mov_rax_rip(SLIST_HEADER_RVA);
+    a.cmp_rax_u64(1, &mut fail);
+    a.mov_rax_rip(SLIST_HEADER_RVA + 8);
+    a.cmp_rax_u64(entry1_va << 4, &mut fail);
+
+    // Flush returns entry1 and zeroes all 16 header bytes.
+    a.lea(0x0D, SLIST_HEADER_RVA);
+    a.call_iat(slot(2));
+    a.cmp_rax_u64(entry1_va, &mut fail);
+    a.mov_rax_rip(SLIST_HEADER_RVA);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.mov_rax_rip(SLIST_HEADER_RVA + 8);
+    a.fail_if_rax_nonzero(&mut fail);
+
+    // An empty list reports depth 0 and pops 0.
+    a.lea(0x0D, SLIST_HEADER_RVA);
+    a.call_iat(slot(3));
+    a.fail_if_rax_nonzero(&mut fail);
+    a.lea(0x0D, SLIST_HEADER_RVA);
+    a.call_iat(slot(0));
+    a.fail_if_rax_nonzero(&mut fail);
+
+    a.ret_42(fail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14774,6 +15049,122 @@ mod tests {
         let args = GuestArgs { rcx: base + 0x3FFC, ..GuestArgs::default() };
         assert_eq!(table.invoke(WAIT_INFO_IAT + 24, args, base, &mut mem), 0);
         assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn slist_thunks_push_pop_flush_and_query_depth() {
+        let _reset = ResetLastError;
+        let file = guest_program_slist();
+        assert!(slist_code().len() <= 0x400, "code {}", slist_code().len());
+        assert_eq!(import_names(&file), SLIST_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, SLIST_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let header = base + u64::from(SLIST_HEADER_RVA);
+        let entry1 = base + u64::from(SLIST_ENTRY1_RVA);
+        let entry2 = base + u64::from(SLIST_ENTRY2_RVA);
+        let hs = SLIST_HEADER_RVA as usize;
+        let e1s = SLIST_ENTRY1_RVA as usize;
+        let e2s = SLIST_ENTRY2_RVA as usize;
+
+        // Push entry1: old head 0, depth 1, packed head, entry1.Next = 0.
+        teb::set_last_error(7);
+        let push1 = GuestArgs { rcx: header, rdx: entry1, ..GuestArgs::default() };
+        assert_eq!(table.invoke(SLIST_IAT + 8, push1, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u64(base, &mem, header), Some(1));
+        assert_eq!(read_u64(base, &mem, header + 8), Some(entry1 << 4));
+        assert_eq!(read_u64(base, &mem, entry1), Some(0));
+
+        // QueryDepthSList reports the low 16 bits and preserves last error.
+        teb::set_last_error(7);
+        let q = GuestArgs { rcx: header, ..GuestArgs::default() };
+        assert_eq!(table.invoke(SLIST_IAT + 24, q, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+
+        // Push entry2: old head entry1, depth 2, entry2.Next = entry1.
+        teb::set_last_error(7);
+        let push2 = GuestArgs { rcx: header, rdx: entry2, ..GuestArgs::default() };
+        assert_eq!(table.invoke(SLIST_IAT + 8, push2, base, &mut mem), entry1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u64(base, &mem, header), Some(2));
+        assert_eq!(read_u64(base, &mem, header + 8), Some(entry2 << 4));
+        assert_eq!(read_u64(base, &mem, entry2), Some(entry1));
+
+        // Pop returns entry2 and leaves entry1 at the head with depth 1.
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(SLIST_IAT, q, base, &mut mem), entry2);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u64(base, &mem, header), Some(1));
+        assert_eq!(read_u64(base, &mem, header + 8), Some(entry1 << 4));
+
+        // Flush returns entry1 and zeroes all 16 header bytes.
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(SLIST_IAT + 16, q, base, &mut mem), entry1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert!(mem[hs..hs + 16].iter().all(|byte| *byte == 0));
+
+        // An empty list reports depth 0, pops 0, and flushes 0.
+        for (slot, expected) in [(24u32, 0u64), (0, 0), (16, 0)] {
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(SLIST_IAT + slot, q, base, &mut mem), expected);
+            assert_eq!(teb::get_last_error(), 7);
+        }
+        assert!(mem[hs..hs + 16].iter().all(|byte| *byte == 0));
+
+        // QueryDepthSList ignores the upper bits of qword0.
+        mem[hs..hs + 8].copy_from_slice(&0xDEAD_0000_0003u64.to_le_bytes());
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(SLIST_IAT + 24, q, base, &mut mem), 3);
+        assert_eq!(teb::get_last_error(), 7);
+        mem[hs..hs + 16].fill(0);
+        mem[e1s..e1s + 8].fill(0xFF);
+        mem[e2s..e2s + 8].fill(0xFF);
+
+        // Bad header and entry pointers set ERROR_INVALID_PARAMETER.
+        for bad_header in [0u64, base + 0x3FF8] {
+            teb::set_last_error(7);
+            let args = GuestArgs { rcx: bad_header, rdx: entry1, ..GuestArgs::default() };
+            assert_eq!(table.invoke(SLIST_IAT + 8, args, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+            let args = GuestArgs { rcx: bad_header, rdx: entry1, ..GuestArgs::default() };
+            assert_eq!(table.invoke(SLIST_IAT, args, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+            let args = GuestArgs { rcx: bad_header, rdx: entry1, ..GuestArgs::default() };
+            assert_eq!(table.invoke(SLIST_IAT + 16, args, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+            let args = GuestArgs { rcx: bad_header, ..GuestArgs::default() };
+            assert_eq!(table.invoke(SLIST_IAT + 24, args, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        }
+        for bad_entry in [0u64, base + 0x3FFC] {
+            teb::set_last_error(7);
+            let args = GuestArgs { rcx: header, rdx: bad_entry, ..GuestArgs::default() };
+            assert_eq!(table.invoke(SLIST_IAT + 8, args, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        }
+        assert!(mem[hs..hs + 16].iter().all(|byte| *byte == 0));
+        assert!(mem[e1s..e1s + 8].iter().all(|byte| *byte == 0xFF));
+
+        // A packed head outside guest memory fails pop without mutating the header.
+        mem[hs..hs + 2].copy_from_slice(&1u16.to_le_bytes());
+        let packed_bad = (base + 0x3FFC) << 4;
+        mem[hs + 8..hs + 16].copy_from_slice(&packed_bad.to_le_bytes());
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(SLIST_IAT, q, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(read_u64(base, &mem, header), Some(1));
+        assert_eq!(read_u64(base, &mem, header + 8), Some(packed_bad));
+
+        let c = table.emit_host_import();
+        assert!(c.contains("host_slist_pop(g)"));
+        assert!(c.contains("host_slist_push(g)"));
+        assert!(c.contains("host_slist_flush(g)"));
+        assert!(c.contains("host_slist_depth(g)"));
         assert!(table.log().is_empty());
     }
 }

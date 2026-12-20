@@ -17,6 +17,7 @@ use runtime::imports::{
     guest_program_timer_queue, guest_program_window, guest_program_write, CRT_IAT, CRT_NAMES, DIR_IAT,
     guest_program_proc_info, PROC_INFO_IAT, PROC_INFO_NAMES,
     guest_program_wait_info, WAIT_INFO_IAT, WAIT_INFO_NAMES,
+    guest_program_slist, SLIST_IAT, SLIST_NAMES,
     DIR_NAMES, ENV_IAT, ENV_NAMES, EVENT_IAT, EVENT_NAMES, FILE_IAT,
     FILE_NAMES, GUEST_ENTRY_RVA,
     GUEST_IAT_DOES_NOT_EXIST, GUEST_IAT_GET_LAST_ERROR, GUEST_IAT_SET_LAST_ERROR, MSG_IAT, MSG_NAMES, OS_FREQ_RVA,
@@ -540,4 +541,11 @@ fn proc_info_guest_recompiles_and_reports_fixed_system_info() {
 #[test]
 fn wait_info_guest_recompiles_and_reports_fixed_version() {
     recomp_returns_42("wait_info", guest_program_wait_info(), &slots(WAIT_INFO_IAT, WAIT_INFO_NAMES));
+}
+
+#[test]
+fn slist_guest_recompiles_and_round_trips_entries() {
+    let names = slots(SLIST_IAT, SLIST_NAMES);
+    let imports = [names[1], names[3], names[1], names[0], names[2], names[3], names[0]];
+    recomp_returns_42("slist", guest_program_slist(), &imports);
 }
