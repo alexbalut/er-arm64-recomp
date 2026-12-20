@@ -177,6 +177,7 @@ const TIMER_CAP: usize = 16;
 const TIMER_CHANGE_CAP: usize = 16;
 const TIMER_DELETE_CAP: usize = 16;
 const WAIT_CAP: usize = 8;
+const APC_CAP: usize = 16;
 /// First `CreateTimerQueue` handle. Later queues add their slot index.
 pub const TIMER_QUEUE_HANDLE_BASE: u64 = 0x0000_0001_0000_00D0;
 /// First `CreateTimerQueueTimer` handle. Later timers add their slot index.
@@ -1005,6 +1006,10 @@ enum HostFn {
     InterlockedPushEntrySList,
     InterlockedFlushSList,
     QueryDepthSList,
+    UnregisterWaitEx,
+    LocalFree,
+    GetSystemInfo,
+    QueueUserAPC,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1115,6 +1120,14 @@ struct TimerDelete {
     completion: u64,
 }
 
+/// A `QueueUserAPC` request. The callback is stored and is not called.
+#[allow(dead_code)]
+struct GuestApc {
+    thread: u64,
+    callback: u64,
+    data: u64,
+}
+
 /// One thunk per IAT slot, plus a log of imports this runtime does not implement.
 #[derive(Default)]
 pub struct ThunkTable {
@@ -1152,6 +1165,7 @@ pub struct ThunkTable {
     waits: Vec<GuestWait>,
     wait_seq: u64,
     timer_deletes: Vec<TimerDelete>,
+    apcs: Vec<GuestApc>,
 }
 
 impl ThunkTable {
@@ -1208,6 +1222,7 @@ impl ThunkTable {
             waits: Vec::new(),
             wait_seq: 0,
             timer_deletes: Vec::new(),
+            apcs: Vec::new(),
         })
     }
 
@@ -1378,6 +1393,10 @@ impl ThunkTable {
                 HostFn::InterlockedPushEntrySList => Action::InterlockedPushEntrySList,
                 HostFn::InterlockedFlushSList => Action::InterlockedFlushSList,
                 HostFn::QueryDepthSList => Action::QueryDepthSList,
+                HostFn::UnregisterWaitEx => Action::UnregisterWaitEx,
+                HostFn::LocalFree => Action::LocalFree,
+                HostFn::GetSystemInfo => Action::GetSystemInfo,
+                HostFn::QueueUserAPC => Action::QueueUserAPC,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1574,6 +1593,10 @@ impl ThunkTable {
             Action::InterlockedPushEntrySList => self.interlocked_push_entry_slist(args, mem_base, mem),
             Action::InterlockedFlushSList => self.interlocked_flush_slist(args, mem_base, mem),
             Action::QueryDepthSList => self.query_depth_slist(args, mem_base, mem),
+            Action::UnregisterWaitEx => self.unregister_wait_ex(args),
+            Action::LocalFree => self.local_free(args.rcx),
+            Action::GetSystemInfo => self.native_system_info(args, mem_base, mem),
+            Action::QueueUserAPC => self.queue_user_apc(args),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -2031,6 +2054,18 @@ impl ThunkTable {
                 ),
                 HostFn::QueryDepthSList => out.push_str(
                     "      g->gpr[0] = host_slist_depth(g);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::UnregisterWaitEx => out.push_str(
+                    "      g->gpr[0] = host_unregister_wait_ex(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::LocalFree => out.push_str(
+                    "      g->gpr[0] = host_local_free(g->gpr[1]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetSystemInfo => out.push_str(
+                    "      g->gpr[0] = host_native_system_info(g);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::QueueUserAPC => out.push_str(
+                    "      g->gpr[0] = host_queue_user_apc(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -2493,6 +2528,61 @@ impl ThunkTable {
         };
         let depth = u16::from_le_bytes(mem[head_off..head_off + 2].try_into().unwrap());
         u64::from(depth)
+    }
+
+    /// Unregisters a recorded wait and optionally signals an existing synthetic
+    /// completion event. CompletionEvent may be 0 or `INVALID_HANDLE`.
+    /// Returns 1 preserving last error; an unknown wait or bad event sets
+    /// `ERROR_INVALID_HANDLE` and leaves the wait registered.
+    fn unregister_wait_ex(&mut self, args: GuestArgs) -> u64 {
+        let Some(index) = self.waits.iter().position(|wait| wait.handle == args.rcx) else {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        if args.rdx != 0 && args.rdx != INVALID_HANDLE {
+            let Some(event) = self.event_index(args.rdx) else {
+                teb::set_last_error(ERROR_INVALID_HANDLE);
+                return 0;
+            };
+            self.events[event].event.set();
+        }
+        self.waits.swap_remove(index);
+        1
+    }
+
+    /// Frees no local memory: 0 returns 0 and preserves last error; any other
+    /// pointer is returned and sets `ERROR_INVALID_HANDLE`.
+    fn local_free(&mut self, handle: u64) -> u64 {
+        if handle == 0 {
+            return 0;
+        }
+        teb::set_last_error(ERROR_INVALID_HANDLE);
+        handle
+    }
+
+    /// Records a user APC for the current or a recorded thread. The callback is
+    /// stored and never called. Returns 1 preserving last error; a zero
+    /// callback sets `ERROR_INVALID_PARAMETER`, an unknown thread sets
+    /// `ERROR_INVALID_HANDLE`, and a full table sets `ERROR_NOT_ENOUGH_MEMORY`.
+    fn queue_user_apc(&mut self, args: GuestArgs) -> u64 {
+        if args.rcx == 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let thread_ok = args.rdx == CURRENT_THREAD
+            || (args.rdx >= THREAD_HANDLE_BASE
+                && args.rdx < THREAD_HANDLE_BASE + THREAD_CAP as u64
+                && ((args.rdx - THREAD_HANDLE_BASE) as usize) < self.threads.len());
+        if !thread_ok {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if self.apcs.len() >= APC_CAP {
+            teb::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        self.apcs.push(GuestApc { thread: args.rdx, callback: args.rcx, data: args.r8 });
+        1
     }
 
     fn virtual_alloc(&mut self, args: GuestArgs) -> u64 {
@@ -4230,6 +4320,10 @@ enum Action {
     InterlockedPushEntrySList,
     InterlockedFlushSList,
     QueryDepthSList,
+    UnregisterWaitEx,
+    LocalFree,
+    GetSystemInfo,
+    QueueUserAPC,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -4729,6 +4823,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_proc_info_support());
     out.push_str(&emit_wait_info_support());
     out.push_str(&emit_slist_support());
+    out.push_str(&emit_cleanup_support());
     out
 }
 
@@ -7109,6 +7204,70 @@ static uint64_t host_slist_depth(Guest* g) {{
     )
 }
 
+fn emit_cleanup_support() -> String {
+    format!(
+        r#"static uint64_t host_apc_thread[{acap}];
+static uint64_t host_apc_callback[{acap}];
+static uint64_t host_apc_data[{acap}];
+static int host_apc_n;
+static uint64_t host_unregister_wait_ex(Guest* g) {{
+  host_io_error = 0;
+  uint64_t handle = g->gpr[1];
+  int found = -1;
+  for (int i = 0; i < host_wait_n; i++) {{
+    if (host_wait_handles[i] == handle) {{ found = i; break; }}
+  }}
+  if (found < 0) {{ host_io_error = {bad_handle}; return 0; }}
+  uint64_t completion = g->gpr[2];
+  if (completion != 0 && completion != {invalid}ull) {{
+    int slot = host_event_slot(completion);
+    if (slot < 0) {{ host_io_error = {bad_handle}; return 0; }}
+    host_event_on[slot] = 1;
+  }}
+  int last = --host_wait_n;
+  host_wait_handles[found] = host_wait_handles[last];
+  host_wait_object[found] = host_wait_object[last];
+  host_wait_callback[found] = host_wait_callback[last];
+  host_wait_context[found] = host_wait_context[last];
+  host_wait_timeout[found] = host_wait_timeout[last];
+  host_wait_flags[found] = host_wait_flags[last];
+  return 1;
+}}
+static uint64_t host_local_free(uint64_t handle) {{
+  host_io_error = 0;
+  if (handle == 0) return 0;
+  host_io_error = {bad_handle};
+  return handle;
+}}
+static uint64_t host_queue_user_apc(Guest* g) {{
+  host_io_error = 0;
+  uint64_t callback = g->gpr[1];
+  uint64_t thread = g->gpr[2];
+  if (callback == 0) {{ host_io_error = {bad}; return 0; }}
+  if (thread != {current}ull) {{
+    if (thread < {tbase}ull || thread >= {tend}ull) {{ host_io_error = {bad_handle}; return 0; }}
+    uint64_t index = thread - {tbase}ull;
+    if (index >= (uint64_t)host_thread_n) {{ host_io_error = {bad_handle}; return 0; }}
+  }}
+  if (host_apc_n >= {acap}) {{ host_io_error = {oom}; return 0; }}
+  int i = host_apc_n++;
+  host_apc_thread[i] = thread;
+  host_apc_callback[i] = callback;
+  host_apc_data[i] = g->gpr[8];
+  return 1;
+}}
+"#,
+        acap = APC_CAP,
+        bad = ERROR_INVALID_PARAMETER,
+        bad_handle = ERROR_INVALID_HANDLE,
+        oom = ERROR_NOT_ENOUGH_MEMORY,
+        invalid = INVALID_HANDLE,
+        current = CURRENT_THREAD,
+        tbase = THREAD_HANDLE_BASE,
+        tend = THREAD_HANDLE_BASE + THREAD_CAP as u64,
+    )
+}
+
 fn encode_pointer(value: u64) -> u64 {
     value ^ POINTER_COOKIE
 }
@@ -7280,6 +7439,10 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "InterlockedPushEntrySList") => HostFn::InterlockedPushEntrySList,
         ("kernel32" | "kernelbase", "InterlockedFlushSList") => HostFn::InterlockedFlushSList,
         ("kernel32" | "kernelbase", "QueryDepthSList") => HostFn::QueryDepthSList,
+        ("kernel32" | "kernelbase", "UnregisterWaitEx") => HostFn::UnregisterWaitEx,
+        ("kernel32" | "kernelbase", "LocalFree") => HostFn::LocalFree,
+        ("kernel32" | "kernelbase", "GetSystemInfo") => HostFn::GetSystemInfo,
+        ("kernel32" | "kernelbase", "QueueUserAPC") => HostFn::QueueUserAPC,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -11434,6 +11597,83 @@ fn slist_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// IAT base of [`guest_program_cleanup`].
+pub const CLEANUP_IAT: u32 = 0x2050;
+/// KERNEL32 names imported by [`guest_program_cleanup`], in call order.
+pub const CLEANUP_NAMES: &[&str] = &[
+    "UnregisterWaitEx",
+    "LocalFree",
+    "GetSystemInfo",
+    "QueueUserAPC",
+];
+/// `.data` x64 `SYSTEM_INFO` written by `GetSystemInfo`.
+pub const CLEANUP_SYSINFO_RVA: u32 = 0x3000;
+
+/// Synthetic program that checks an unknown wait cleanup, an empty local free,
+/// one fixed `SYSTEM_INFO`, and a recorded user APC for the current thread.
+/// No callback runs.
+pub fn guest_program_cleanup() -> Vec<u8> {
+    let sysinfo = [0xFFu8; SYSTEM_INFO_CB as usize];
+    build_guest(
+        "KERNEL32.dll",
+        CLEANUP_NAMES,
+        &cleanup_code(),
+        &[],
+        &[(CLEANUP_SYSINFO_RVA, sysinfo.as_slice())],
+    )
+}
+
+fn cleanup_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| CLEANUP_IAT + index * 8;
+
+    // UnregisterWaitEx(0, 0) returns 0 for an unknown wait.
+    a.bytes(&[0x33, 0xC9, 0x33, 0xD2]);
+    a.call_iat(slot(0));
+    a.fail_if_rax_nonzero(&mut fail);
+
+    // LocalFree(0) returns 0.
+    a.bytes(&[0x33, 0xC9]);
+    a.call_iat(slot(1));
+    a.fail_if_rax_nonzero(&mut fail);
+
+    // GetSystemInfo writes the fixed 48-byte x64 SYSTEM_INFO.
+    a.lea(0x0D, CLEANUP_SYSINFO_RVA);
+    a.call_iat(slot(2));
+    a.fail_if_rax_nonzero(&mut fail);
+    a.movzx_eax_word_rip(CLEANUP_SYSINFO_RVA);
+    a.cmp_rax_i8(SYSTEM_INFO_ARCH as u8, &mut fail);
+    a.mov_eax_rip(CLEANUP_SYSINFO_RVA + 4);
+    a.cmp_rax_u64(u64::from(SYSTEM_INFO_PAGE_SIZE), &mut fail);
+    a.mov_rax_rip(CLEANUP_SYSINFO_RVA + 8);
+    a.cmp_rax_u64(SYSTEM_INFO_MIN_ADDR, &mut fail);
+    a.mov_rax_rip(CLEANUP_SYSINFO_RVA + 16);
+    a.cmp_rax_u64(SYSTEM_INFO_MAX_ADDR, &mut fail);
+    a.mov_rax_rip(CLEANUP_SYSINFO_RVA + 24);
+    a.cmp_rax_u64(SYSTEM_INFO_PROCESSOR_MASK, &mut fail);
+    a.mov_eax_rip(CLEANUP_SYSINFO_RVA + 32);
+    a.cmp_rax_i8(SYSTEM_INFO_PROCESSORS as u8, &mut fail);
+    a.mov_eax_rip(CLEANUP_SYSINFO_RVA + 36);
+    a.cmp_rax_u64(u64::from(SYSTEM_INFO_PROCESSOR_TYPE), &mut fail);
+    a.mov_eax_rip(CLEANUP_SYSINFO_RVA + 40);
+    a.cmp_rax_u64(u64::from(SYSTEM_INFO_GRANULARITY), &mut fail);
+    a.movzx_eax_word_rip(CLEANUP_SYSINFO_RVA + 44);
+    a.cmp_rax_i8(SYSTEM_INFO_LEVEL as u8, &mut fail);
+    a.movzx_eax_word_rip(CLEANUP_SYSINFO_RVA + 46);
+    a.fail_if_rax_nonzero(&mut fail);
+
+    // QueueUserAPC(0x2000, current thread, 0x55) records the APC and returns 1.
+    a.mov_rcx_u64(0x2000);
+    a.bytes(&[0x48, 0xBA]);
+    a.bytes(&CURRENT_THREAD.to_le_bytes());
+    a.mov_imm32(true, 0, 0x55);
+    a.call_iat(slot(3));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.ret_42(fail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15165,6 +15405,192 @@ mod tests {
         assert!(c.contains("host_slist_push(g)"));
         assert!(c.contains("host_slist_flush(g)"));
         assert!(c.contains("host_slist_depth(g)"));
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn cleanup_thunks_unregister_waits_free_locally_report_system_info_and_queue_apcs() {
+        let _reset = ResetLastError;
+        let file = guest_program_cleanup();
+        assert!(cleanup_code().len() <= 0x400, "code {}", cleanup_code().len());
+        assert_eq!(import_names(&file), CLEANUP_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, CLEANUP_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let wait = |handle: u64| GuestWait {
+            handle,
+            object: 0x60,
+            callback: 0x2000,
+            context: 0x77,
+            timeout: 1000,
+            flags: 0,
+        };
+
+        // UnregisterWaitEx removes a recorded wait and signals an existing
+        // completion event while preserving last error.
+        table.events.push(HostEvent { event: GuestEvent::new(false, false), name: None });
+        table.waits.push(wait(WAIT_HANDLE_BASE + 5));
+        teb::set_last_error(7);
+        let args = GuestArgs {
+            rcx: WAIT_HANDLE_BASE + 5,
+            rdx: EVENT_HANDLE_BASE,
+            ..GuestArgs::default()
+        };
+        assert_eq!(table.invoke(CLEANUP_IAT, args, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert!(table.waits.is_empty());
+        assert!(table.events[0].event.wait_timeout(std::time::Duration::ZERO));
+        assert!(!table.events[0].event.wait_timeout(std::time::Duration::ZERO));
+
+        // CompletionEvent 0 and INVALID_HANDLE are accepted without signaling.
+        for completion in [0u64, INVALID_HANDLE] {
+            table.events[0].event.reset();
+            table.waits.push(wait(WAIT_HANDLE_BASE + 6));
+            teb::set_last_error(7);
+            let args = GuestArgs {
+                rcx: WAIT_HANDLE_BASE + 6,
+                rdx: completion,
+                ..GuestArgs::default()
+            };
+            assert_eq!(table.invoke(CLEANUP_IAT, args, base, &mut mem), 1);
+            assert_eq!(teb::get_last_error(), 7);
+            assert!(table.waits.is_empty());
+            assert!(!table.events[0].event.wait_timeout(std::time::Duration::ZERO));
+        }
+
+        // Unknown waits fail with ERROR_INVALID_HANDLE.
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(CLEANUP_IAT, GuestArgs::default(), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+
+        // An invalid completion event fails and leaves the wait registered.
+        table.waits.push(wait(WAIT_HANDLE_BASE + 7));
+        for bad_event in [EVENT_HANDLE_BASE + 1, 0xDEAD] {
+            let bad = GuestArgs {
+                rcx: WAIT_HANDLE_BASE + 7,
+                rdx: bad_event,
+                ..GuestArgs::default()
+            };
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(CLEANUP_IAT, bad, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+            assert_eq!(table.waits.len(), 1);
+        }
+
+        // CompletionEvent 0 succeeds once; a duplicate fails.
+        teb::set_last_error(7);
+        let ok = GuestArgs { rcx: WAIT_HANDLE_BASE + 7, ..GuestArgs::default() };
+        assert_eq!(table.invoke(CLEANUP_IAT, ok, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert!(table.waits.is_empty());
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(CLEANUP_IAT, ok, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+
+        // LocalFree(0) returns 0 preserving last error; any other pointer is
+        // returned and sets ERROR_INVALID_HANDLE.
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(CLEANUP_IAT + 8, GuestArgs::default(), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        teb::set_last_error(7);
+        let free = GuestArgs { rcx: 0x1234, ..GuestArgs::default() };
+        assert_eq!(table.invoke(CLEANUP_IAT + 8, free, base, &mut mem), 0x1234);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+
+        // GetSystemInfo writes the fixed 48-byte x64 SYSTEM_INFO and returns 0,
+        // preserving last error.
+        let sysinfo = base + u64::from(CLEANUP_SYSINFO_RVA);
+        let start = CLEANUP_SYSINFO_RVA as usize;
+        assert!(mem[start..start + SYSTEM_INFO_CB as usize].iter().all(|byte| *byte == 0xFF));
+        teb::set_last_error(7);
+        let info = GuestArgs { rcx: sysinfo, ..GuestArgs::default() };
+        assert_eq!(table.invoke(CLEANUP_IAT + 16, info, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u16(base, &mem, sysinfo), Some(SYSTEM_INFO_ARCH));
+        assert_eq!(read_u32(base, &mem, sysinfo + 4), Some(SYSTEM_INFO_PAGE_SIZE));
+        assert_eq!(read_u64(base, &mem, sysinfo + 8), Some(SYSTEM_INFO_MIN_ADDR));
+        assert_eq!(read_u64(base, &mem, sysinfo + 16), Some(SYSTEM_INFO_MAX_ADDR));
+        assert_eq!(read_u64(base, &mem, sysinfo + 24), Some(SYSTEM_INFO_PROCESSOR_MASK));
+        assert_eq!(read_u32(base, &mem, sysinfo + 32), Some(SYSTEM_INFO_PROCESSORS));
+        assert_eq!(read_u32(base, &mem, sysinfo + 36), Some(SYSTEM_INFO_PROCESSOR_TYPE));
+        assert_eq!(read_u32(base, &mem, sysinfo + 40), Some(SYSTEM_INFO_GRANULARITY));
+        assert_eq!(read_u16(base, &mem, sysinfo + 44), Some(SYSTEM_INFO_LEVEL));
+        assert_eq!(read_u16(base, &mem, sysinfo + 46), Some(SYSTEM_INFO_REVISION));
+
+        // Bad SYSTEM_INFO pointers fail with ERROR_INVALID_PARAMETER.
+        for bad in [0u64, base + 0x3FFE] {
+            teb::set_last_error(7);
+            let args = GuestArgs { rcx: bad, ..GuestArgs::default() };
+            assert_eq!(table.invoke(CLEANUP_IAT + 16, args, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        }
+
+        // QueueUserAPC records the callback, current/recorded thread, and data
+        // and returns 1 while preserving last error.
+        teb::set_last_error(7);
+        let apc = GuestArgs {
+            rcx: 0x2000,
+            rdx: CURRENT_THREAD,
+            r8: 0x55,
+            ..GuestArgs::default()
+        };
+        assert_eq!(table.invoke(CLEANUP_IAT + 24, apc, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.apcs.len(), 1);
+        assert_eq!(table.apcs[0].thread, CURRENT_THREAD);
+        assert_eq!(table.apcs[0].callback, 0x2000);
+        assert_eq!(table.apcs[0].data, 0x55);
+
+        // A zero callback sets ERROR_INVALID_PARAMETER without recording.
+        teb::set_last_error(7);
+        let no_callback = GuestArgs { rcx: 0, ..apc };
+        assert_eq!(table.invoke(CLEANUP_IAT + 24, no_callback, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.apcs.len(), 1);
+
+        // Unknown threads fail with ERROR_INVALID_HANDLE without recording.
+        for bad_thread in [0u64, THREAD_HANDLE_BASE, CURRENT_PROCESS, THREAD_HANDLE_BASE + THREAD_CAP as u64] {
+            teb::set_last_error(7);
+            let bad = GuestArgs { rdx: bad_thread, ..apc };
+            assert_eq!(table.invoke(CLEANUP_IAT + 24, bad, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        }
+        assert_eq!(table.apcs.len(), 1);
+
+        // A recorded thread handle is accepted.
+        table.threads.push(GuestThread { start: 0x3000, param: 0, suspended: false, id: 100 });
+        let recorded = GuestArgs { rdx: THREAD_HANDLE_BASE, r8: 0x99, ..apc };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(CLEANUP_IAT + 24, recorded, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.apcs.len(), 2);
+        assert_eq!(table.apcs[1].thread, THREAD_HANDLE_BASE);
+        assert_eq!(table.apcs[1].callback, 0x2000);
+        assert_eq!(table.apcs[1].data, 0x99);
+        teb::set_last_error(7);
+        let gone = GuestArgs { rdx: THREAD_HANDLE_BASE + 1, ..apc };
+        assert_eq!(table.invoke(CLEANUP_IAT + 24, gone, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+
+        // The APC table caps at APC_CAP and reports out of memory.
+        while table.apcs.len() < APC_CAP {
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(CLEANUP_IAT + 24, apc, base, &mut mem), 1);
+            assert_eq!(teb::get_last_error(), 7);
+        }
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(CLEANUP_IAT + 24, apc, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_NOT_ENOUGH_MEMORY);
+        assert_eq!(table.apcs.len(), APC_CAP);
+
+        let c = table.emit_host_import();
+        assert!(c.contains("host_unregister_wait_ex(g)"));
+        assert!(c.contains("host_local_free(g->gpr[1])"));
+        assert!(c.contains("host_native_system_info(g)"));
+        assert!(c.contains("host_queue_user_apc(g)"));
         assert!(table.log().is_empty());
     }
 }
