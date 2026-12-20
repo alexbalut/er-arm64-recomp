@@ -174,6 +174,7 @@ const DUP_CAP: usize = 4;
 const DUP_HANDLE_BASE: u64 = 0x0000_0001_0000_00B0;
 const TIMER_QUEUE_CAP: usize = 8;
 const TIMER_CAP: usize = 16;
+const TIMER_CHANGE_CAP: usize = 16;
 /// First `CreateTimerQueue` handle. Later queues add their slot index.
 pub const TIMER_QUEUE_HANDLE_BASE: u64 = 0x0000_0001_0000_00D0;
 /// First `CreateTimerQueueTimer` handle. Later timers add their slot index.
@@ -181,6 +182,27 @@ pub const TIMER_HANDLE_BASE: u64 = 0x0000_0001_0000_00E0;
 const SLIST_HEADER_CB: u64 = 16;
 const SYSTEM_LPI_CB: u64 = 32;
 const SYSTEM_LPI_PROCESSOR_MASK: u64 = 1;
+const SYSTEM_INFO_CB: u64 = 48;
+const SYSTEM_INFO_ARCH: u16 = 9;
+const SYSTEM_INFO_PAGE_SIZE: u32 = 4096;
+const SYSTEM_INFO_MIN_ADDR: u64 = 0x10000;
+const SYSTEM_INFO_MAX_ADDR: u64 = 0x0000_7FFF_FFFE_FFFF;
+const SYSTEM_INFO_PROCESSOR_MASK: u64 = 1;
+const SYSTEM_INFO_PROCESSORS: u32 = 1;
+const SYSTEM_INFO_PROCESSOR_TYPE: u32 = 8664;
+const SYSTEM_INFO_GRANULARITY: u32 = 65536;
+const SYSTEM_INFO_LEVEL: u16 = 6;
+const SYSTEM_INFO_REVISION: u16 = 0;
+const NUMA_HIGHEST_NODE: u32 = 0;
+const PF_COMPARE_EXCHANGE_DOUBLE: u32 = 2;
+const PF_XMMI_INSTRUCTIONS_AVAILABLE: u32 = 6;
+const PF_RDTSC_INSTRUCTION_AVAILABLE: u32 = 8;
+const PF_XMMI64_INSTRUCTIONS_AVAILABLE: u32 = 10;
+const PF_NX_ENABLED: u32 = 12;
+const PF_SSE3_INSTRUCTIONS_AVAILABLE: u32 = 13;
+const PF_COMPARE_EXCHANGE128: u32 = 14;
+const PF_XSAVE_ENABLED: u32 = 17;
+const PF_FASTFAIL_AVAILABLE: u32 = 23;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const FLAG_CAP: usize = 16;
 const INVALID_HANDLE: u64 = u64::MAX;
@@ -959,6 +981,10 @@ enum HostFn {
     GetLogicalProcessorInformation,
     CreateTimerQueue,
     InitializeSListHead,
+    IsProcessorFeaturePresent,
+    ChangeTimerQueueTimer,
+    GetNativeSystemInfo,
+    GetNumaHighestNodeNumber,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1041,6 +1067,15 @@ struct VehHandler {
     callback: u64,
 }
 
+/// A `ChangeTimerQueueTimer` request. No host timer is armed.
+#[allow(dead_code)]
+struct TimerChange {
+    queue: u64,
+    timer: u64,
+    due: u32,
+    period: u32,
+}
+
 /// One thunk per IAT slot, plus a log of imports this runtime does not implement.
 #[derive(Default)]
 pub struct ThunkTable {
@@ -1074,6 +1109,7 @@ pub struct ThunkTable {
     error_mode: u32,
     timer_queues: Vec<u64>,
     timers: Vec<u64>,
+    timer_changes: Vec<TimerChange>,
 }
 
 impl ThunkTable {
@@ -1126,6 +1162,7 @@ impl ThunkTable {
             error_mode: 0,
             timer_queues: Vec::new(),
             timers: Vec::new(),
+            timer_changes: Vec::new(),
         })
     }
 
@@ -1284,6 +1321,10 @@ impl ThunkTable {
                 HostFn::GetLogicalProcessorInformation => Action::GetLogicalProcessorInformation,
                 HostFn::CreateTimerQueue => Action::CreateTimerQueue,
                 HostFn::InitializeSListHead => Action::InitializeSListHead,
+                HostFn::IsProcessorFeaturePresent => Action::IsProcessorFeaturePresent,
+                HostFn::ChangeTimerQueueTimer => Action::ChangeTimerQueueTimer,
+                HostFn::GetNativeSystemInfo => Action::GetNativeSystemInfo,
+                HostFn::GetNumaHighestNodeNumber => Action::GetNumaHighestNodeNumber,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1468,6 +1509,10 @@ impl ThunkTable {
             Action::GetLogicalProcessorInformation => self.logical_processor_information(args, mem_base, mem),
             Action::CreateTimerQueue => self.create_timer_queue(),
             Action::InitializeSListHead => self.initialize_slist_head(args, mem_base, mem),
+            Action::IsProcessorFeaturePresent => processor_feature(args.rcx as u32),
+            Action::ChangeTimerQueueTimer => self.change_timer_queue_timer(args),
+            Action::GetNativeSystemInfo => self.native_system_info(args, mem_base, mem),
+            Action::GetNumaHighestNodeNumber => self.numa_highest_node(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1890,6 +1935,18 @@ impl ThunkTable {
                 HostFn::InitializeSListHead => out.push_str(
                     "      g->gpr[0] = host_initialize_slist_head(g);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
                 ),
+                HostFn::IsProcessorFeaturePresent => out.push_str(
+                    "      g->gpr[0] = host_processor_feature((uint32_t)g->gpr[1]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::ChangeTimerQueueTimer => out.push_str(
+                    "      g->gpr[0] = host_change_timer_queue_timer(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetNativeSystemInfo => out.push_str(
+                    "      g->gpr[0] = host_native_system_info(g);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetNumaHighestNodeNumber => out.push_str(
+                    "      g->gpr[0] = host_numa_highest_node(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
                 )),
@@ -2121,6 +2178,60 @@ impl ThunkTable {
         };
         mem[off..off + SLIST_HEADER_CB as usize].fill(0);
         0
+    }
+
+    /// Records a timer change. No host timer is armed and no callback runs.
+    /// The synthetic queue and timer handle namespaces are accepted.
+    fn change_timer_queue_timer(&mut self, args: GuestArgs) -> u64 {
+        let queue_ok = args.rcx >= TIMER_QUEUE_HANDLE_BASE
+            && args.rcx < TIMER_QUEUE_HANDLE_BASE + TIMER_QUEUE_CAP as u64;
+        let timer_ok = args.rdx >= TIMER_HANDLE_BASE && args.rdx < TIMER_HANDLE_BASE + TIMER_CAP as u64;
+        if !queue_ok || !timer_ok {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if self.timer_changes.len() >= TIMER_CHANGE_CAP {
+            teb::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        self.timer_changes.push(TimerChange {
+            queue: args.rcx,
+            timer: args.rdx,
+            due: args.r8 as u32,
+            period: args.r9 as u32,
+        });
+        1
+    }
+
+    /// Writes one fixed x64 `SYSTEM_INFO` and returns 0 without changing last error.
+    /// The Mac topology is not read.
+    fn native_system_info(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let Some(off) = guest_off(mem_base, mem.len(), args.rcx, SYSTEM_INFO_CB) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let region = &mut mem[off..off + SYSTEM_INFO_CB as usize];
+        region.fill(0);
+        region[0..2].copy_from_slice(&SYSTEM_INFO_ARCH.to_le_bytes());
+        region[4..8].copy_from_slice(&SYSTEM_INFO_PAGE_SIZE.to_le_bytes());
+        region[8..16].copy_from_slice(&SYSTEM_INFO_MIN_ADDR.to_le_bytes());
+        region[16..24].copy_from_slice(&SYSTEM_INFO_MAX_ADDR.to_le_bytes());
+        region[24..32].copy_from_slice(&SYSTEM_INFO_PROCESSOR_MASK.to_le_bytes());
+        region[32..36].copy_from_slice(&SYSTEM_INFO_PROCESSORS.to_le_bytes());
+        region[36..40].copy_from_slice(&SYSTEM_INFO_PROCESSOR_TYPE.to_le_bytes());
+        region[40..44].copy_from_slice(&SYSTEM_INFO_GRANULARITY.to_le_bytes());
+        region[44..46].copy_from_slice(&SYSTEM_INFO_LEVEL.to_le_bytes());
+        region[46..48].copy_from_slice(&SYSTEM_INFO_REVISION.to_le_bytes());
+        0
+    }
+
+    /// Writes the single synthetic NUMA node number (0) and returns 1.
+    fn numa_highest_node(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if write_u32(mem_base, mem, args.rcx, NUMA_HIGHEST_NODE).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        1
     }
 
     fn virtual_alloc(&mut self, args: GuestArgs) -> u64 {
@@ -3846,6 +3957,10 @@ enum Action {
     GetLogicalProcessorInformation,
     CreateTimerQueue,
     InitializeSListHead,
+    IsProcessorFeaturePresent,
+    ChangeTimerQueueTimer,
+    GetNativeSystemInfo,
+    GetNumaHighestNodeNumber,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -3856,6 +3971,22 @@ enum Action {
     SteamAPIInit,
     SteamAPIRestartAppIfNecessary,
     Log(String),
+}
+
+/// Fixed processor feature set, matching `host_processor_feature` in the C thunk.
+fn processor_feature(feature: u32) -> u64 {
+    u64::from(matches!(
+        feature,
+        PF_COMPARE_EXCHANGE_DOUBLE
+            | PF_XMMI_INSTRUCTIONS_AVAILABLE
+            | PF_RDTSC_INSTRUCTION_AVAILABLE
+            | PF_XMMI64_INSTRUCTIONS_AVAILABLE
+            | PF_NX_ENABLED
+            | PF_SSE3_INSTRUCTIONS_AVAILABLE
+            | PF_COMPARE_EXCHANGE128
+            | PF_XSAVE_ENABLED
+            | PF_FASTFAIL_AVAILABLE
+    ))
 }
 
 fn query_performance(args: GuestArgs, mem_base: u64, mem: &mut [u8], frequency: bool) -> u64 {
@@ -4326,6 +4457,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_unwind_support());
     out.push_str(&emit_cookie_support());
     out.push_str(&emit_timer_queue_support());
+    out.push_str(&emit_proc_info_support());
     out
 }
 
@@ -6414,6 +6546,111 @@ static uint64_t host_initialize_slist_head(Guest* g) {{
     )
 }
 
+fn emit_proc_info_support() -> String {
+    format!(
+        r#"static uint64_t host_timer_change_queue[{ccap}];
+static uint64_t host_timer_change_timer[{ccap}];
+static uint32_t host_timer_change_due[{ccap}];
+static uint32_t host_timer_change_period[{ccap}];
+static int host_timer_change_n;
+static uint64_t host_processor_feature(uint32_t feature) {{
+  host_io_error = 0;
+  switch (feature) {{
+    case {pf_cx8}u:
+    case {pf_sse}u:
+    case {pf_rdtsc}u:
+    case {pf_sse2}u:
+    case {pf_nx}u:
+    case {pf_sse3}u:
+    case {pf_cx16}u:
+    case {pf_xsave}u:
+    case {pf_fastfail}u:
+      return 1;
+    default:
+      return 0;
+  }}
+}}
+static uint64_t host_change_timer_queue_timer(Guest* g) {{
+  host_io_error = 0;
+  uint64_t queue = g->gpr[1];
+  uint64_t timer = g->gpr[2];
+  if (queue < {qbase}ull || queue >= {qend}ull || timer < {tbase}ull || timer >= {tend}ull) {{
+    host_io_error = {bad_handle};
+    return 0;
+  }}
+  if (host_timer_change_n >= {ccap}) {{ host_io_error = {oom}; return 0; }}
+  int i = host_timer_change_n++;
+  host_timer_change_queue[i] = queue;
+  host_timer_change_timer[i] = timer;
+  host_timer_change_due[i] = (uint32_t)g->gpr[8];
+  host_timer_change_period[i] = (uint32_t)g->gpr[9];
+  return 1;
+}}
+static uint64_t host_native_system_info(Guest* g) {{
+  host_io_error = 0;
+  uint64_t off;
+  if (!host_range(g, g->gpr[1], {scb}ull, &off)) {{ host_io_error = {bad}; return 0; }}
+  memset(g->mem + off, 0, {scb}u);
+  uint16_t arch = {arch}u;
+  memcpy(g->mem + off, &arch, 2);
+  uint32_t page = {page}u;
+  memcpy(g->mem + off + 4, &page, 4);
+  uint64_t minimum = {min}ull;
+  memcpy(g->mem + off + 8, &minimum, 8);
+  uint64_t maximum = {max}ull;
+  memcpy(g->mem + off + 16, &maximum, 8);
+  uint64_t mask = {mask}ull;
+  memcpy(g->mem + off + 24, &mask, 8);
+  uint32_t procs = {procs}u;
+  memcpy(g->mem + off + 32, &procs, 4);
+  uint32_t ptype = {ptype}u;
+  memcpy(g->mem + off + 36, &ptype, 4);
+  uint32_t gran = {gran}u;
+  memcpy(g->mem + off + 40, &gran, 4);
+  uint16_t level = {level}u;
+  memcpy(g->mem + off + 44, &level, 2);
+  return 0;
+}}
+static uint64_t host_numa_highest_node(Guest* g) {{
+  host_io_error = 0;
+  uint64_t off;
+  if (!host_range(g, g->gpr[1], 4, &off)) {{ host_io_error = {bad}; return 0; }}
+  uint32_t node = {node}u;
+  memcpy(g->mem + off, &node, 4);
+  return 1;
+}}
+"#,
+        ccap = TIMER_CHANGE_CAP,
+        pf_cx8 = PF_COMPARE_EXCHANGE_DOUBLE,
+        pf_sse = PF_XMMI_INSTRUCTIONS_AVAILABLE,
+        pf_rdtsc = PF_RDTSC_INSTRUCTION_AVAILABLE,
+        pf_sse2 = PF_XMMI64_INSTRUCTIONS_AVAILABLE,
+        pf_nx = PF_NX_ENABLED,
+        pf_sse3 = PF_SSE3_INSTRUCTIONS_AVAILABLE,
+        pf_cx16 = PF_COMPARE_EXCHANGE128,
+        pf_xsave = PF_XSAVE_ENABLED,
+        pf_fastfail = PF_FASTFAIL_AVAILABLE,
+        qbase = TIMER_QUEUE_HANDLE_BASE,
+        qend = TIMER_QUEUE_HANDLE_BASE + TIMER_QUEUE_CAP as u64,
+        tbase = TIMER_HANDLE_BASE,
+        tend = TIMER_HANDLE_BASE + TIMER_CAP as u64,
+        bad_handle = ERROR_INVALID_HANDLE,
+        bad = ERROR_INVALID_PARAMETER,
+        oom = ERROR_NOT_ENOUGH_MEMORY,
+        scb = SYSTEM_INFO_CB,
+        arch = SYSTEM_INFO_ARCH,
+        page = SYSTEM_INFO_PAGE_SIZE,
+        min = SYSTEM_INFO_MIN_ADDR,
+        max = SYSTEM_INFO_MAX_ADDR,
+        mask = SYSTEM_INFO_PROCESSOR_MASK,
+        procs = SYSTEM_INFO_PROCESSORS,
+        ptype = SYSTEM_INFO_PROCESSOR_TYPE,
+        gran = SYSTEM_INFO_GRANULARITY,
+        level = SYSTEM_INFO_LEVEL,
+        node = NUMA_HIGHEST_NODE,
+    )
+}
+
 fn encode_pointer(value: u64) -> u64 {
     value ^ POINTER_COOKIE
 }
@@ -6573,6 +6810,10 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "GetLogicalProcessorInformation") => HostFn::GetLogicalProcessorInformation,
         ("kernel32" | "kernelbase", "CreateTimerQueue") => HostFn::CreateTimerQueue,
         ("kernel32" | "kernelbase", "InitializeSListHead") => HostFn::InitializeSListHead,
+        ("kernel32" | "kernelbase", "IsProcessorFeaturePresent") => HostFn::IsProcessorFeaturePresent,
+        ("kernel32" | "kernelbase", "ChangeTimerQueueTimer") => HostFn::ChangeTimerQueueTimer,
+        ("kernel32" | "kernelbase", "GetNativeSystemInfo") => HostFn::GetNativeSystemInfo,
+        ("kernel32" | "kernelbase", "GetNumaHighestNodeNumber") => HostFn::GetNumaHighestNodeNumber,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -10447,6 +10688,91 @@ fn timer_queue_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// IAT base of [`guest_program_proc_info`].
+pub const PROC_INFO_IAT: u32 = 0x2050;
+/// KERNEL32 names imported by [`guest_program_proc_info`], in call order.
+pub const PROC_INFO_NAMES: &[&str] = &[
+    "IsProcessorFeaturePresent",
+    "ChangeTimerQueueTimer",
+    "GetNativeSystemInfo",
+    "GetNumaHighestNodeNumber",
+];
+/// `.data` x64 `SYSTEM_INFO` written by `GetNativeSystemInfo`.
+pub const PROC_INFO_SYSINFO_RVA: u32 = 0x3000;
+/// `.data` dword written by `GetNumaHighestNodeNumber`.
+pub const PROC_INFO_NUMA_RVA: u32 = 0x3040;
+
+/// Synthetic program that checks a fixed processor feature, records a timer
+/// change, reads one fixed `SYSTEM_INFO`, and reads the single node number.
+pub fn guest_program_proc_info() -> Vec<u8> {
+    let sysinfo = [0xFFu8; SYSTEM_INFO_CB as usize];
+    let numa = [0xFFu8; 4];
+    build_guest(
+        "KERNEL32.dll",
+        PROC_INFO_NAMES,
+        &proc_info_code(),
+        &[],
+        &[
+            (PROC_INFO_SYSINFO_RVA, sysinfo.as_slice()),
+            (PROC_INFO_NUMA_RVA, numa.as_slice()),
+        ],
+    )
+}
+
+fn proc_info_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| PROC_INFO_IAT + index * 8;
+
+    // IsProcessorFeaturePresent(PF_SSE3_INSTRUCTIONS_AVAILABLE) returns 1.
+    a.mov_imm32(false, 1, PF_SSE3_INSTRUCTIONS_AVAILABLE);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(1, &mut fail);
+
+    // ChangeTimerQueueTimer(queue, timer, 100, 10) records the change and returns 1.
+    a.mov_rcx_u64(TIMER_QUEUE_HANDLE_BASE);
+    a.bytes(&[0x48, 0xBA]);
+    a.bytes(&TIMER_HANDLE_BASE.to_le_bytes());
+    a.mov_imm32(true, 0, 100);
+    a.mov_imm32(true, 1, 10);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+
+    // GetNativeSystemInfo writes the fixed 48-byte x64 SYSTEM_INFO.
+    a.lea(0x0D, PROC_INFO_SYSINFO_RVA);
+    a.call_iat(slot(2));
+    a.fail_if_rax_nonzero(&mut fail);
+    a.movzx_eax_word_rip(PROC_INFO_SYSINFO_RVA);
+    a.cmp_rax_i8(SYSTEM_INFO_ARCH as u8, &mut fail);
+    a.mov_eax_rip(PROC_INFO_SYSINFO_RVA + 4);
+    a.cmp_rax_u64(u64::from(SYSTEM_INFO_PAGE_SIZE), &mut fail);
+    a.mov_rax_rip(PROC_INFO_SYSINFO_RVA + 8);
+    a.cmp_rax_u64(SYSTEM_INFO_MIN_ADDR, &mut fail);
+    a.mov_rax_rip(PROC_INFO_SYSINFO_RVA + 16);
+    a.cmp_rax_u64(SYSTEM_INFO_MAX_ADDR, &mut fail);
+    a.mov_rax_rip(PROC_INFO_SYSINFO_RVA + 24);
+    a.cmp_rax_u64(SYSTEM_INFO_PROCESSOR_MASK, &mut fail);
+    a.mov_eax_rip(PROC_INFO_SYSINFO_RVA + 32);
+    a.cmp_rax_i8(SYSTEM_INFO_PROCESSORS as u8, &mut fail);
+    a.mov_eax_rip(PROC_INFO_SYSINFO_RVA + 36);
+    a.cmp_rax_u64(u64::from(SYSTEM_INFO_PROCESSOR_TYPE), &mut fail);
+    a.mov_eax_rip(PROC_INFO_SYSINFO_RVA + 40);
+    a.cmp_rax_u64(u64::from(SYSTEM_INFO_GRANULARITY), &mut fail);
+    a.movzx_eax_word_rip(PROC_INFO_SYSINFO_RVA + 44);
+    a.cmp_rax_i8(SYSTEM_INFO_LEVEL as u8, &mut fail);
+    a.movzx_eax_word_rip(PROC_INFO_SYSINFO_RVA + 46);
+    a.fail_if_rax_nonzero(&mut fail);
+
+    // GetNumaHighestNodeNumber writes 0 and returns 1.
+    a.lea(0x0D, PROC_INFO_NUMA_RVA);
+    a.call_iat(slot(3));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(PROC_INFO_NUMA_RVA);
+    a.fail_if_rax_nonzero(&mut fail);
+
+    a.ret_42(fail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13784,6 +14110,125 @@ mod tests {
         let args = GuestArgs { rcx: 0, ..GuestArgs::default() };
         assert_eq!(table.invoke(TIMER_QUEUE_IAT + 24, args, base, &mut mem), 0);
         assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn proc_info_thunks_report_fixed_features_system_info_and_node() {
+        let _reset = ResetLastError;
+        let file = guest_program_proc_info();
+        assert!(proc_info_code().len() <= 0x400, "code {}", proc_info_code().len());
+        assert_eq!(import_names(&file), PROC_INFO_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, PROC_INFO_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+
+        // IsProcessorFeaturePresent reports a fixed feature set without touching last error.
+        for feature in [
+            PF_COMPARE_EXCHANGE_DOUBLE,
+            PF_XMMI_INSTRUCTIONS_AVAILABLE,
+            PF_RDTSC_INSTRUCTION_AVAILABLE,
+            PF_XMMI64_INSTRUCTIONS_AVAILABLE,
+            PF_NX_ENABLED,
+            PF_SSE3_INSTRUCTIONS_AVAILABLE,
+            PF_COMPARE_EXCHANGE128,
+            PF_XSAVE_ENABLED,
+            PF_FASTFAIL_AVAILABLE,
+        ] {
+            teb::set_last_error(7);
+            let args = GuestArgs { rcx: u64::from(feature), ..GuestArgs::default() };
+            assert_eq!(table.invoke(PROC_INFO_IAT, args, base, &mut mem), 1);
+            assert_eq!(teb::get_last_error(), 7);
+        }
+        for feature in [0u32, 3, 7, 39, 40, 41] {
+            teb::set_last_error(7);
+            let args = GuestArgs { rcx: u64::from(feature), ..GuestArgs::default() };
+            assert_eq!(table.invoke(PROC_INFO_IAT, args, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), 7);
+        }
+
+        // ChangeTimerQueueTimer records the update and preserves last error.
+        teb::set_last_error(7);
+        let change = GuestArgs {
+            rcx: TIMER_QUEUE_HANDLE_BASE + 1,
+            rdx: TIMER_HANDLE_BASE + 2,
+            r8: 123,
+            r9: 45,
+            ..GuestArgs::default()
+        };
+        assert_eq!(table.invoke(PROC_INFO_IAT + 8, change, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.timer_changes.len(), 1);
+        assert_eq!(table.timer_changes[0].queue, TIMER_QUEUE_HANDLE_BASE + 1);
+        assert_eq!(table.timer_changes[0].timer, TIMER_HANDLE_BASE + 2);
+        assert_eq!(table.timer_changes[0].due, 123);
+        assert_eq!(table.timer_changes[0].period, 45);
+        for bad in [
+            GuestArgs { rcx: 0, rdx: TIMER_HANDLE_BASE, ..GuestArgs::default() },
+            GuestArgs { rcx: TIMER_QUEUE_HANDLE_BASE, rdx: 0, ..GuestArgs::default() },
+            GuestArgs {
+                rcx: TIMER_QUEUE_HANDLE_BASE + TIMER_QUEUE_CAP as u64,
+                rdx: TIMER_HANDLE_BASE,
+                ..GuestArgs::default()
+            },
+            GuestArgs {
+                rcx: TIMER_QUEUE_HANDLE_BASE,
+                rdx: TIMER_HANDLE_BASE + TIMER_CAP as u64,
+                ..GuestArgs::default()
+            },
+        ] {
+            assert_eq!(table.invoke(PROC_INFO_IAT + 8, bad, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        }
+        while table.timer_changes.len() < TIMER_CHANGE_CAP {
+            assert_eq!(table.invoke(PROC_INFO_IAT + 8, change, base, &mut mem), 1);
+        }
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(PROC_INFO_IAT + 8, change, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_NOT_ENOUGH_MEMORY);
+
+        // GetNativeSystemInfo writes the fixed 48-byte record and preserves last error.
+        mem[0x3000..0x3030].fill(0xFF);
+        let info = base + u64::from(PROC_INFO_SYSINFO_RVA);
+        teb::set_last_error(7);
+        let args = GuestArgs { rcx: info, ..GuestArgs::default() };
+        assert_eq!(table.invoke(PROC_INFO_IAT + 16, args, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u16(base, &mem, info), Some(SYSTEM_INFO_ARCH));
+        assert_eq!(read_u16(base, &mem, info + 2), Some(0));
+        assert_eq!(read_u32(base, &mem, info + 4), Some(SYSTEM_INFO_PAGE_SIZE));
+        assert_eq!(read_u64(base, &mem, info + 8), Some(SYSTEM_INFO_MIN_ADDR));
+        assert_eq!(read_u64(base, &mem, info + 16), Some(SYSTEM_INFO_MAX_ADDR));
+        assert_eq!(read_u64(base, &mem, info + 24), Some(SYSTEM_INFO_PROCESSOR_MASK));
+        assert_eq!(read_u32(base, &mem, info + 32), Some(SYSTEM_INFO_PROCESSORS));
+        assert_eq!(read_u32(base, &mem, info + 36), Some(SYSTEM_INFO_PROCESSOR_TYPE));
+        assert_eq!(read_u32(base, &mem, info + 40), Some(SYSTEM_INFO_GRANULARITY));
+        assert_eq!(read_u16(base, &mem, info + 44), Some(SYSTEM_INFO_LEVEL));
+        assert_eq!(read_u16(base, &mem, info + 46), Some(SYSTEM_INFO_REVISION));
+        for bad in [0, base + 0x3FE0] {
+            teb::set_last_error(7);
+            let args = GuestArgs { rcx: bad, ..GuestArgs::default() };
+            assert_eq!(table.invoke(PROC_INFO_IAT + 16, args, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        }
+
+        // GetNumaHighestNodeNumber writes 0 and preserves last error on success.
+        let node = base + u64::from(PROC_INFO_NUMA_RVA);
+        assert_eq!(read_u32(base, &mem, node), Some(0xFFFF_FFFF));
+        teb::set_last_error(7);
+        let args = GuestArgs { rcx: node, ..GuestArgs::default() };
+        assert_eq!(table.invoke(PROC_INFO_IAT + 24, args, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u32(base, &mem, node), Some(NUMA_HIGHEST_NODE));
+        for bad in [0, base + 0x3FFD] {
+            teb::set_last_error(7);
+            let args = GuestArgs { rcx: bad, ..GuestArgs::default() };
+            assert_eq!(table.invoke(PROC_INFO_IAT + 24, args, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        }
         assert!(table.log().is_empty());
     }
 }

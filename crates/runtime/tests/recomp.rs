@@ -15,6 +15,7 @@ use runtime::imports::{
     guest_program_path, guest_program_proc, guest_program_pseudo,
     guest_program_query, guest_program_startup, guest_program_steam, guest_program_tick, guest_program_time,
     guest_program_timer_queue, guest_program_window, guest_program_write, CRT_IAT, CRT_NAMES, DIR_IAT,
+    guest_program_proc_info, PROC_INFO_IAT, PROC_INFO_NAMES,
     DIR_NAMES, ENV_IAT, ENV_NAMES, EVENT_IAT, EVENT_NAMES, FILE_IAT,
     FILE_NAMES, GUEST_ENTRY_RVA,
     GUEST_IAT_DOES_NOT_EXIST, GUEST_IAT_GET_LAST_ERROR, GUEST_IAT_SET_LAST_ERROR, MSG_IAT, MSG_NAMES, OS_FREQ_RVA,
@@ -528,4 +529,9 @@ fn timer_queue_guest_recompiles_and_records_timers() {
     let names = slots(TIMER_QUEUE_IAT, TIMER_QUEUE_NAMES);
     let imports = [names[0], names[1], names[1], names[2], names[3]];
     recomp_returns_42("timer_queue", guest_program_timer_queue(), &imports);
+}
+
+#[test]
+fn proc_info_guest_recompiles_and_reports_fixed_system_info() {
+    recomp_returns_42("proc_info", guest_program_proc_info(), &slots(PROC_INFO_IAT, PROC_INFO_NAMES));
 }
