@@ -178,6 +178,15 @@ const TIMER_CHANGE_CAP: usize = 16;
 const TIMER_DELETE_CAP: usize = 16;
 const WAIT_CAP: usize = 8;
 const APC_CAP: usize = 16;
+const GLOBAL_CAP: usize = 32;
+const GLOBAL_ALIGN: u64 = 16;
+const GMEM_MOVEABLE: u32 = 0x0002;
+const GMEM_ZEROINIT: u32 = 0x0040;
+const GMEM_FLAGS: u32 = GMEM_MOVEABLE | GMEM_ZEROINIT;
+/// First `GlobalAlloc(GMEM_MOVEABLE, ...)` handle. Later blocks add their index.
+pub const GLOBAL_HANDLE_BASE: u64 = 0x0000_0001_0000_0100;
+/// First synthetic global allocation pointer.
+pub const GLOBAL_PTR_BASE: u64 = 0x0000_0004_0000_0000;
 /// First `CreateTimerQueue` handle. Later queues add their slot index.
 pub const TIMER_QUEUE_HANDLE_BASE: u64 = 0x0000_0001_0000_00D0;
 /// First `CreateTimerQueueTimer` handle. Later timers add their slot index.
@@ -191,6 +200,30 @@ const VERSION_MINOR: u32 = 0;
 const VERSION_BUILD: u32 = 19045;
 const VERSION_PLATFORM: u32 = 2;
 const VERSION_PRODUCT_TYPE: u8 = 1;
+const ERROR_OLD_WIN_VERSION: u32 = 1150;
+const VER_MINORVERSION: u32 = 0x0001;
+const VER_MAJORVERSION: u32 = 0x0002;
+const VER_BUILDNUMBER: u32 = 0x0004;
+const VER_PLATFORMID: u32 = 0x0008;
+const VER_SERVICEPACKMINOR: u32 = 0x0010;
+const VER_SERVICEPACKMAJOR: u32 = 0x0020;
+const VER_SUITENAME: u32 = 0x0040;
+const VER_PRODUCT_TYPE: u32 = 0x0080;
+const VER_TYPES: u32 = VER_MINORVERSION
+    | VER_MAJORVERSION
+    | VER_BUILDNUMBER
+    | VER_PLATFORMID
+    | VER_SERVICEPACKMINOR
+    | VER_SERVICEPACKMAJOR
+    | VER_SUITENAME
+    | VER_PRODUCT_TYPE;
+const VER_EQUAL: u64 = 1;
+const VER_GREATER: u64 = 2;
+const VER_GREATER_EQUAL: u64 = 3;
+const VER_LESS: u64 = 4;
+const VER_LESS_EQUAL: u64 = 5;
+const VER_AND: u64 = 6;
+const VER_OR: u64 = 7;
 const SLIST_HEADER_CB: u64 = 16;
 const SLIST_ENTRY_CB: u64 = 8;
 const SYSTEM_LPI_CB: u64 = 32;
@@ -1010,6 +1043,10 @@ enum HostFn {
     LocalFree,
     GetSystemInfo,
     QueueUserAPC,
+    VerSetConditionMask,
+    VerifyVersionInfoW,
+    GlobalAlloc,
+    GlobalLock,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1128,6 +1165,14 @@ struct GuestApc {
     data: u64,
 }
 
+/// A `GlobalAlloc` block. No guest memory is backed; only tokens are tracked.
+#[allow(dead_code)]
+struct GlobalBlock {
+    handle: u64,
+    ptr: u64,
+    size: u64,
+}
+
 /// One thunk per IAT slot, plus a log of imports this runtime does not implement.
 #[derive(Default)]
 pub struct ThunkTable {
@@ -1166,6 +1211,8 @@ pub struct ThunkTable {
     wait_seq: u64,
     timer_deletes: Vec<TimerDelete>,
     apcs: Vec<GuestApc>,
+    globals: Vec<GlobalBlock>,
+    global_ptr_next: u64,
 }
 
 impl ThunkTable {
@@ -1223,6 +1270,8 @@ impl ThunkTable {
             wait_seq: 0,
             timer_deletes: Vec::new(),
             apcs: Vec::new(),
+            globals: Vec::new(),
+            global_ptr_next: GLOBAL_PTR_BASE,
         })
     }
 
@@ -1397,6 +1446,10 @@ impl ThunkTable {
                 HostFn::LocalFree => Action::LocalFree,
                 HostFn::GetSystemInfo => Action::GetSystemInfo,
                 HostFn::QueueUserAPC => Action::QueueUserAPC,
+                HostFn::VerSetConditionMask => Action::VerSetConditionMask,
+                HostFn::VerifyVersionInfoW => Action::VerifyVersionInfoW,
+                HostFn::GlobalAlloc => Action::GlobalAlloc,
+                HostFn::GlobalLock => Action::GlobalLock,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1597,6 +1650,10 @@ impl ThunkTable {
             Action::LocalFree => self.local_free(args.rcx),
             Action::GetSystemInfo => self.native_system_info(args, mem_base, mem),
             Action::QueueUserAPC => self.queue_user_apc(args),
+            Action::VerSetConditionMask => self.ver_set_condition_mask(args),
+            Action::VerifyVersionInfoW => self.verify_version_info_w(args, mem_base, mem),
+            Action::GlobalAlloc => self.global_alloc(args),
+            Action::GlobalLock => self.global_lock(args.rcx),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -2066,6 +2123,18 @@ impl ThunkTable {
                 ),
                 HostFn::QueueUserAPC => out.push_str(
                     "      g->gpr[0] = host_queue_user_apc(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::VerSetConditionMask => out.push_str(
+                    "      g->gpr[0] = host_ver_set_condition_mask(g->gpr[1], g->gpr[2], g->gpr[8]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::VerifyVersionInfoW => out.push_str(
+                    "      g->gpr[0] = host_verify_version_info_w(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GlobalAlloc => out.push_str(
+                    "      g->gpr[0] = host_global_alloc(g->gpr[1], g->gpr[2]);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GlobalLock => out.push_str(
+                    "      g->gpr[0] = host_global_lock(g->gpr[1]);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -2583,6 +2652,152 @@ impl ThunkTable {
         }
         self.apcs.push(GuestApc { thread: args.rdx, callback: args.rcx, data: args.r8 });
         1
+    }
+
+    /// Sets the 3-bit comparison condition in each selected type lane of a
+    /// synthetic 64-bit condition mask and returns it without changing last
+    /// error. Only the low 8 type bits and low 3 condition bits are used.
+    fn ver_set_condition_mask(&mut self, args: GuestArgs) -> u64 {
+        let type_mask = args.rdx as u32;
+        let condition = u64::from(args.r8 as u8 & 7);
+        let mut mask = args.rcx;
+        for index in 0..8u32 {
+            if type_mask & (1u32 << index) != 0 {
+                let shift = 3 * index;
+                mask = (mask & !(7u64 << shift)) | (condition << shift);
+            }
+        }
+        mask
+    }
+
+    /// Compares a guest `OSVERSIONINFOEXW` with the fixed Windows version
+    /// record using a type mask and 3-bit condition lanes. Returns 1 preserving
+    /// last error on a match. A mismatch returns 0 with
+    /// `ERROR_OLD_WIN_VERSION`; bad pointers, sizes, masks, or conditions set
+    /// `ERROR_INVALID_PARAMETER`.
+    fn verify_version_info_w(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let Some(off) = guest_off(mem_base, mem.len(), args.rcx, VERSION_EX_W_CB) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let size = u32::from_le_bytes(mem[off..off + 4].try_into().unwrap());
+        if u64::from(size) != VERSION_EX_W_CB {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let type_mask = args.rdx as u32;
+        if type_mask & !VER_TYPES != 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let condition_mask = args.r8;
+        let requested = [
+            u32::from_le_bytes(mem[off + 8..off + 12].try_into().unwrap()),
+            u32::from_le_bytes(mem[off + 4..off + 8].try_into().unwrap()),
+            u32::from_le_bytes(mem[off + 12..off + 16].try_into().unwrap()),
+            u32::from_le_bytes(mem[off + 16..off + 20].try_into().unwrap()),
+            u32::from(u16::from_le_bytes(mem[off + 278..off + 280].try_into().unwrap())),
+            u32::from(u16::from_le_bytes(mem[off + 276..off + 278].try_into().unwrap())),
+            u32::from(u16::from_le_bytes(mem[off + 280..off + 282].try_into().unwrap())),
+            u32::from(mem[off + 282]),
+        ];
+        let actual = [
+            VERSION_MINOR,
+            VERSION_MAJOR,
+            VERSION_BUILD,
+            VERSION_PLATFORM,
+            0,
+            0,
+            0,
+            u32::from(VERSION_PRODUCT_TYPE),
+        ];
+        for index in 0..8usize {
+            if type_mask & (1u32 << index) == 0 {
+                continue;
+            }
+            let condition = (condition_mask >> (3 * index)) & 7;
+            let valid = if index == 6 {
+                condition == VER_AND || condition == VER_OR
+            } else if index == 7 {
+                condition == VER_EQUAL
+            } else {
+                (VER_EQUAL..=VER_LESS_EQUAL).contains(&condition)
+            };
+            if !valid {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            let matched = if index == 6 {
+                if condition == VER_AND {
+                    (actual[index] & requested[index]) == requested[index]
+                } else {
+                    (actual[index] & requested[index]) != 0
+                }
+            } else if index == 7 {
+                actual[index] == requested[index]
+            } else {
+                let lhs = u64::from(actual[index]);
+                let rhs = u64::from(requested[index]);
+                match condition {
+                    VER_EQUAL => lhs == rhs,
+                    VER_GREATER => lhs > rhs,
+                    VER_GREATER_EQUAL => lhs >= rhs,
+                    VER_LESS => lhs < rhs,
+                    VER_LESS_EQUAL => lhs <= rhs,
+                    _ => unreachable!(),
+                }
+            };
+            if !matched {
+                teb::set_last_error(ERROR_OLD_WIN_VERSION);
+                return 0;
+            }
+        }
+        1
+    }
+
+    /// Records one synthetic global block and returns its handle without
+    /// changing last error. Fixed blocks use the pointer as the handle;
+    /// moveable blocks get a separate handle. Bad flags or zero size set
+    /// `ERROR_INVALID_PARAMETER`; a full table or overflow sets
+    /// `ERROR_NOT_ENOUGH_MEMORY`.
+    fn global_alloc(&mut self, args: GuestArgs) -> u64 {
+        let flags = args.rcx as u32;
+        let size = args.rdx;
+        if flags & !GMEM_FLAGS != 0 || size == 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if self.globals.len() >= GLOBAL_CAP {
+            teb::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        let Some(bytes) = size.checked_add(GLOBAL_ALIGN - 1).map(|n| n & !(GLOBAL_ALIGN - 1)) else {
+            teb::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        };
+        let ptr = self.global_ptr_next;
+        let Some(next) = ptr.checked_add(bytes) else {
+            teb::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        };
+        let handle = if flags & GMEM_MOVEABLE != 0 {
+            GLOBAL_HANDLE_BASE + self.globals.len() as u64
+        } else {
+            ptr
+        };
+        self.global_ptr_next = next;
+        self.globals.push(GlobalBlock { handle, ptr, size: bytes });
+        handle
+    }
+
+    /// Returns the synthetic pointer for a recorded global handle while
+    /// preserving last error. An unknown handle sets `ERROR_INVALID_HANDLE`.
+    fn global_lock(&mut self, handle: u64) -> u64 {
+        let Some(block) = self.globals.iter().find(|block| block.handle == handle) else {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        block.ptr
     }
 
     fn virtual_alloc(&mut self, args: GuestArgs) -> u64 {
@@ -4324,6 +4539,10 @@ enum Action {
     LocalFree,
     GetSystemInfo,
     QueueUserAPC,
+    VerSetConditionMask,
+    VerifyVersionInfoW,
+    GlobalAlloc,
+    GlobalLock,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -4824,6 +5043,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_wait_info_support());
     out.push_str(&emit_slist_support());
     out.push_str(&emit_cleanup_support());
+    out.push_str(&emit_ver_global_support());
     out
 }
 
@@ -7268,6 +7488,135 @@ static uint64_t host_queue_user_apc(Guest* g) {{
     )
 }
 
+fn emit_ver_global_support() -> String {
+    format!(
+        r#"static int host_ver_compare(uint64_t actual, uint64_t wanted, uint64_t cond) {{
+  switch (cond) {{
+    case {equal}: return actual == wanted;
+    case {greater}: return actual > wanted;
+    case {greater_equal}: return actual >= wanted;
+    case {less}: return actual < wanted;
+    case {less_equal}: return actual <= wanted;
+    default: return 0;
+  }}
+}}
+static uint64_t host_ver_set_condition_mask(uint64_t mask, uint64_t type_mask, uint64_t condition) {{
+  host_io_error = 0;
+  uint32_t types = (uint32_t)type_mask;
+  uint64_t cond = condition & 7ull;
+  for (uint32_t i = 0; i < 8; i++) {{
+    if ((types & (1u << i)) != 0) {{
+      unsigned shift = 3u * i;
+      mask = (mask & ~(7ull << shift)) | (cond << shift);
+    }}
+  }}
+  return mask;
+}}
+static uint64_t host_verify_version_info_w(Guest* g) {{
+  host_io_error = 0;
+  uint64_t off;
+  if (!host_range(g, g->gpr[1], {excb}ull, &off)) {{ host_io_error = {bad}; return 0; }}
+  uint32_t size = 0;
+  memcpy(&size, g->mem + off, 4);
+  if ((uint64_t)size != {excb}ull) {{ host_io_error = {bad}; return 0; }}
+  uint32_t type_mask = (uint32_t)g->gpr[2];
+  if ((type_mask & ~0xFFu) != 0) {{ host_io_error = {bad}; return 0; }}
+  uint64_t condition_mask = g->gpr[8];
+  for (uint32_t i = 0; i < 8; i++) {{
+    if ((type_mask & (1u << i)) == 0) continue;
+    uint64_t cond = (condition_mask >> (3u * i)) & 7ull;
+    uint64_t wanted = 0;
+    uint64_t actual = 0;
+    if (i == 0) {{
+      uint32_t v = 0; memcpy(&v, g->mem + off + 8, 4); wanted = v; actual = {minor};
+    }} else if (i == 1) {{
+      uint32_t v = 0; memcpy(&v, g->mem + off + 4, 4); wanted = v; actual = {major};
+    }} else if (i == 2) {{
+      uint32_t v = 0; memcpy(&v, g->mem + off + 12, 4); wanted = v; actual = {build};
+    }} else if (i == 3) {{
+      uint32_t v = 0; memcpy(&v, g->mem + off + 16, 4); wanted = v; actual = {platform};
+    }} else if (i == 4) {{
+      uint16_t v = 0; memcpy(&v, g->mem + off + 278, 2); wanted = v; actual = 0;
+    }} else if (i == 5) {{
+      uint16_t v = 0; memcpy(&v, g->mem + off + 276, 2); wanted = v; actual = 0;
+    }} else if (i == 6) {{
+      uint16_t v = 0; memcpy(&v, g->mem + off + 280, 2); wanted = v; actual = 0;
+    }} else {{
+      wanted = g->mem[off + 282]; actual = {product};
+    }}
+    int matched = 0;
+    if (i == 6) {{
+      if (cond != {and_c} && cond != {or_c}) {{ host_io_error = {bad}; return 0; }}
+      matched = cond == {and_c} ? ((actual & wanted) == wanted) : ((actual & wanted) != 0);
+    }} else if (i == 7) {{
+      if (cond != {equal}) {{ host_io_error = {bad}; return 0; }}
+      matched = actual == wanted;
+    }} else {{
+      if (cond < {equal} || cond > {le}) {{ host_io_error = {bad}; return 0; }}
+      matched = host_ver_compare(actual, wanted, cond);
+    }}
+    if (!matched) {{ host_io_error = {old}; return 0; }}
+  }}
+  return 1;
+}}
+static uint64_t host_global_handles[{gcap}];
+static uint64_t host_global_ptrs[{gcap}];
+static int host_global_n;
+static uint64_t host_global_next = {gbase}ull;
+static uint64_t host_global_alloc(uint64_t raw_flags, uint64_t size) {{
+  host_io_error = 0;
+  uint32_t flags = (uint32_t)raw_flags;
+  if ((flags & ~{gflags}u) != 0 || size == 0) {{ host_io_error = {bad}; return 0; }}
+  if (host_global_n >= {gcap}) {{ host_io_error = {oom}; return 0; }}
+  if (size > {max_size}ull) {{ host_io_error = {oom}; return 0; }}
+  uint64_t bytes = (size + {am1}ull) & ~{am1}ull;
+  uint64_t ptr = host_global_next;
+  if (ptr + bytes < ptr) {{ host_io_error = {oom}; return 0; }}
+  int i = host_global_n++;
+  uint64_t handle = ptr;
+  if ((flags & {moveable}ull) != 0) handle = {hbase}ull + (uint64_t)i;
+  host_global_handles[i] = handle;
+  host_global_ptrs[i] = ptr;
+  host_global_next = ptr + bytes;
+  return handle;
+}}
+static uint64_t host_global_lock(uint64_t handle) {{
+  host_io_error = 0;
+  for (int i = 0; i < host_global_n; i++) {{
+    if (host_global_handles[i] == handle) return host_global_ptrs[i];
+  }}
+  host_io_error = {bad_handle};
+  return 0;
+}}
+"#,
+        equal = VER_EQUAL,
+        greater = VER_GREATER,
+        greater_equal = VER_GREATER_EQUAL,
+        less = VER_LESS,
+        less_equal = VER_LESS_EQUAL,
+        and_c = VER_AND,
+        or_c = VER_OR,
+        le = VER_LESS_EQUAL,
+        old = ERROR_OLD_WIN_VERSION,
+        bad = ERROR_INVALID_PARAMETER,
+        excb = VERSION_EX_W_CB,
+        minor = VERSION_MINOR,
+        major = VERSION_MAJOR,
+        build = VERSION_BUILD,
+        platform = VERSION_PLATFORM,
+        product = VERSION_PRODUCT_TYPE,
+        gcap = GLOBAL_CAP,
+        gflags = GMEM_FLAGS,
+        oom = ERROR_NOT_ENOUGH_MEMORY,
+        max_size = u64::MAX - (GLOBAL_ALIGN - 1),
+        am1 = GLOBAL_ALIGN - 1,
+        moveable = GMEM_MOVEABLE,
+        hbase = GLOBAL_HANDLE_BASE,
+        gbase = GLOBAL_PTR_BASE,
+        bad_handle = ERROR_INVALID_HANDLE,
+    )
+}
+
 fn encode_pointer(value: u64) -> u64 {
     value ^ POINTER_COOKIE
 }
@@ -7443,6 +7792,10 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "LocalFree") => HostFn::LocalFree,
         ("kernel32" | "kernelbase", "GetSystemInfo") => HostFn::GetSystemInfo,
         ("kernel32" | "kernelbase", "QueueUserAPC") => HostFn::QueueUserAPC,
+        ("kernel32" | "kernelbase", "VerSetConditionMask") => HostFn::VerSetConditionMask,
+        ("kernel32" | "kernelbase", "VerifyVersionInfoW") => HostFn::VerifyVersionInfoW,
+        ("kernel32" | "kernelbase", "GlobalAlloc") => HostFn::GlobalAlloc,
+        ("kernel32" | "kernelbase", "GlobalLock") => HostFn::GlobalLock,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -11674,6 +12027,75 @@ fn cleanup_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// IAT base of [`guest_program_ver_global`].
+pub const VER_GLOBAL_IAT: u32 = 0x2050;
+/// KERNEL32 names imported by [`guest_program_ver_global`], in call order.
+pub const VER_GLOBAL_NAMES: &[&str] = &[
+    "VerSetConditionMask",
+    "VerifyVersionInfoW",
+    "GlobalAlloc",
+    "GlobalLock",
+];
+/// `.data` x64 `OSVERSIONINFOEXW` checked by `VerifyVersionInfoW`.
+pub const VER_GLOBAL_INFO_RVA: u32 = 0x3000;
+
+/// Synthetic program that sets a major/minor condition mask, verifies the
+/// fixed version record, records a moveable global allocation, and locks it.
+pub fn guest_program_ver_global() -> Vec<u8> {
+    let mut info = vec![0u8; VERSION_EX_W_CB as usize];
+    info[0..4].copy_from_slice(&(VERSION_EX_W_CB as u32).to_le_bytes());
+    info[4..8].copy_from_slice(&VERSION_MAJOR.to_le_bytes());
+    info[8..12].copy_from_slice(&VERSION_MINOR.to_le_bytes());
+    info[12..16].copy_from_slice(&VERSION_BUILD.to_le_bytes());
+    info[16..20].copy_from_slice(&VERSION_PLATFORM.to_le_bytes());
+    info[276..278].copy_from_slice(&0u16.to_le_bytes());
+    info[278..280].copy_from_slice(&0u16.to_le_bytes());
+    info[280..282].copy_from_slice(&0u16.to_le_bytes());
+    info[282] = VERSION_PRODUCT_TYPE;
+    build_guest(
+        "KERNEL32.dll",
+        VER_GLOBAL_NAMES,
+        &ver_global_code(),
+        &[],
+        &[(VER_GLOBAL_INFO_RVA, info.as_slice())],
+    )
+}
+
+fn ver_global_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| VER_GLOBAL_IAT + index * 8;
+    let type_mask = VER_MAJORVERSION | VER_MINORVERSION;
+    let cond_mask = (VER_GREATER_EQUAL << 3) | VER_GREATER_EQUAL;
+
+    // VerSetConditionMask(0, major|minor, >=) writes both lanes and returns 0x1b.
+    a.bytes(&[0x33, 0xC9]);
+    a.mov_imm32(false, 2, type_mask);
+    a.mov_imm32(true, 0, VER_GREATER_EQUAL as u32);
+    a.call_iat(slot(0));
+    a.cmp_rax_u64(cond_mask, &mut fail);
+
+    // VerifyVersionInfoW accepts the fixed 10.0 record against 10.0.
+    a.lea(0x0D, VER_GLOBAL_INFO_RVA);
+    a.mov_imm32(false, 2, type_mask);
+    a.mov_imm32(true, 0, cond_mask as u32);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+
+    // GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 64) returns the first handle.
+    a.mov_imm32(false, 1, (GMEM_MOVEABLE | GMEM_ZEROINIT) as u32);
+    a.mov_imm32(false, 2, 64);
+    a.call_iat(slot(2));
+    a.cmp_rax_u64(GLOBAL_HANDLE_BASE, &mut fail);
+
+    // GlobalLock returns the first synthetic pointer.
+    a.mov_rcx_u64(GLOBAL_HANDLE_BASE);
+    a.call_iat(slot(3));
+    a.cmp_rax_u64(GLOBAL_PTR_BASE, &mut fail);
+
+    a.ret_42(fail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15591,6 +16013,335 @@ mod tests {
         assert!(c.contains("host_local_free(g->gpr[1])"));
         assert!(c.contains("host_native_system_info(g)"));
         assert!(c.contains("host_queue_user_apc(g)"));
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn ver_global_thunks_compare_fixed_version_and_track_global_blocks() {
+        let _reset = ResetLastError;
+        let file = guest_program_ver_global();
+        assert!(ver_global_code().len() <= 0x400, "code {}", ver_global_code().len());
+        assert_eq!(import_names(&file), VER_GLOBAL_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, VER_GLOBAL_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let info = base + u64::from(VER_GLOBAL_INFO_RVA);
+        let is = VER_GLOBAL_INFO_RVA as usize;
+        let type_mask = VER_MAJORVERSION | VER_MINORVERSION;
+
+        // VerSetConditionMask updates selected lanes and preserves other bits
+        // and last error.
+        let cond = GuestArgs {
+            rcx: 0,
+            rdx: u64::from(type_mask),
+            r8: VER_GREATER_EQUAL,
+            ..GuestArgs::default()
+        };
+        teb::set_last_error(7);
+        assert_eq!(
+            table.invoke(VER_GLOBAL_IAT, cond, base, &mut mem),
+            (VER_GREATER_EQUAL << 3) | VER_GREATER_EQUAL
+        );
+        assert_eq!(teb::get_last_error(), 7);
+        for index in 0..8u32 {
+            let initial = 0xFFFF_FFFF_FFFF_FFFFu64;
+            let condition = 0x0Au64;
+            let args = GuestArgs {
+                rcx: initial,
+                rdx: u64::from(1u32 << index),
+                r8: condition,
+                ..GuestArgs::default()
+            };
+            let shift = 3 * index;
+            let expected = (initial & !(7u64 << shift)) | ((condition & 7) << shift);
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(VER_GLOBAL_IAT, args, base, &mut mem), expected);
+            assert_eq!(teb::get_last_error(), 7);
+        }
+        teb::set_last_error(7);
+        let high = GuestArgs { rcx: 0, rdx: 0x100, r8: 300, ..GuestArgs::default() };
+        assert_eq!(table.invoke(VER_GLOBAL_IAT, high, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        let low = GuestArgs {
+            rcx: 0,
+            rdx: u64::from(VER_MAJORVERSION),
+            r8: 0x0A,
+            ..GuestArgs::default()
+        };
+        assert_eq!(table.invoke(VER_GLOBAL_IAT, low, base, &mut mem), VER_GREATER << 3);
+        assert_eq!(teb::get_last_error(), 7);
+
+        // VerifyVersionInfoW matches the fixed 10.0.19045.2 record and preserves
+        // last error.
+        let mask = (VER_GREATER_EQUAL << 3) | VER_GREATER_EQUAL;
+        let verify = GuestArgs {
+            rcx: info,
+            rdx: u64::from(type_mask),
+            r8: mask,
+            ..GuestArgs::default()
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(VER_GLOBAL_IAT + 8, verify, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+
+        // Numeric conditions compare the requested field against the fixed value.
+        for (wanted, condition, expect) in [
+            (10u32, VER_EQUAL, 1u64),
+            (9, VER_EQUAL, 0),
+            (9, VER_GREATER, 1),
+            (10, VER_GREATER, 0),
+            (10, VER_GREATER_EQUAL, 1),
+            (11, VER_GREATER_EQUAL, 0),
+            (11, VER_LESS, 1),
+            (10, VER_LESS, 0),
+            (10, VER_LESS_EQUAL, 1),
+            (9, VER_LESS_EQUAL, 0),
+        ] {
+            write_u32(base, &mut mem, info + 4, wanted).unwrap();
+            let args = GuestArgs {
+                rcx: info,
+                rdx: u64::from(VER_MAJORVERSION),
+                r8: condition << 3,
+                ..GuestArgs::default()
+            };
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(VER_GLOBAL_IAT + 8, args, base, &mut mem), expect);
+            if expect == 1 {
+                assert_eq!(teb::get_last_error(), 7);
+            } else {
+                assert_eq!(teb::get_last_error(), ERROR_OLD_WIN_VERSION);
+            }
+        }
+        write_u32(base, &mut mem, info + 4, VERSION_MAJOR).unwrap();
+
+        // Minor, build, and platform fields use their own lanes and offsets.
+        for (index, offset, actual) in [
+            (0u32, 8usize, VERSION_MINOR),
+            (2, 12, VERSION_BUILD),
+            (3, 16, VERSION_PLATFORM),
+        ] {
+            let lane = VER_EQUAL << (3 * index);
+            write_u32(base, &mut mem, info + offset as u64, actual).unwrap();
+            let args = GuestArgs {
+                rcx: info,
+                rdx: u64::from(1u32 << index),
+                r8: lane,
+                ..GuestArgs::default()
+            };
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(VER_GLOBAL_IAT + 8, args, base, &mut mem), 1);
+            assert_eq!(teb::get_last_error(), 7);
+            write_u32(base, &mut mem, info + offset as u64, actual + 1).unwrap();
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(VER_GLOBAL_IAT + 8, args, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_OLD_WIN_VERSION);
+            write_u32(base, &mut mem, info + offset as u64, actual).unwrap();
+        }
+        for (index, offset) in [(4u32, 278usize), (5, 276)] {
+            let lane = VER_EQUAL << (3 * index);
+            let args = GuestArgs {
+                rcx: info,
+                rdx: u64::from(1u32 << index),
+                r8: lane,
+                ..GuestArgs::default()
+            };
+            mem[is + offset..is + offset + 2].copy_from_slice(&0u16.to_le_bytes());
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(VER_GLOBAL_IAT + 8, args, base, &mut mem), 1);
+            assert_eq!(teb::get_last_error(), 7);
+            mem[is + offset..is + offset + 2].copy_from_slice(&1u16.to_le_bytes());
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(VER_GLOBAL_IAT + 8, args, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_OLD_WIN_VERSION);
+            mem[is + offset..is + offset + 2].copy_from_slice(&0u16.to_le_bytes());
+        }
+
+        // Suite mask accepts AND/OR only; product type accepts EQUAL only.
+        let suite = GuestArgs {
+            rcx: info,
+            rdx: u64::from(VER_SUITENAME),
+            r8: VER_AND << 18,
+            ..GuestArgs::default()
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(VER_GLOBAL_IAT + 8, suite, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        for condition in [VER_OR, VER_EQUAL, VER_GREATER, VER_LESS, 0] {
+            let args = GuestArgs {
+                rcx: info,
+                rdx: u64::from(VER_SUITENAME),
+                r8: condition << 18,
+                ..GuestArgs::default()
+            };
+            teb::set_last_error(7);
+            if condition == VER_OR || condition == 0 {
+                assert_eq!(table.invoke(VER_GLOBAL_IAT + 8, args, base, &mut mem), 0);
+                assert_eq!(
+                    teb::get_last_error(),
+                    if condition == VER_OR { ERROR_OLD_WIN_VERSION } else { ERROR_INVALID_PARAMETER }
+                );
+            } else {
+                assert_eq!(table.invoke(VER_GLOBAL_IAT + 8, args, base, &mut mem), 0);
+                assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+            }
+        }
+        mem[is + 280..is + 282].copy_from_slice(&1u16.to_le_bytes());
+        for condition in [VER_AND, VER_OR] {
+            let args = GuestArgs {
+                rcx: info,
+                rdx: u64::from(VER_SUITENAME),
+                r8: condition << 18,
+                ..GuestArgs::default()
+            };
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(VER_GLOBAL_IAT + 8, args, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_OLD_WIN_VERSION);
+        }
+        mem[is + 280..is + 282].copy_from_slice(&0u16.to_le_bytes());
+
+        let product = GuestArgs {
+            rcx: info,
+            rdx: u64::from(VER_PRODUCT_TYPE),
+            r8: VER_EQUAL << 21,
+            ..GuestArgs::default()
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(VER_GLOBAL_IAT + 8, product, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        mem[is + 282] = 2;
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(VER_GLOBAL_IAT + 8, product, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_OLD_WIN_VERSION);
+        mem[is + 282] = VERSION_PRODUCT_TYPE;
+        let bad_product = GuestArgs {
+            rcx: info,
+            rdx: u64::from(VER_PRODUCT_TYPE),
+            r8: VER_GREATER_EQUAL << 21,
+            ..GuestArgs::default()
+        };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(VER_GLOBAL_IAT + 8, bad_product, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        // Bad sizes, pointers, type masks, and unset/invalid conditions set
+        // ERROR_INVALID_PARAMETER.
+        mem[is..is + 4].copy_from_slice(&(VERSION_W_CB as u32).to_le_bytes());
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(VER_GLOBAL_IAT + 8, verify, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        mem[is..is + 4].copy_from_slice(&(VERSION_EX_W_CB as u32).to_le_bytes());
+        for bad in [0u64, base + 0x3FFE] {
+            let args = GuestArgs { rcx: bad, ..verify };
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(VER_GLOBAL_IAT + 8, args, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        }
+        for (tmask, cmask) in [
+            (0x100u32, 0u64),
+            (VER_MAJORVERSION, 0),
+            (VER_MAJORVERSION, VER_AND << 3),
+            (VER_PRODUCT_TYPE, 0),
+        ] {
+            let args = GuestArgs {
+                rcx: info,
+                rdx: u64::from(tmask),
+                r8: cmask,
+                ..GuestArgs::default()
+            };
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(VER_GLOBAL_IAT + 8, args, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        }
+        // An empty type mask matches without looking at conditions.
+        let empty = GuestArgs { rcx: info, ..GuestArgs::default() };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(VER_GLOBAL_IAT + 8, empty, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+
+        // GlobalAlloc records aligned blocks and GlobalLock returns their
+        // pointer while preserving last error.
+        let alloc = |flags: u32, size: u64| GuestArgs {
+            rcx: u64::from(flags),
+            rdx: size,
+            ..GuestArgs::default()
+        };
+        teb::set_last_error(7);
+        let ghnd = alloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 64);
+        assert_eq!(table.invoke(VER_GLOBAL_IAT + 16, ghnd, base, &mut mem), GLOBAL_HANDLE_BASE);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.globals.len(), 1);
+        assert_eq!(table.globals[0].handle, GLOBAL_HANDLE_BASE);
+        assert_eq!(table.globals[0].ptr, GLOBAL_PTR_BASE);
+        assert_eq!(table.globals[0].size, 64);
+        let lock = GuestArgs { rcx: GLOBAL_HANDLE_BASE, ..GuestArgs::default() };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(VER_GLOBAL_IAT + 24, lock, base, &mut mem), GLOBAL_PTR_BASE);
+        assert_eq!(teb::get_last_error(), 7);
+
+        // A fixed allocation returns and locks the same aligned pointer.
+        teb::set_last_error(7);
+        let fixed = alloc(GMEM_ZEROINIT, 17);
+        assert_eq!(table.invoke(VER_GLOBAL_IAT + 16, fixed, base, &mut mem), GLOBAL_PTR_BASE + 64);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.globals.len(), 2);
+        assert_eq!(table.globals[1].handle, GLOBAL_PTR_BASE + 64);
+        assert_eq!(table.globals[1].ptr, GLOBAL_PTR_BASE + 64);
+        assert_eq!(table.globals[1].size, 32);
+        let lock_fixed = GuestArgs { rcx: GLOBAL_PTR_BASE + 64, ..GuestArgs::default() };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(VER_GLOBAL_IAT + 24, lock_fixed, base, &mut mem), GLOBAL_PTR_BASE + 64);
+        assert_eq!(teb::get_last_error(), 7);
+
+        // Unknown handles fail with ERROR_INVALID_HANDLE.
+        for bad in [0u64, GLOBAL_HANDLE_BASE + 1, 0x1234] {
+            let args = GuestArgs { rcx: bad, ..GuestArgs::default() };
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(VER_GLOBAL_IAT + 24, args, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        }
+
+        // Invalid flags, zero sizes, and overflows fail without recording.
+        let next = table.global_ptr_next;
+        for (flags, size) in [
+            (1u32, 8u64),
+            (0x80, 8),
+            (0x100, 8),
+            (GMEM_ZEROINIT, 0),
+            (GMEM_MOVEABLE, 0),
+        ] {
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(VER_GLOBAL_IAT + 16, alloc(flags, size), base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        }
+        for size in [u64::MAX, u64::MAX - (GLOBAL_ALIGN - 1)] {
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(VER_GLOBAL_IAT + 16, alloc(GMEM_ZEROINIT, size), base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_NOT_ENOUGH_MEMORY);
+        }
+        assert_eq!(table.globals.len(), 2);
+        assert_eq!(table.global_ptr_next, next);
+
+        // The block table caps at GLOBAL_CAP and reports out of memory.
+        while table.globals.len() < GLOBAL_CAP {
+            let ptr = table.global_ptr_next;
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(VER_GLOBAL_IAT + 16, alloc(GMEM_ZEROINIT, 1), base, &mut mem), ptr);
+            assert_eq!(teb::get_last_error(), 7);
+            assert_eq!(table.global_ptr_next, ptr + 16);
+        }
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(VER_GLOBAL_IAT + 16, alloc(GMEM_ZEROINIT, 1), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_NOT_ENOUGH_MEMORY);
+        assert_eq!(table.globals.len(), GLOBAL_CAP);
+
+        let c = table.emit_host_import();
+        assert!(c.contains("host_ver_set_condition_mask(g->gpr[1], g->gpr[2], g->gpr[8])"));
+        assert!(c.contains("host_verify_version_info_w(g)"));
+        assert!(c.contains("host_global_alloc(g->gpr[1], g->gpr[2])"));
+        assert!(c.contains("host_global_lock(g->gpr[1])"));
         assert!(table.log().is_empty());
     }
 }

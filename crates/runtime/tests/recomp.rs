@@ -19,6 +19,7 @@ use runtime::imports::{
     guest_program_wait_info, WAIT_INFO_IAT, WAIT_INFO_NAMES,
     guest_program_slist, SLIST_IAT, SLIST_NAMES,
     guest_program_cleanup, CLEANUP_IAT, CLEANUP_NAMES,
+    guest_program_ver_global, VER_GLOBAL_IAT, VER_GLOBAL_NAMES,
     DIR_NAMES, ENV_IAT, ENV_NAMES, EVENT_IAT, EVENT_NAMES, FILE_IAT,
     FILE_NAMES, GUEST_ENTRY_RVA,
     GUEST_IAT_DOES_NOT_EXIST, GUEST_IAT_GET_LAST_ERROR, GUEST_IAT_SET_LAST_ERROR, MSG_IAT, MSG_NAMES, OS_FREQ_RVA,
@@ -554,4 +555,9 @@ fn slist_guest_recompiles_and_round_trips_entries() {
 #[test]
 fn cleanup_guest_recompiles_and_records_apcs() {
     recomp_returns_42("cleanup", guest_program_cleanup(), &slots(CLEANUP_IAT, CLEANUP_NAMES));
+}
+
+#[test]
+fn ver_global_guest_recompiles_and_checks_conditions_and_global_locks() {
+    recomp_returns_42("ver_global", guest_program_ver_global(), &slots(VER_GLOBAL_IAT, VER_GLOBAL_NAMES));
 }
