@@ -175,10 +175,21 @@ const DUP_HANDLE_BASE: u64 = 0x0000_0001_0000_00B0;
 const TIMER_QUEUE_CAP: usize = 8;
 const TIMER_CAP: usize = 16;
 const TIMER_CHANGE_CAP: usize = 16;
+const TIMER_DELETE_CAP: usize = 16;
+const WAIT_CAP: usize = 8;
 /// First `CreateTimerQueue` handle. Later queues add their slot index.
 pub const TIMER_QUEUE_HANDLE_BASE: u64 = 0x0000_0001_0000_00D0;
 /// First `CreateTimerQueueTimer` handle. Later timers add their slot index.
 pub const TIMER_HANDLE_BASE: u64 = 0x0000_0001_0000_00E0;
+/// First `RegisterWaitForSingleObject` handle. Later waits add their sequence.
+pub const WAIT_HANDLE_BASE: u64 = 0x0000_0001_0000_00F0;
+const VERSION_W_CB: u64 = 276;
+const VERSION_EX_W_CB: u64 = 284;
+const VERSION_MAJOR: u32 = 10;
+const VERSION_MINOR: u32 = 0;
+const VERSION_BUILD: u32 = 19045;
+const VERSION_PLATFORM: u32 = 2;
+const VERSION_PRODUCT_TYPE: u8 = 1;
 const SLIST_HEADER_CB: u64 = 16;
 const SYSTEM_LPI_CB: u64 = 32;
 const SYSTEM_LPI_PROCESSOR_MASK: u64 = 1;
@@ -985,6 +996,10 @@ enum HostFn {
     ChangeTimerQueueTimer,
     GetNativeSystemInfo,
     GetNumaHighestNodeNumber,
+    RegisterWaitForSingleObject,
+    DeleteTimerQueueTimer,
+    UnregisterWait,
+    GetVersionExW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1076,6 +1091,25 @@ struct TimerChange {
     period: u32,
 }
 
+/// A `RegisterWaitForSingleObject` request. The callback is never called.
+#[allow(dead_code)]
+struct GuestWait {
+    handle: u64,
+    object: u64,
+    callback: u64,
+    context: u64,
+    timeout: u32,
+    flags: u32,
+}
+
+/// A `DeleteTimerQueueTimer` request. No host timer is armed.
+#[allow(dead_code)]
+struct TimerDelete {
+    queue: u64,
+    timer: u64,
+    completion: u64,
+}
+
 /// One thunk per IAT slot, plus a log of imports this runtime does not implement.
 #[derive(Default)]
 pub struct ThunkTable {
@@ -1110,6 +1144,9 @@ pub struct ThunkTable {
     timer_queues: Vec<u64>,
     timers: Vec<u64>,
     timer_changes: Vec<TimerChange>,
+    waits: Vec<GuestWait>,
+    wait_seq: u64,
+    timer_deletes: Vec<TimerDelete>,
 }
 
 impl ThunkTable {
@@ -1163,6 +1200,9 @@ impl ThunkTable {
             timer_queues: Vec::new(),
             timers: Vec::new(),
             timer_changes: Vec::new(),
+            waits: Vec::new(),
+            wait_seq: 0,
+            timer_deletes: Vec::new(),
         })
     }
 
@@ -1325,6 +1365,10 @@ impl ThunkTable {
                 HostFn::ChangeTimerQueueTimer => Action::ChangeTimerQueueTimer,
                 HostFn::GetNativeSystemInfo => Action::GetNativeSystemInfo,
                 HostFn::GetNumaHighestNodeNumber => Action::GetNumaHighestNodeNumber,
+                HostFn::RegisterWaitForSingleObject => Action::RegisterWaitForSingleObject,
+                HostFn::DeleteTimerQueueTimer => Action::DeleteTimerQueueTimer,
+                HostFn::UnregisterWait => Action::UnregisterWait,
+                HostFn::GetVersionExW => Action::GetVersionExW,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1513,6 +1557,10 @@ impl ThunkTable {
             Action::ChangeTimerQueueTimer => self.change_timer_queue_timer(args),
             Action::GetNativeSystemInfo => self.native_system_info(args, mem_base, mem),
             Action::GetNumaHighestNodeNumber => self.numa_highest_node(args, mem_base, mem),
+            Action::RegisterWaitForSingleObject => self.register_wait_for_single_object(args, mem_base, mem),
+            Action::DeleteTimerQueueTimer => self.delete_timer_queue_timer(args),
+            Action::UnregisterWait => self.unregister_wait(args.rcx),
+            Action::GetVersionExW => self.version_ex_w(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1947,6 +1995,18 @@ impl ThunkTable {
                 HostFn::GetNumaHighestNodeNumber => out.push_str(
                     "      g->gpr[0] = host_numa_highest_node(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
                 ),
+                HostFn::RegisterWaitForSingleObject => out.push_str(
+                    "      g->gpr[0] = host_register_wait(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::DeleteTimerQueueTimer => out.push_str(
+                    "      g->gpr[0] = host_delete_timer_queue_timer(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::UnregisterWait => out.push_str(
+                    "      g->gpr[0] = host_unregister_wait(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetVersionExW => out.push_str(
+                    "      g->gpr[0] = host_version_ex_w(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
                 )),
@@ -2230,6 +2290,109 @@ impl ThunkTable {
         if write_u32(mem_base, mem, args.rcx, NUMA_HIGHEST_NODE).is_none() {
             teb::set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
+        }
+        1
+    }
+
+    /// Records a wait registration and writes its handle through `phNewWaitObject`.
+    /// The callback is stored nowhere that runs it and no host wait starts.
+    fn register_wait_for_single_object(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if guest_off(mem_base, mem.len(), args.rcx, 8).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if args.rdx == 0 {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if args.r8 == 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let Some(timeout) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let Some(flags) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x28)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if self.waits.len() >= WAIT_CAP {
+            teb::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        let handle = WAIT_HANDLE_BASE + self.wait_seq;
+        self.wait_seq += 1;
+        self.waits.push(GuestWait {
+            handle,
+            object: args.rdx,
+            callback: args.r8,
+            context: args.r9,
+            timeout: timeout as u32,
+            flags: flags as u32,
+        });
+        let _ = write_u64(mem_base, mem, args.rcx, handle);
+        1
+    }
+
+    /// Unregisters a recorded wait and returns 1. The callback is not called.
+    fn unregister_wait(&mut self, handle: u64) -> u64 {
+        let Some(index) = self.waits.iter().position(|wait| wait.handle == handle) else {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        self.waits.swap_remove(index);
+        1
+    }
+
+    /// Records a timer deletion. No host timer is armed or waited on.
+    fn delete_timer_queue_timer(&mut self, args: GuestArgs) -> u64 {
+        let queue_ok = args.rcx >= TIMER_QUEUE_HANDLE_BASE
+            && args.rcx < TIMER_QUEUE_HANDLE_BASE + TIMER_QUEUE_CAP as u64;
+        let timer_ok = args.rdx >= TIMER_HANDLE_BASE && args.rdx < TIMER_HANDLE_BASE + TIMER_CAP as u64;
+        if !queue_ok || !timer_ok {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if self.timer_deletes.len() >= TIMER_DELETE_CAP {
+            teb::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        self.timer_deletes.push(TimerDelete { queue: args.rcx, timer: args.rdx, completion: args.r8 });
+        1
+    }
+
+    /// Writes one fixed Windows version record (10.0.19045, Win32 NT, workstation).
+    /// Accepts `OSVERSIONINFOW` (276 bytes) and `OSVERSIONINFOEXW` (284 bytes).
+    fn version_ex_w(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let Some(len) = read_u32(mem_base, mem, args.rcx) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let size = match u64::from(len) {
+            VERSION_W_CB => VERSION_W_CB,
+            VERSION_EX_W_CB => VERSION_EX_W_CB,
+            _ => {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+        };
+        let Some(off) = guest_off(mem_base, mem.len(), args.rcx, size) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let region = &mut mem[off..off + size as usize];
+        region[4..8].copy_from_slice(&VERSION_MAJOR.to_le_bytes());
+        region[8..12].copy_from_slice(&VERSION_MINOR.to_le_bytes());
+        region[12..16].copy_from_slice(&VERSION_BUILD.to_le_bytes());
+        region[16..20].copy_from_slice(&VERSION_PLATFORM.to_le_bytes());
+        region[20..276].fill(0);
+        if size == VERSION_EX_W_CB {
+            region[276..278].copy_from_slice(&0u16.to_le_bytes());
+            region[278..280].copy_from_slice(&0u16.to_le_bytes());
+            region[280..282].copy_from_slice(&0u16.to_le_bytes());
+            region[282] = VERSION_PRODUCT_TYPE;
+            region[283] = 0;
         }
         1
     }
@@ -3961,6 +4124,10 @@ enum Action {
     ChangeTimerQueueTimer,
     GetNativeSystemInfo,
     GetNumaHighestNodeNumber,
+    RegisterWaitForSingleObject,
+    DeleteTimerQueueTimer,
+    UnregisterWait,
+    GetVersionExW,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -4458,6 +4625,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_cookie_support());
     out.push_str(&emit_timer_queue_support());
     out.push_str(&emit_proc_info_support());
+    out.push_str(&emit_wait_info_support());
     out
 }
 
@@ -6651,6 +6819,125 @@ static uint64_t host_numa_highest_node(Guest* g) {{
     )
 }
 
+fn emit_wait_info_support() -> String {
+    format!(
+        r#"static uint64_t host_wait_handles[{wcap}];
+static uint64_t host_wait_object[{wcap}];
+static uint64_t host_wait_callback[{wcap}];
+static uint64_t host_wait_context[{wcap}];
+static uint32_t host_wait_timeout[{wcap}];
+static uint32_t host_wait_flags[{wcap}];
+static int host_wait_n;
+static uint64_t host_wait_seq;
+static uint64_t host_timer_delete_queue[{dcap}];
+static uint64_t host_timer_delete_timer[{dcap}];
+static uint64_t host_timer_delete_completion[{dcap}];
+static int host_timer_delete_n;
+static uint64_t host_register_wait(Guest* g) {{
+  host_io_error = 0;
+  uint64_t phoff;
+  if (!host_range(g, g->gpr[1], 8, &phoff)) {{ host_io_error = {bad}; return 0; }}
+  uint64_t object = g->gpr[2];
+  uint64_t callback = g->gpr[8];
+  if (object == 0) {{ host_io_error = {bad_handle}; return 0; }}
+  if (callback == 0) {{ host_io_error = {bad}; return 0; }}
+  uint64_t timeout = 0, flags = 0;
+  if (!host_read_u64(g, g->gpr[4] + 0x20ull, &timeout) || !host_read_u64(g, g->gpr[4] + 0x28ull, &flags)) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  if (host_wait_n >= {wcap}) {{ host_io_error = {oom}; return 0; }}
+  uint64_t handle = {wbase}ull + host_wait_seq++;
+  int i = host_wait_n++;
+  host_wait_handles[i] = handle;
+  host_wait_object[i] = object;
+  host_wait_callback[i] = callback;
+  host_wait_context[i] = g->gpr[9];
+  host_wait_timeout[i] = (uint32_t)timeout;
+  host_wait_flags[i] = (uint32_t)flags;
+  memcpy(g->mem + phoff, &handle, 8);
+  return 1;
+}}
+static uint64_t host_unregister_wait(Guest* g) {{
+  host_io_error = 0;
+  uint64_t handle = g->gpr[1];
+  for (int i = 0; i < host_wait_n; i++) {{
+    if (host_wait_handles[i] == handle) {{
+      int last = --host_wait_n;
+      host_wait_handles[i] = host_wait_handles[last];
+      host_wait_object[i] = host_wait_object[last];
+      host_wait_callback[i] = host_wait_callback[last];
+      host_wait_context[i] = host_wait_context[last];
+      host_wait_timeout[i] = host_wait_timeout[last];
+      host_wait_flags[i] = host_wait_flags[last];
+      return 1;
+    }}
+  }}
+  host_io_error = {bad_handle};
+  return 0;
+}}
+static uint64_t host_delete_timer_queue_timer(Guest* g) {{
+  host_io_error = 0;
+  uint64_t queue = g->gpr[1];
+  uint64_t timer = g->gpr[2];
+  if (queue < {qbase}ull || queue >= {qend}ull || timer < {tbase}ull || timer >= {tend}ull) {{
+    host_io_error = {bad_handle};
+    return 0;
+  }}
+  if (host_timer_delete_n >= {dcap}) {{ host_io_error = {oom}; return 0; }}
+  int i = host_timer_delete_n++;
+  host_timer_delete_queue[i] = queue;
+  host_timer_delete_timer[i] = timer;
+  host_timer_delete_completion[i] = g->gpr[8];
+  return 1;
+}}
+static uint64_t host_version_ex_w(Guest* g) {{
+  host_io_error = 0;
+  uint32_t len = 0;
+  if (!host_read_u32(g, g->gpr[1], &len)) {{ host_io_error = {bad}; return 0; }}
+  uint64_t size = 0;
+  if (len == {wcb}u) size = {wcb}ull;
+  else if (len == {excb}u) size = {excb}ull;
+  else {{ host_io_error = {bad}; return 0; }}
+  uint64_t off;
+  if (!host_range(g, g->gpr[1], size, &off)) {{ host_io_error = {bad}; return 0; }}
+  uint32_t major = {major}u, minor = {minor}u, build = {build}u, platform = {platform}u;
+  memcpy(g->mem + off + 4, &major, 4);
+  memcpy(g->mem + off + 8, &minor, 4);
+  memcpy(g->mem + off + 12, &build, 4);
+  memcpy(g->mem + off + 16, &platform, 4);
+  memset(g->mem + off + 20, 0, 256);
+  if (size == {excb}ull) {{
+    uint16_t zero = 0;
+    memcpy(g->mem + off + 276, &zero, 2);
+    memcpy(g->mem + off + 278, &zero, 2);
+    memcpy(g->mem + off + 280, &zero, 2);
+    g->mem[off + 282] = {product};
+    g->mem[off + 283] = 0;
+  }}
+  return 1;
+}}
+"#,
+        wcap = WAIT_CAP,
+        dcap = TIMER_DELETE_CAP,
+        bad = ERROR_INVALID_PARAMETER,
+        bad_handle = ERROR_INVALID_HANDLE,
+        oom = ERROR_NOT_ENOUGH_MEMORY,
+        wbase = WAIT_HANDLE_BASE,
+        qbase = TIMER_QUEUE_HANDLE_BASE,
+        qend = TIMER_QUEUE_HANDLE_BASE + TIMER_QUEUE_CAP as u64,
+        tbase = TIMER_HANDLE_BASE,
+        tend = TIMER_HANDLE_BASE + TIMER_CAP as u64,
+        wcb = VERSION_W_CB,
+        excb = VERSION_EX_W_CB,
+        major = VERSION_MAJOR,
+        minor = VERSION_MINOR,
+        build = VERSION_BUILD,
+        platform = VERSION_PLATFORM,
+        product = VERSION_PRODUCT_TYPE,
+    )
+}
+
 fn encode_pointer(value: u64) -> u64 {
     value ^ POINTER_COOKIE
 }
@@ -6814,6 +7101,10 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "ChangeTimerQueueTimer") => HostFn::ChangeTimerQueueTimer,
         ("kernel32" | "kernelbase", "GetNativeSystemInfo") => HostFn::GetNativeSystemInfo,
         ("kernel32" | "kernelbase", "GetNumaHighestNodeNumber") => HostFn::GetNumaHighestNodeNumber,
+        ("kernel32" | "kernelbase", "RegisterWaitForSingleObject") => HostFn::RegisterWaitForSingleObject,
+        ("kernel32" | "kernelbase", "DeleteTimerQueueTimer") => HostFn::DeleteTimerQueueTimer,
+        ("kernel32" | "kernelbase", "UnregisterWait") => HostFn::UnregisterWait,
+        ("kernel32" | "kernelbase", "GetVersionExW") => HostFn::GetVersionExW,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -10773,6 +11064,101 @@ fn proc_info_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// IAT base of [`guest_program_wait_info`].
+pub const WAIT_INFO_IAT: u32 = 0x2050;
+/// KERNEL32 names imported by [`guest_program_wait_info`], in call order.
+pub const WAIT_INFO_NAMES: &[&str] = &[
+    "RegisterWaitForSingleObject",
+    "DeleteTimerQueueTimer",
+    "UnregisterWait",
+    "GetVersionExW",
+];
+/// `.data` wait handle written by `RegisterWaitForSingleObject`.
+pub const WAIT_INFO_WAIT_RVA: u32 = 0x3000;
+/// `.data` x64 `OSVERSIONINFOEXW` written by `GetVersionExW`.
+pub const WAIT_INFO_VERS_RVA: u32 = 0x3040;
+
+/// Synthetic program that records a wait, deletes a timer, unregisters the
+/// wait, and reads one fixed Windows version record. No callback runs.
+pub fn guest_program_wait_info() -> Vec<u8> {
+    let wait = [0xFFu8; 8];
+    let version = [0xFFu8; VERSION_EX_W_CB as usize];
+    build_guest(
+        "KERNEL32.dll",
+        WAIT_INFO_NAMES,
+        &wait_info_code(),
+        &[],
+        &[
+            (WAIT_INFO_WAIT_RVA, wait.as_slice()),
+            (WAIT_INFO_VERS_RVA, version.as_slice()),
+        ],
+    )
+}
+
+fn wait_info_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| WAIT_INFO_IAT + index * 8;
+
+    // RegisterWaitForSingleObject(&wait, 0x60, 0x2000, 0, 1000, 0) returns 1.
+    a.mov_imm32(false, 0, 1000);
+    a.store_rsp_rax(0x20);
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x28);
+    a.lea(0x0D, WAIT_INFO_WAIT_RVA);
+    a.mov_imm32(false, 2, 0x60);
+    a.mov_imm32(true, 0, 0x2000);
+    a.bytes(&[0x45, 0x33, 0xC9]);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_rax_rip(WAIT_INFO_WAIT_RVA);
+    a.cmp_rax_u64(WAIT_HANDLE_BASE, &mut fail);
+
+    // DeleteTimerQueueTimer(queue, timer, 0) records the deletion and returns 1.
+    a.mov_rcx_u64(TIMER_QUEUE_HANDLE_BASE);
+    a.bytes(&[0x48, 0xBA]);
+    a.bytes(&TIMER_HANDLE_BASE.to_le_bytes());
+    a.mov_imm32(true, 0, 0);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+
+    // UnregisterWait consumes the recorded wait handle and returns 1.
+    a.mov_rax_rip(WAIT_INFO_WAIT_RVA);
+    a.bytes(&[0x48, 0x89, 0xC1]);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+
+    // GetVersionExW writes the fixed OSVERSIONINFOEXW fields.
+    a.mov_dword_rip(WAIT_INFO_VERS_RVA, VERSION_EX_W_CB as u32);
+    a.lea(0x0D, WAIT_INFO_VERS_RVA);
+    a.call_iat(slot(3));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(WAIT_INFO_VERS_RVA);
+    a.cmp_rax_u64(VERSION_EX_W_CB, &mut fail);
+    a.mov_eax_rip(WAIT_INFO_VERS_RVA + 4);
+    a.cmp_rax_i8(VERSION_MAJOR as u8, &mut fail);
+    a.mov_eax_rip(WAIT_INFO_VERS_RVA + 8);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.mov_eax_rip(WAIT_INFO_VERS_RVA + 12);
+    a.cmp_rax_u64(u64::from(VERSION_BUILD), &mut fail);
+    a.mov_eax_rip(WAIT_INFO_VERS_RVA + 16);
+    a.cmp_rax_i8(VERSION_PLATFORM as u8, &mut fail);
+    a.mov_rax_rip(WAIT_INFO_VERS_RVA + 20);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.mov_rax_rip(WAIT_INFO_VERS_RVA + 268);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.movzx_eax_word_rip(WAIT_INFO_VERS_RVA + 276);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.movzx_eax_word_rip(WAIT_INFO_VERS_RVA + 280);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.movzx_eax_byte_rip(WAIT_INFO_VERS_RVA + 282);
+    a.cmp_rax_i8(VERSION_PRODUCT_TYPE, &mut fail);
+    a.movzx_eax_byte_rip(WAIT_INFO_VERS_RVA + 283);
+    a.fail_if_rax_nonzero(&mut fail);
+
+    a.ret_42(fail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14229,6 +14615,165 @@ mod tests {
             assert_eq!(table.invoke(PROC_INFO_IAT + 24, args, base, &mut mem), 0);
             assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
         }
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn wait_info_thunks_record_waits_delete_timers_and_report_version() {
+        let _reset = ResetLastError;
+        let file = guest_program_wait_info();
+        assert!(wait_info_code().len() <= 0x400, "code {}", wait_info_code().len());
+        assert_eq!(import_names(&file), WAIT_INFO_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, WAIT_INFO_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let rsp = base + 0x3E00;
+        put64(&mut mem, 0x3E20, 1000);
+        put64(&mut mem, 0x3E28, 0);
+        let wait_ptr = base + u64::from(WAIT_INFO_WAIT_RVA);
+
+        // RegisterWaitForSingleObject writes a wait handle and preserves last error.
+        teb::set_last_error(7);
+        let reg = GuestArgs { rcx: wait_ptr, rdx: 0x60, r8: 0x2000, r9: 0x77, rsp };
+        assert_eq!(table.invoke(WAIT_INFO_IAT, reg, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u64(base, &mem, wait_ptr), Some(WAIT_HANDLE_BASE));
+        assert_eq!(table.waits.len(), 1);
+        assert_eq!(table.waits[0].handle, WAIT_HANDLE_BASE);
+        assert_eq!(table.waits[0].object, 0x60);
+        assert_eq!(table.waits[0].callback, 0x2000);
+        assert_eq!(table.waits[0].context, 0x77);
+        assert_eq!(table.waits[0].timeout, 1000);
+        assert_eq!(table.waits[0].flags, 0);
+
+        // Bad pointer, object, callback, and stack fail without recording.
+        let bad = GuestArgs { rcx: 0, ..reg };
+        assert_eq!(table.invoke(WAIT_INFO_IAT, bad, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        let bad = GuestArgs { rdx: 0, ..reg };
+        assert_eq!(table.invoke(WAIT_INFO_IAT, bad, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        let bad = GuestArgs { r8: 0, ..reg };
+        assert_eq!(table.invoke(WAIT_INFO_IAT, bad, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        let bad = GuestArgs { rsp: 0, ..reg };
+        assert_eq!(table.invoke(WAIT_INFO_IAT, bad, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.waits.len(), 1);
+
+        // UnregisterWait removes the wait and preserves last error.
+        teb::set_last_error(7);
+        let unreg = GuestArgs { rcx: WAIT_HANDLE_BASE, ..GuestArgs::default() };
+        assert_eq!(table.invoke(WAIT_INFO_IAT + 16, unreg, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert!(table.waits.is_empty());
+        assert_eq!(table.invoke(WAIT_INFO_IAT + 16, unreg, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.invoke(WAIT_INFO_IAT + 16, GuestArgs::default(), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+
+        // The table caps waits and never reuses a sequence number.
+        for index in 0..WAIT_CAP {
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(WAIT_INFO_IAT, reg, base, &mut mem), 1);
+            assert_eq!(teb::get_last_error(), 7);
+            assert_eq!(read_u64(base, &mem, wait_ptr), Some(WAIT_HANDLE_BASE + 1 + index as u64));
+        }
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(WAIT_INFO_IAT, reg, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_NOT_ENOUGH_MEMORY);
+
+        // DeleteTimerQueueTimer records queue, timer, and completion event.
+        teb::set_last_error(7);
+        let del = GuestArgs {
+            rcx: TIMER_QUEUE_HANDLE_BASE + 2,
+            rdx: TIMER_HANDLE_BASE + 3,
+            r8: EVENT_HANDLE_BASE,
+            ..GuestArgs::default()
+        };
+        assert_eq!(table.invoke(WAIT_INFO_IAT + 8, del, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.timer_deletes.len(), 1);
+        assert_eq!(table.timer_deletes[0].queue, TIMER_QUEUE_HANDLE_BASE + 2);
+        assert_eq!(table.timer_deletes[0].timer, TIMER_HANDLE_BASE + 3);
+        assert_eq!(table.timer_deletes[0].completion, EVENT_HANDLE_BASE);
+        for bad in [
+            GuestArgs { rcx: 0, rdx: TIMER_HANDLE_BASE, ..GuestArgs::default() },
+            GuestArgs { rcx: TIMER_QUEUE_HANDLE_BASE, rdx: 0, ..GuestArgs::default() },
+            GuestArgs {
+                rcx: TIMER_QUEUE_HANDLE_BASE + TIMER_QUEUE_CAP as u64,
+                rdx: TIMER_HANDLE_BASE,
+                ..GuestArgs::default()
+            },
+            GuestArgs {
+                rcx: TIMER_QUEUE_HANDLE_BASE,
+                rdx: TIMER_HANDLE_BASE + TIMER_CAP as u64,
+                ..GuestArgs::default()
+            },
+        ] {
+            assert_eq!(table.invoke(WAIT_INFO_IAT + 8, bad, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        }
+        while table.timer_deletes.len() < TIMER_DELETE_CAP {
+            assert_eq!(table.invoke(WAIT_INFO_IAT + 8, del, base, &mut mem), 1);
+        }
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(WAIT_INFO_IAT + 8, del, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_NOT_ENOUGH_MEMORY);
+
+        // GetVersionExW accepts OSVERSIONINFOW (276) and OSVERSIONINFOEXW (284).
+        let vers = base + u64::from(WAIT_INFO_VERS_RVA);
+        let start = WAIT_INFO_VERS_RVA as usize;
+        assert!(mem[start..start + 284].iter().all(|byte| *byte == 0xFF));
+        write_u32(base, &mut mem, vers, VERSION_W_CB as u32).unwrap();
+        teb::set_last_error(7);
+        let args = GuestArgs { rcx: vers, ..GuestArgs::default() };
+        assert_eq!(table.invoke(WAIT_INFO_IAT + 24, args, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u32(base, &mem, vers), Some(VERSION_W_CB as u32));
+        assert_eq!(read_u32(base, &mem, vers + 4), Some(VERSION_MAJOR));
+        assert_eq!(read_u32(base, &mem, vers + 8), Some(VERSION_MINOR));
+        assert_eq!(read_u32(base, &mem, vers + 12), Some(VERSION_BUILD));
+        assert_eq!(read_u32(base, &mem, vers + 16), Some(VERSION_PLATFORM));
+        assert!(mem[start + 20..start + 276].iter().all(|byte| *byte == 0));
+        assert!(mem[start + 276..start + 284].iter().all(|byte| *byte == 0xFF));
+
+        mem[start..start + 284].fill(0xFF);
+        write_u32(base, &mut mem, vers, VERSION_EX_W_CB as u32).unwrap();
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(WAIT_INFO_IAT + 24, args, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u32(base, &mem, vers), Some(VERSION_EX_W_CB as u32));
+        assert_eq!(read_u32(base, &mem, vers + 4), Some(VERSION_MAJOR));
+        assert_eq!(read_u32(base, &mem, vers + 8), Some(VERSION_MINOR));
+        assert_eq!(read_u32(base, &mem, vers + 12), Some(VERSION_BUILD));
+        assert_eq!(read_u32(base, &mem, vers + 16), Some(VERSION_PLATFORM));
+        assert!(mem[start + 20..start + 276].iter().all(|byte| *byte == 0));
+        assert!(mem[start + 276..start + 282].iter().all(|byte| *byte == 0));
+        assert_eq!(mem[start + 282], VERSION_PRODUCT_TYPE);
+        assert_eq!(mem[start + 283], 0);
+
+        // Bad size and bad pointers fail with ERROR_INVALID_PARAMETER.
+        for bad_size in [0u32, 1, 275, 285, 0xFFFF_FFFF] {
+            write_u32(base, &mut mem, vers, bad_size).unwrap();
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(WAIT_INFO_IAT + 24, args, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        }
+        for bad in [0, base + 0x3FFE] {
+            teb::set_last_error(7);
+            let args = GuestArgs { rcx: bad, ..GuestArgs::default() };
+            assert_eq!(table.invoke(WAIT_INFO_IAT + 24, args, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        }
+        write_u32(base, &mut mem, base + 0x3FFC, VERSION_W_CB as u32).unwrap();
+        teb::set_last_error(7);
+        let args = GuestArgs { rcx: base + 0x3FFC, ..GuestArgs::default() };
+        assert_eq!(table.invoke(WAIT_INFO_IAT + 24, args, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
         assert!(table.log().is_empty());
     }
 }
