@@ -82,7 +82,7 @@ Exit criteria: met for the synthetic suite (`cargo test -p lifter` and
 
 ## Phase 3 - Win32 / CRT runtime bring-up
 
-Status: started. A window can open. Forty-one synthetic programs recompile and run. Game startup is not done.
+Status: started. A window can open. Forty-two synthetic programs recompile and run. Game startup is not done.
 
 - [x] Image loader: map sections, apply DIR64 and HIGHLOW relocations, copy the
       TLS template, and record TLS callback addresses. Callback bytes are not executed.
@@ -125,7 +125,9 @@ Status: started. A window can open. Forty-one synthetic programs recompile and r
       UnhandledExceptionFilter, AddVectoredExceptionHandler,
       RemoveVectoredExceptionHandler, RtlCaptureContext, RtlLookupFunctionEntry,
       RtlPcToFileHeader, RtlVirtualUnwind, RtlUnwindEx, EncodePointer, DecodePointer,
-      IsDebuggerPresent, SetErrorMode, GetTickCount, SteamAPI_Init, and
+      IsDebuggerPresent, SetErrorMode, CreateTimerQueueTimer,
+      GetLogicalProcessorInformation, CreateTimerQueue, InitializeSListHead,
+      GetTickCount, SteamAPI_Init, and
       SteamAPI_RestartAppIfNecessary.
 - [x] Core kernel32 subset: virtual memory tracked at 4 KB guest pages, 64 KB
       reserve granularity, and host-page rounding; backslash paths with
@@ -172,7 +174,9 @@ Status: started. A window can open. Forty-one synthetic programs recompile and r
       (`RtlCaptureContext`, `RtlLookupFunctionEntry`, `RtlPcToFileHeader`), and
       unwind calls that do not walk a stack (`RtlVirtualUnwind`, `RtlUnwindEx`), and
       a process cookie (`EncodePointer`, `DecodePointer`, `IsDebuggerPresent`,
-      `SetErrorMode`).
+      `SetErrorMode`), and timer and processor info
+      (`CreateTimerQueueTimer`, `GetLogicalProcessorInformation`,
+      `CreateTimerQueue`, `InitializeSListHead`).
 - [x] A guest thread with its own TEB, and an auto-reset event.
 - [x] CRT startup hook that records TLS callbacks and calls a host main.
       Exception support is a RVA-range dispatcher, not .xdata unwind or C++ exceptions.
@@ -184,9 +188,9 @@ Status: started. A window can open. Forty-one synthetic programs recompile and r
 - [x] Milestone: a small synthetic Windows x64 program recompiled and running
       on Apple Silicon.
 - [ ] Gradually more of the game's startup path, using the user's local install.
-      Game bytes stay out of the repo. Still open: timer and processor info
-      (`CreateTimerQueueTimer`, `GetLogicalProcessorInformation`,
-      `CreateTimerQueue`, `InitializeSListHead`). The synthetic
+      Game bytes stay out of the repo. Still open: processor features and
+      system info (`IsProcessorFeaturePresent`, `ChangeTimerQueueTimer`,
+      `GetNativeSystemInfo`, `GetNumaHighestNodeNumber`). The synthetic
       startup thunks above are not the game image. Do not lift the game image
       or start Phase 4. Static d3d12 imports are `D3D12SerializeRootSignature`
       plus ordinals `#101` and `#102`. dxgi imports `CreateDXGIFactory` and

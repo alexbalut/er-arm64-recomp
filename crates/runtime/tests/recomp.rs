@@ -14,7 +14,7 @@ use runtime::imports::{
     guest_program_mkdir, guest_program_os, guest_program_search,
     guest_program_path, guest_program_proc, guest_program_pseudo,
     guest_program_query, guest_program_startup, guest_program_steam, guest_program_tick, guest_program_time,
-    guest_program_window, guest_program_write, CRT_IAT, CRT_NAMES, DIR_IAT,
+    guest_program_timer_queue, guest_program_window, guest_program_write, CRT_IAT, CRT_NAMES, DIR_IAT,
     DIR_NAMES, ENV_IAT, ENV_NAMES, EVENT_IAT, EVENT_NAMES, FILE_IAT,
     FILE_NAMES, GUEST_ENTRY_RVA,
     GUEST_IAT_DOES_NOT_EXIST, GUEST_IAT_GET_LAST_ERROR, GUEST_IAT_SET_LAST_ERROR, MSG_IAT, MSG_NAMES, OS_FREQ_RVA,
@@ -26,6 +26,7 @@ use runtime::imports::{
     PATH_IAT, PATH_NAMES, PROC_IAT, PROC_NAMES, SEARCH_IAT, SEARCH_NAMES,
     PSEUDO_IAT, PSEUDO_NAMES, QUERY_IAT, QUERY_NAMES, STARTUP_IAT, STARTUP_NAMES, STEAM_IAT, STEAM_NAMES,
     TICK_IAT, TICK_NAMES, TIME_IAT, TIME_NAMES, WRITE_IAT, WRITE_NAMES,
+    TIMER_QUEUE_IAT, TIMER_QUEUE_NAMES,
     WINDOW_IAT, WINDOW_NAMES, ThunkTable,
 };
 
@@ -520,4 +521,11 @@ fn search_guest_recompiles_and_names_a_temp_file() {
     recomp_with_root("search", guest_program_search(), &slots(SEARCH_IAT, SEARCH_NAMES), Some(&root));
     assert!(!root.join("Game").join("er0001.TMP").exists());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn timer_queue_guest_recompiles_and_records_timers() {
+    let names = slots(TIMER_QUEUE_IAT, TIMER_QUEUE_NAMES);
+    let imports = [names[0], names[1], names[1], names[2], names[3]];
+    recomp_returns_42("timer_queue", guest_program_timer_queue(), &imports);
 }

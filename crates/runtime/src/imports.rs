@@ -172,6 +172,16 @@ const DUPLICATE_SAME_ACCESS: u32 = 2;
 const DUPLICATE_OPTIONS: u32 = DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS;
 const DUP_CAP: usize = 4;
 const DUP_HANDLE_BASE: u64 = 0x0000_0001_0000_00B0;
+const TIMER_QUEUE_CAP: usize = 8;
+const TIMER_CAP: usize = 16;
+/// First `CreateTimerQueue` handle. Later queues add their slot index.
+pub const TIMER_QUEUE_HANDLE_BASE: u64 = 0x0000_0001_0000_00D0;
+/// First `CreateTimerQueueTimer` handle. Later timers add their slot index.
+pub const TIMER_HANDLE_BASE: u64 = 0x0000_0001_0000_00E0;
+const SLIST_HEADER_CB: u64 = 16;
+const SYSTEM_LPI_CB: u64 = 32;
+const SYSTEM_LPI_PROCESSOR_MASK: u64 = 1;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const FLAG_CAP: usize = 16;
 const INVALID_HANDLE: u64 = u64::MAX;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
@@ -945,6 +955,10 @@ enum HostFn {
     DecodePointer,
     IsDebuggerPresent,
     SetErrorMode,
+    CreateTimerQueueTimer,
+    GetLogicalProcessorInformation,
+    CreateTimerQueue,
+    InitializeSListHead,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1058,6 +1072,8 @@ pub struct ThunkTable {
     veh: Vec<VehHandler>,
     veh_seq: u64,
     error_mode: u32,
+    timer_queues: Vec<u64>,
+    timers: Vec<u64>,
 }
 
 impl ThunkTable {
@@ -1108,6 +1124,8 @@ impl ThunkTable {
             veh: Vec::new(),
             veh_seq: 0,
             error_mode: 0,
+            timer_queues: Vec::new(),
+            timers: Vec::new(),
         })
     }
 
@@ -1262,6 +1280,10 @@ impl ThunkTable {
                 HostFn::DecodePointer => Action::DecodePointer,
                 HostFn::IsDebuggerPresent => Action::IsDebuggerPresent,
                 HostFn::SetErrorMode => Action::SetErrorMode,
+                HostFn::CreateTimerQueueTimer => Action::CreateTimerQueueTimer,
+                HostFn::GetLogicalProcessorInformation => Action::GetLogicalProcessorInformation,
+                HostFn::CreateTimerQueue => Action::CreateTimerQueue,
+                HostFn::InitializeSListHead => Action::InitializeSListHead,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1442,6 +1464,10 @@ impl ThunkTable {
             Action::DecodePointer => encode_pointer(args.rcx),
             Action::IsDebuggerPresent => 0,
             Action::SetErrorMode => self.set_error_mode(args.rcx),
+            Action::CreateTimerQueueTimer => self.create_timer_queue_timer(args, mem_base, mem),
+            Action::GetLogicalProcessorInformation => self.logical_processor_information(args, mem_base, mem),
+            Action::CreateTimerQueue => self.create_timer_queue(),
+            Action::InitializeSListHead => self.initialize_slist_head(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -1852,6 +1878,18 @@ impl ThunkTable {
                 HostFn::SetErrorMode => out.push_str(
                     "      g->gpr[0] = host_set_error_mode((uint32_t)g->gpr[1]);\n",
                 ),
+                HostFn::CreateTimerQueueTimer => out.push_str(
+                    "      g->gpr[0] = host_create_timer_queue_timer(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetLogicalProcessorInformation => out.push_str(
+                    "      g->gpr[0] = host_logical_processor_information(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::CreateTimerQueue => out.push_str(
+                    "      g->gpr[0] = host_create_timer_queue();\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::InitializeSListHead => out.push_str(
+                    "      g->gpr[0] = host_initialize_slist_head(g);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
                 )),
@@ -2018,6 +2056,71 @@ impl ThunkTable {
         let previous = u64::from(self.error_mode);
         self.error_mode = mode as u32;
         previous
+    }
+
+    /// Records a timer queue. No host thread is spawned and no host timer is armed.
+    fn create_timer_queue(&mut self) -> u64 {
+        if self.timer_queues.len() >= TIMER_QUEUE_CAP {
+            teb::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        let handle = TIMER_QUEUE_HANDLE_BASE + self.timer_queues.len() as u64;
+        self.timer_queues.push(handle);
+        handle
+    }
+
+    /// Records a timer and writes its handle through `phNewTimer`.
+    /// The guest callback is stored nowhere and is never called.
+    fn create_timer_queue_timer(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if guest_off(mem_base, mem.len(), args.rcx, 8).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if self.timers.len() >= TIMER_CAP {
+            teb::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        let handle = TIMER_HANDLE_BASE + self.timers.len() as u64;
+        self.timers.push(handle);
+        let _ = write_u64(mem_base, mem, args.rcx, handle);
+        1
+    }
+
+    /// Returns one fixed synthetic processor record. The Mac topology is not read.
+    /// A short buffer sets `ERROR_INSUFFICIENT_BUFFER` and writes the required count.
+    fn logical_processor_information(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let Some(len) = read_u32(mem_base, mem, args.rdx) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if guest_off(mem_base, mem.len(), args.rcx, SYSTEM_LPI_CB).is_none() {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if u64::from(len) < SYSTEM_LPI_CB {
+            let _ = write_u32(mem_base, mem, args.rdx, SYSTEM_LPI_CB as u32);
+            teb::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        let Some(off) = guest_off(mem_base, mem.len(), args.rcx, SYSTEM_LPI_CB) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let region = &mut mem[off..off + SYSTEM_LPI_CB as usize];
+        region.fill(0);
+        region[..8].copy_from_slice(&SYSTEM_LPI_PROCESSOR_MASK.to_le_bytes());
+        let _ = write_u32(mem_base, mem, args.rdx, SYSTEM_LPI_CB as u32);
+        1
+    }
+
+    /// Zeroes a writable x64 `SLIST_HEADER` and returns 0 without changing last error.
+    fn initialize_slist_head(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        let Some(off) = guest_off(mem_base, mem.len(), args.rcx, SLIST_HEADER_CB) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        mem[off..off + SLIST_HEADER_CB as usize].fill(0);
+        0
     }
 
     fn virtual_alloc(&mut self, args: GuestArgs) -> u64 {
@@ -3739,6 +3842,10 @@ enum Action {
     DecodePointer,
     IsDebuggerPresent,
     SetErrorMode,
+    CreateTimerQueueTimer,
+    GetLogicalProcessorInformation,
+    CreateTimerQueue,
+    InitializeSListHead,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -4218,6 +4325,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_rtl_support());
     out.push_str(&emit_unwind_support());
     out.push_str(&emit_cookie_support());
+    out.push_str(&emit_timer_queue_support());
     out
 }
 
@@ -6241,6 +6349,71 @@ static uint64_t host_set_error_mode(uint32_t mode) {{
     )
 }
 
+fn emit_timer_queue_support() -> String {
+    format!(
+        r#"static uint64_t host_timer_queue_handles[{qcap}];
+static int host_timer_queue_n;
+static uint64_t host_timer_handles[{tcap}];
+static int host_timer_n;
+static uint64_t host_create_timer_queue(void) {{
+  host_io_error = 0;
+  if (host_timer_queue_n >= {qcap}) {{ host_io_error = {oom}; return 0; }}
+  uint64_t handle = {qbase}ull + (uint64_t)host_timer_queue_n;
+  host_timer_queue_handles[host_timer_queue_n++] = handle;
+  return handle;
+}}
+static uint64_t host_create_timer_queue_timer(Guest* g) {{
+  host_io_error = 0;
+  uint64_t off;
+  if (!host_range(g, g->gpr[1], 8, &off)) {{ host_io_error = {bad}; return 0; }}
+  if (host_timer_n >= {tcap}) {{ host_io_error = {oom}; return 0; }}
+  uint64_t handle = {tbase}ull + (uint64_t)host_timer_n;
+  host_timer_handles[host_timer_n++] = handle;
+  memcpy(g->mem + off, &handle, 8);
+  return 1;
+}}
+static uint64_t host_logical_processor_information(Guest* g) {{
+  host_io_error = 0;
+  uint64_t lenoff;
+  if (!host_range(g, g->gpr[2], 4, &lenoff)) {{ host_io_error = {bad}; return 0; }}
+  uint32_t len;
+  memcpy(&len, g->mem + lenoff, 4);
+  uint64_t bufoff;
+  if (!host_range(g, g->gpr[1], {cb}ull, &bufoff)) {{ host_io_error = {bad}; return 0; }}
+  if ((uint64_t)len < {cb}ull) {{
+    uint32_t need = {cb}u;
+    memcpy(g->mem + lenoff, &need, 4);
+    host_io_error = {short};
+    return 0;
+  }}
+  memset(g->mem + bufoff, 0, {cb}u);
+  uint64_t mask = {mask}ull;
+  memcpy(g->mem + bufoff, &mask, 8);
+  uint32_t done = {cb}u;
+  memcpy(g->mem + lenoff, &done, 4);
+  return 1;
+}}
+static uint64_t host_initialize_slist_head(Guest* g) {{
+  host_io_error = 0;
+  uint64_t off;
+  if (!host_range(g, g->gpr[1], {slist}ull, &off)) {{ host_io_error = {bad}; return 0; }}
+  memset(g->mem + off, 0, {slist}u);
+  return 0;
+}}
+"#,
+        qcap = TIMER_QUEUE_CAP,
+        tcap = TIMER_CAP,
+        oom = ERROR_NOT_ENOUGH_MEMORY,
+        bad = ERROR_INVALID_PARAMETER,
+        short = ERROR_INSUFFICIENT_BUFFER,
+        qbase = TIMER_QUEUE_HANDLE_BASE,
+        tbase = TIMER_HANDLE_BASE,
+        cb = SYSTEM_LPI_CB,
+        mask = SYSTEM_LPI_PROCESSOR_MASK,
+        slist = SLIST_HEADER_CB,
+    )
+}
+
 fn encode_pointer(value: u64) -> u64 {
     value ^ POINTER_COOKIE
 }
@@ -6396,6 +6569,10 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "DecodePointer") => HostFn::DecodePointer,
         ("kernel32" | "kernelbase", "IsDebuggerPresent") => HostFn::IsDebuggerPresent,
         ("kernel32" | "kernelbase", "SetErrorMode") => HostFn::SetErrorMode,
+        ("kernel32" | "kernelbase", "CreateTimerQueueTimer") => HostFn::CreateTimerQueueTimer,
+        ("kernel32" | "kernelbase", "GetLogicalProcessorInformation") => HostFn::GetLogicalProcessorInformation,
+        ("kernel32" | "kernelbase", "CreateTimerQueue") => HostFn::CreateTimerQueue,
+        ("kernel32" | "kernelbase", "InitializeSListHead") => HostFn::InitializeSListHead,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -10181,6 +10358,95 @@ fn put64(buf: &mut [u8], at: usize, value: u64) {
     buf[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+/// IAT base of [`guest_program_timer_queue`].
+pub const TIMER_QUEUE_IAT: u32 = 0x2050;
+/// KERNEL32 names imported by [`guest_program_timer_queue`], in call order.
+pub const TIMER_QUEUE_NAMES: &[&str] = &[
+    "CreateTimerQueueTimer",
+    "GetLogicalProcessorInformation",
+    "CreateTimerQueue",
+    "InitializeSListHead",
+];
+/// `.data` handle written by `CreateTimerQueueTimer`.
+pub const TIMER_QUEUE_TIMER_RVA: u32 = 0x3000;
+/// `.data` dword used as `GetLogicalProcessorInformation` `ReturnLength`.
+pub const TIMER_QUEUE_LEN_RVA: u32 = 0x3008;
+/// `.data` one `SYSTEM_LOGICAL_PROCESSOR_INFORMATION` record.
+pub const TIMER_QUEUE_INFO_RVA: u32 = 0x3010;
+/// `.data` x64 `SLIST_HEADER` zeroed by `InitializeSListHead`.
+pub const TIMER_QUEUE_SLIST_RVA: u32 = 0x3040;
+
+/// Synthetic program that records a timer queue and a timer, reads one fixed
+/// processor record, and zeroes an SList head. No host timer is armed.
+pub fn guest_program_timer_queue() -> Vec<u8> {
+    let slist = [0xFFu8; SLIST_HEADER_CB as usize];
+    build_guest(
+        "KERNEL32.dll",
+        TIMER_QUEUE_NAMES,
+        &timer_queue_code(),
+        &[],
+        &[(TIMER_QUEUE_SLIST_RVA, slist.as_slice())],
+    )
+}
+
+fn timer_queue_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| TIMER_QUEUE_IAT + index * 8;
+
+    // CreateTimerQueueTimer(phNewTimer, TimerQueue=0, Callback=0, Parameter=0,
+    //                       DueTime=0, Period=0, Flags=0). No callback runs.
+    a.mov_imm32(false, 0, 0);
+    a.store_rsp_rax(0x20);
+    a.store_rsp_rax(0x28);
+    a.store_rsp_rax(0x30);
+    a.lea(0x0D, TIMER_QUEUE_TIMER_RVA);
+    a.bytes(&[0x33, 0xD2]);
+    a.bytes(&[0x45, 0x33, 0xC0]);
+    a.bytes(&[0x45, 0x33, 0xC9]);
+    a.call_iat(slot(0));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_rax_rip(TIMER_QUEUE_TIMER_RVA);
+    a.cmp_rax_u64(TIMER_HANDLE_BASE, &mut fail);
+
+    // GetLogicalProcessorInformation: a short buffer reports the required 32 bytes.
+    a.mov_dword_rip(TIMER_QUEUE_LEN_RVA, 8);
+    a.lea(0x0D, TIMER_QUEUE_INFO_RVA);
+    a.lea(0x15, TIMER_QUEUE_LEN_RVA);
+    a.call_iat(slot(1));
+    a.fail_if_rax_nonzero(&mut fail);
+    a.mov_eax_rip(TIMER_QUEUE_LEN_RVA);
+    a.cmp_rax_i8(SYSTEM_LPI_CB as u8, &mut fail);
+
+    // A full buffer receives one synthetic processor record.
+    a.mov_dword_rip(TIMER_QUEUE_LEN_RVA, SYSTEM_LPI_CB as u32);
+    a.lea(0x0D, TIMER_QUEUE_INFO_RVA);
+    a.lea(0x15, TIMER_QUEUE_LEN_RVA);
+    a.call_iat(slot(1));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(TIMER_QUEUE_LEN_RVA);
+    a.cmp_rax_i8(SYSTEM_LPI_CB as u8, &mut fail);
+    a.mov_rax_rip(TIMER_QUEUE_INFO_RVA);
+    a.cmp_rax_u64(SYSTEM_LPI_PROCESSOR_MASK, &mut fail);
+    a.mov_eax_rip(TIMER_QUEUE_INFO_RVA + 8);
+    a.fail_if_rax_nonzero(&mut fail);
+
+    // CreateTimerQueue() returns the first queue handle.
+    a.call_iat(slot(2));
+    a.cmp_rax_u64(TIMER_QUEUE_HANDLE_BASE, &mut fail);
+
+    // InitializeSListHead zeroes the 16-byte SLIST_HEADER and returns 0.
+    a.lea(0x0D, TIMER_QUEUE_SLIST_RVA);
+    a.call_iat(slot(3));
+    a.fail_if_rax_nonzero(&mut fail);
+    a.mov_rax_rip(TIMER_QUEUE_SLIST_RVA);
+    a.fail_if_rax_nonzero(&mut fail);
+    a.mov_rax_rip(TIMER_QUEUE_SLIST_RVA + 8);
+    a.fail_if_rax_nonzero(&mut fail);
+
+    a.ret_42(fail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13439,6 +13705,85 @@ mod tests {
         assert_eq!(table.invoke(COOKIE_IAT + 24, GuestArgs { rcx: 0x8000, ..GuestArgs::default() }, base, &mut mem), 1);
         assert_eq!(table.invoke(COOKIE_IAT + 24, GuestArgs { rcx: 0x1_0000_0005, ..GuestArgs::default() }, base, &mut mem), 0x8000);
         assert_eq!(table.invoke(COOKIE_IAT + 24, GuestArgs { rcx: 0, ..GuestArgs::default() }, base, &mut mem), 5);
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn timer_queue_thunks_record_timers_read_processor_info_and_zero_slist() {
+        let _reset = ResetLastError;
+        let file = guest_program_timer_queue();
+        assert!(timer_queue_code().len() <= 0x400, "code {}", timer_queue_code().len());
+        assert_eq!(import_names(&file), TIMER_QUEUE_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, TIMER_QUEUE_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+
+        // CreateTimerQueueTimer writes a timer handle and preserves last error.
+        teb::set_last_error(7);
+        let timer_ptr = base + u64::from(TIMER_QUEUE_TIMER_RVA);
+        let args = GuestArgs { rcx: timer_ptr, ..GuestArgs::default() };
+        assert_eq!(table.invoke(TIMER_QUEUE_IAT, args, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u64(base, &mem, timer_ptr), Some(TIMER_HANDLE_BASE));
+        let bad = GuestArgs { rcx: 0, ..GuestArgs::default() };
+        assert_eq!(table.invoke(TIMER_QUEUE_IAT, bad, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        // GetLogicalProcessorInformation: short buffer reports the 32-byte need.
+        teb::set_last_error(7);
+        let info = base + u64::from(TIMER_QUEUE_INFO_RVA);
+        let len = base + u64::from(TIMER_QUEUE_LEN_RVA);
+        write_u32(base, &mut mem, len, 8);
+        let args = GuestArgs { rcx: info, rdx: len, ..GuestArgs::default() };
+        assert_eq!(table.invoke(TIMER_QUEUE_IAT + 8, args, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!(read_u32(base, &mem, len), Some(SYSTEM_LPI_CB as u32));
+        assert_eq!(read_u64(base, &mem, info), Some(0));
+
+        // Full buffer writes one synthetic record and preserves last error.
+        teb::set_last_error(7);
+        write_u32(base, &mut mem, len, SYSTEM_LPI_CB as u32);
+        let args = GuestArgs { rcx: info, rdx: len, ..GuestArgs::default() };
+        assert_eq!(table.invoke(TIMER_QUEUE_IAT + 8, args, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u64(base, &mem, info), Some(SYSTEM_LPI_PROCESSOR_MASK));
+        assert_eq!(read_u32(base, &mem, info + 8), Some(0));
+        assert_eq!(read_u32(base, &mem, len), Some(SYSTEM_LPI_CB as u32));
+        assert!(mem[0x3010 + 12..0x3010 + 32].iter().all(|byte| *byte == 0));
+
+        // Bad buffer and bad length pointer both set ERROR_INVALID_PARAMETER.
+        let args = GuestArgs { rcx: 0, rdx: len, ..GuestArgs::default() };
+        assert_eq!(table.invoke(TIMER_QUEUE_IAT + 8, args, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        let args = GuestArgs { rcx: info, rdx: 0, ..GuestArgs::default() };
+        assert_eq!(table.invoke(TIMER_QUEUE_IAT + 8, args, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        // CreateTimerQueue yields increasing handles and preserves last error.
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(TIMER_QUEUE_IAT + 16, GuestArgs::default(), base, &mut mem), TIMER_QUEUE_HANDLE_BASE);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.invoke(TIMER_QUEUE_IAT + 16, GuestArgs::default(), base, &mut mem), TIMER_QUEUE_HANDLE_BASE + 1);
+        assert_eq!(teb::get_last_error(), 7);
+
+        // InitializeSListHead zeroes 16 bytes, returns 0, and preserves last error.
+        let slist = base + u64::from(TIMER_QUEUE_SLIST_RVA);
+        assert!(mem[TIMER_QUEUE_SLIST_RVA as usize..TIMER_QUEUE_SLIST_RVA as usize + 16]
+            .iter()
+            .all(|byte| *byte == 0xFF));
+        teb::set_last_error(7);
+        let args = GuestArgs { rcx: slist, ..GuestArgs::default() };
+        assert_eq!(table.invoke(TIMER_QUEUE_IAT + 24, args, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert!(mem[TIMER_QUEUE_SLIST_RVA as usize..TIMER_QUEUE_SLIST_RVA as usize + 16]
+            .iter()
+            .all(|byte| *byte == 0));
+        let args = GuestArgs { rcx: 0, ..GuestArgs::default() };
+        assert_eq!(table.invoke(TIMER_QUEUE_IAT + 24, args, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
         assert!(table.log().is_empty());
     }
 }
