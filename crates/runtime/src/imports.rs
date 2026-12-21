@@ -187,6 +187,19 @@ const GMEM_FLAGS: u32 = GMEM_MOVEABLE | GMEM_ZEROINIT;
 pub const GLOBAL_HANDLE_BASE: u64 = 0x0000_0001_0000_0100;
 /// First synthetic global allocation pointer.
 pub const GLOBAL_PTR_BASE: u64 = 0x0000_0004_0000_0000;
+const LOCAL_CAP: usize = 32;
+const LOCAL_ALIGN: u64 = 16;
+const LMEM_MOVEABLE: u32 = 0x0002;
+const LMEM_ZEROINIT: u32 = 0x0040;
+const LMEM_FLAGS: u32 = LMEM_MOVEABLE | LMEM_ZEROINIT;
+/// First `LocalAlloc(LMEM_MOVEABLE, ...)` handle. Later blocks add their index.
+/// Starts past `GLOBAL_HANDLE_BASE + GLOBAL_CAP`.
+pub const LOCAL_HANDLE_BASE: u64 = 0x0000_0001_0000_0140;
+/// First synthetic local allocation pointer.
+pub const LOCAL_PTR_BASE: u64 = 0x0000_0005_0000_0000;
+/// Fixed synthetic system affinity mask: one processor, like `SYSTEM_INFO`.
+const AFFINITY_SYSTEM_MASK: u64 = SYSTEM_INFO_PROCESSOR_MASK;
+const ERROR_NOT_LOCKED: u32 = 158;
 /// First `CreateTimerQueue` handle. Later queues add their slot index.
 pub const TIMER_QUEUE_HANDLE_BASE: u64 = 0x0000_0001_0000_00D0;
 /// First `CreateTimerQueueTimer` handle. Later timers add their slot index.
@@ -1047,6 +1060,10 @@ enum HostFn {
     VerifyVersionInfoW,
     GlobalAlloc,
     GlobalLock,
+    GlobalUnlock,
+    LocalAlloc,
+    GetProcessAffinityMask,
+    SetProcessAffinityMask,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1171,6 +1188,15 @@ struct GlobalBlock {
     handle: u64,
     ptr: u64,
     size: u64,
+    locks: u32,
+}
+
+/// A `LocalAlloc` block. No guest memory is backed; only tokens are tracked.
+#[allow(dead_code)]
+struct LocalBlock {
+    handle: u64,
+    ptr: u64,
+    size: u64,
 }
 
 /// One thunk per IAT slot, plus a log of imports this runtime does not implement.
@@ -1213,6 +1239,10 @@ pub struct ThunkTable {
     apcs: Vec<GuestApc>,
     globals: Vec<GlobalBlock>,
     global_ptr_next: u64,
+    locals: Vec<LocalBlock>,
+    local_ptr_next: u64,
+    local_seq: u64,
+    process_affinity: u64,
 }
 
 impl ThunkTable {
@@ -1272,6 +1302,10 @@ impl ThunkTable {
             apcs: Vec::new(),
             globals: Vec::new(),
             global_ptr_next: GLOBAL_PTR_BASE,
+            locals: Vec::new(),
+            local_ptr_next: LOCAL_PTR_BASE,
+            local_seq: 0,
+            process_affinity: AFFINITY_SYSTEM_MASK,
         })
     }
 
@@ -1450,6 +1484,10 @@ impl ThunkTable {
                 HostFn::VerifyVersionInfoW => Action::VerifyVersionInfoW,
                 HostFn::GlobalAlloc => Action::GlobalAlloc,
                 HostFn::GlobalLock => Action::GlobalLock,
+                HostFn::GlobalUnlock => Action::GlobalUnlock,
+                HostFn::LocalAlloc => Action::LocalAlloc,
+                HostFn::GetProcessAffinityMask => Action::GetProcessAffinityMask,
+                HostFn::SetProcessAffinityMask => Action::SetProcessAffinityMask,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1654,6 +1692,10 @@ impl ThunkTable {
             Action::VerifyVersionInfoW => self.verify_version_info_w(args, mem_base, mem),
             Action::GlobalAlloc => self.global_alloc(args),
             Action::GlobalLock => self.global_lock(args.rcx),
+            Action::GlobalUnlock => self.global_unlock(args.rcx),
+            Action::LocalAlloc => self.local_alloc(args),
+            Action::GetProcessAffinityMask => self.get_process_affinity_mask(args, mem_base, mem),
+            Action::SetProcessAffinityMask => self.set_process_affinity_mask(args),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -2135,6 +2177,18 @@ impl ThunkTable {
                 ),
                 HostFn::GlobalLock => out.push_str(
                     "      g->gpr[0] = host_global_lock(g->gpr[1]);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GlobalUnlock => out.push_str(
+                    "      g->gpr[0] = host_global_unlock(g->gpr[1]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::LocalAlloc => out.push_str(
+                    "      g->gpr[0] = host_local_alloc(g->gpr[1], g->gpr[2]);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::GetProcessAffinityMask => out.push_str(
+                    "      g->gpr[0] = host_get_process_affinity_mask(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::SetProcessAffinityMask => out.push_str(
+                    "      g->gpr[0] = host_set_process_affinity_mask(g->gpr[1], g->gpr[2]);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -2619,10 +2673,15 @@ impl ThunkTable {
         1
     }
 
-    /// Frees no local memory: 0 returns 0 and preserves last error; any other
-    /// pointer is returned and sets `ERROR_INVALID_HANDLE`.
+    /// Frees a recorded `LocalAlloc` block and returns 0 preserving last
+    /// error. 0 returns 0 and preserves last error; any other unknown pointer
+    /// or handle is returned and sets `ERROR_INVALID_HANDLE`.
     fn local_free(&mut self, handle: u64) -> u64 {
         if handle == 0 {
+            return 0;
+        }
+        if let Some(index) = self.locals.iter().position(|block| block.handle == handle) {
+            self.locals.remove(index);
             return 0;
         }
         teb::set_last_error(ERROR_INVALID_HANDLE);
@@ -2786,18 +2845,118 @@ impl ThunkTable {
             ptr
         };
         self.global_ptr_next = next;
-        self.globals.push(GlobalBlock { handle, ptr, size: bytes });
+        self.globals.push(GlobalBlock { handle, ptr, size: bytes, locks: 0 });
         handle
     }
 
     /// Returns the synthetic pointer for a recorded global handle while
-    /// preserving last error. An unknown handle sets `ERROR_INVALID_HANDLE`.
+    /// preserving last error, and raises its lock count by one. An unknown
+    /// handle sets `ERROR_INVALID_HANDLE`.
     fn global_lock(&mut self, handle: u64) -> u64 {
-        let Some(block) = self.globals.iter().find(|block| block.handle == handle) else {
+        let Some(block) = self.globals.iter_mut().find(|block| block.handle == handle) else {
             teb::set_last_error(ERROR_INVALID_HANDLE);
             return 0;
         };
+        block.locks = block.locks.saturating_add(1);
         block.ptr
+    }
+
+    /// Lowers the lock count of a recorded global block. A moveable block
+    /// returns 1 while still locked and 0 once unlocked. A fixed block
+    /// (handle equal to its pointer) returns 0. Both preserve last error.
+    /// Unlocking a block whose count is 0 returns 0 with `ERROR_NOT_LOCKED`.
+    /// An unknown handle returns 0 with `ERROR_INVALID_HANDLE`.
+    fn global_unlock(&mut self, handle: u64) -> u64 {
+        let Some(block) = self.globals.iter_mut().find(|block| block.handle == handle) else {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        if block.locks == 0 {
+            teb::set_last_error(ERROR_NOT_LOCKED);
+            return 0;
+        }
+        block.locks -= 1;
+        if block.handle == block.ptr {
+            return 0;
+        }
+        u64::from(block.locks > 0)
+    }
+
+    /// Records one synthetic local block and returns its handle without
+    /// changing last error. Fixed blocks use the pointer as the handle;
+    /// moveable blocks get a separate handle. Same narrow rules as
+    /// `GlobalAlloc`: bad flags or zero size set `ERROR_INVALID_PARAMETER`;
+    /// a full table or overflow sets `ERROR_NOT_ENOUGH_MEMORY`.
+    fn local_alloc(&mut self, args: GuestArgs) -> u64 {
+        let flags = args.rcx as u32;
+        let size = args.rdx;
+        if flags & !LMEM_FLAGS != 0 || size == 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if self.locals.len() >= LOCAL_CAP {
+            teb::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        let Some(bytes) = size.checked_add(LOCAL_ALIGN - 1).map(|n| n & !(LOCAL_ALIGN - 1)) else {
+            teb::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        };
+        let ptr = self.local_ptr_next;
+        let Some(next) = ptr.checked_add(bytes) else {
+            teb::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        };
+        let handle = if flags & LMEM_MOVEABLE != 0 {
+            LOCAL_HANDLE_BASE + self.local_seq
+        } else {
+            ptr
+        };
+        self.local_ptr_next = next;
+        self.local_seq += 1;
+        self.locals.push(LocalBlock { handle, ptr, size: bytes });
+        handle
+    }
+
+    /// Writes the recorded process affinity mask and the fixed one-processor
+    /// system mask for the current-process pseudo-handle and returns 1
+    /// preserving last error. Another process handle sets
+    /// `ERROR_INVALID_HANDLE`; a bad output pointer sets
+    /// `ERROR_INVALID_PARAMETER`.
+    fn get_process_affinity_mask(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if args.rcx != CURRENT_PROCESS {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let Some(process_off) = guest_off(mem_base, mem.len(), args.rdx, 8) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let Some(system_off) = guest_off(mem_base, mem.len(), args.r8, 8) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        mem[process_off..process_off + 8].copy_from_slice(&self.process_affinity.to_le_bytes());
+        mem[system_off..system_off + 8].copy_from_slice(&AFFINITY_SYSTEM_MASK.to_le_bytes());
+        1
+    }
+
+    /// Records a process affinity mask that is a non-empty subset of the
+    /// fixed system mask and returns 1 preserving last error. Another process
+    /// handle sets `ERROR_INVALID_HANDLE`; a zero mask or bits outside the
+    /// system mask set `ERROR_INVALID_PARAMETER`.
+    fn set_process_affinity_mask(&mut self, args: GuestArgs) -> u64 {
+        if args.rcx != CURRENT_PROCESS {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let mask = args.rdx;
+        if mask == 0 || mask & !AFFINITY_SYSTEM_MASK != 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        self.process_affinity = mask;
+        1
     }
 
     fn virtual_alloc(&mut self, args: GuestArgs) -> u64 {
@@ -4543,6 +4702,10 @@ enum Action {
     VerifyVersionInfoW,
     GlobalAlloc,
     GlobalLock,
+    GlobalUnlock,
+    LocalAlloc,
+    GetProcessAffinityMask,
+    SetProcessAffinityMask,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -5044,6 +5207,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_slist_support());
     out.push_str(&emit_cleanup_support());
     out.push_str(&emit_ver_global_support());
+    out.push_str(&emit_affinity_support());
     out
 }
 
@@ -7453,9 +7617,19 @@ static uint64_t host_unregister_wait_ex(Guest* g) {{
   host_wait_flags[found] = host_wait_flags[last];
   return 1;
 }}
+static uint64_t host_local_handles[{lcap}];
+static int host_local_n;
+static uint64_t host_local_next = {lbase}ull;
 static uint64_t host_local_free(uint64_t handle) {{
   host_io_error = 0;
   if (handle == 0) return 0;
+  for (int i = 0; i < host_local_n; i++) {{
+    if (host_local_handles[i] == handle) {{
+      int last = --host_local_n;
+      host_local_handles[i] = host_local_handles[last];
+      return 0;
+    }}
+  }}
   host_io_error = {bad_handle};
   return handle;
 }}
@@ -7485,6 +7659,8 @@ static uint64_t host_queue_user_apc(Guest* g) {{
         current = CURRENT_THREAD,
         tbase = THREAD_HANDLE_BASE,
         tend = THREAD_HANDLE_BASE + THREAD_CAP as u64,
+        lcap = LOCAL_CAP,
+        lbase = LOCAL_PTR_BASE,
     )
 }
 
@@ -7561,6 +7737,7 @@ static uint64_t host_verify_version_info_w(Guest* g) {{
 }}
 static uint64_t host_global_handles[{gcap}];
 static uint64_t host_global_ptrs[{gcap}];
+static uint32_t host_global_locks[{gcap}];
 static int host_global_n;
 static uint64_t host_global_next = {gbase}ull;
 static uint64_t host_global_alloc(uint64_t raw_flags, uint64_t size) {{
@@ -7577,13 +7754,17 @@ static uint64_t host_global_alloc(uint64_t raw_flags, uint64_t size) {{
   if ((flags & {moveable}ull) != 0) handle = {hbase}ull + (uint64_t)i;
   host_global_handles[i] = handle;
   host_global_ptrs[i] = ptr;
+  host_global_locks[i] = 0;
   host_global_next = ptr + bytes;
   return handle;
 }}
 static uint64_t host_global_lock(uint64_t handle) {{
   host_io_error = 0;
   for (int i = 0; i < host_global_n; i++) {{
-    if (host_global_handles[i] == handle) return host_global_ptrs[i];
+    if (host_global_handles[i] == handle) {{
+      if (host_global_locks[i] != 0xFFFFFFFFu) host_global_locks[i]++;
+      return host_global_ptrs[i];
+    }}
   }}
   host_io_error = {bad_handle};
   return 0;
@@ -7614,6 +7795,75 @@ static uint64_t host_global_lock(uint64_t handle) {{
         hbase = GLOBAL_HANDLE_BASE,
         gbase = GLOBAL_PTR_BASE,
         bad_handle = ERROR_INVALID_HANDLE,
+    )
+}
+
+fn emit_affinity_support() -> String {
+    format!(
+        r#"static uint64_t host_global_unlock(uint64_t handle) {{
+  host_io_error = 0;
+  for (int i = 0; i < host_global_n; i++) {{
+    if (host_global_handles[i] == handle) {{
+      if (host_global_locks[i] == 0) {{ host_io_error = {not_locked}; return 0; }}
+      host_global_locks[i]--;
+      if (host_global_handles[i] == host_global_ptrs[i]) return 0;
+      return host_global_locks[i] > 0 ? 1 : 0;
+    }}
+  }}
+  host_io_error = {bad_handle};
+  return 0;
+}}
+static uint64_t host_local_seq;
+static uint64_t host_local_alloc(uint64_t raw_flags, uint64_t size) {{
+  host_io_error = 0;
+  uint32_t flags = (uint32_t)raw_flags;
+  if ((flags & ~{lflags}u) != 0 || size == 0) {{ host_io_error = {bad}; return 0; }}
+  if (host_local_n >= {lcap}) {{ host_io_error = {oom}; return 0; }}
+  if (size > {max_size}ull) {{ host_io_error = {oom}; return 0; }}
+  uint64_t bytes = (size + {am1}ull) & ~{am1}ull;
+  uint64_t ptr = host_local_next;
+  if (ptr + bytes < ptr) {{ host_io_error = {oom}; return 0; }}
+  int i = host_local_n++;
+  uint64_t handle = ptr;
+  if ((flags & {moveable}ull) != 0) handle = {lhbase}ull + host_local_seq;
+  host_local_seq++;
+  host_local_handles[i] = handle;
+  host_local_next = ptr + bytes;
+  return handle;
+}}
+static uint64_t host_process_affinity = {amask}ull;
+static uint64_t host_get_process_affinity_mask(Guest* g) {{
+  host_io_error = 0;
+  if (g->gpr[1] != {current_process}ull) {{ host_io_error = {bad_handle}; return 0; }}
+  uint64_t process_off;
+  uint64_t system_off;
+  if (!host_range(g, g->gpr[2], 8, &process_off)) {{ host_io_error = {bad}; return 0; }}
+  if (!host_range(g, g->gpr[8], 8, &system_off)) {{ host_io_error = {bad}; return 0; }}
+  uint64_t system_mask = {amask}ull;
+  memcpy(g->mem + process_off, &host_process_affinity, 8);
+  memcpy(g->mem + system_off, &system_mask, 8);
+  return 1;
+}}
+static uint64_t host_set_process_affinity_mask(uint64_t process, uint64_t mask) {{
+  host_io_error = 0;
+  if (process != {current_process}ull) {{ host_io_error = {bad_handle}; return 0; }}
+  if (mask == 0 || (mask & ~{amask}ull) != 0) {{ host_io_error = {bad}; return 0; }}
+  host_process_affinity = mask;
+  return 1;
+}}
+"#,
+        not_locked = ERROR_NOT_LOCKED,
+        bad_handle = ERROR_INVALID_HANDLE,
+        bad = ERROR_INVALID_PARAMETER,
+        oom = ERROR_NOT_ENOUGH_MEMORY,
+        lflags = LMEM_FLAGS,
+        lcap = LOCAL_CAP,
+        max_size = u64::MAX - (LOCAL_ALIGN - 1),
+        am1 = LOCAL_ALIGN - 1,
+        moveable = LMEM_MOVEABLE,
+        lhbase = LOCAL_HANDLE_BASE,
+        amask = AFFINITY_SYSTEM_MASK,
+        current_process = CURRENT_PROCESS,
     )
 }
 
@@ -7796,6 +8046,10 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "VerifyVersionInfoW") => HostFn::VerifyVersionInfoW,
         ("kernel32" | "kernelbase", "GlobalAlloc") => HostFn::GlobalAlloc,
         ("kernel32" | "kernelbase", "GlobalLock") => HostFn::GlobalLock,
+        ("kernel32" | "kernelbase", "GlobalUnlock") => HostFn::GlobalUnlock,
+        ("kernel32" | "kernelbase", "LocalAlloc") => HostFn::LocalAlloc,
+        ("kernel32" | "kernelbase", "GetProcessAffinityMask") => HostFn::GetProcessAffinityMask,
+        ("kernel32" | "kernelbase", "SetProcessAffinityMask") => HostFn::SetProcessAffinityMask,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -12096,6 +12350,62 @@ fn ver_global_code() -> Vec<u8> {
     a.ret_42(fail)
 }
 
+/// IAT base of [`guest_program_affinity`].
+pub const AFFINITY_IAT: u32 = 0x2050;
+/// KERNEL32 names imported by [`guest_program_affinity`], in call order.
+pub const AFFINITY_NAMES: &[&str] = &[
+    "GlobalUnlock",
+    "LocalAlloc",
+    "GetProcessAffinityMask",
+    "SetProcessAffinityMask",
+];
+/// `.data` process affinity mask written by `GetProcessAffinityMask`.
+pub const AFFINITY_PROCESS_RVA: u32 = 0x3000;
+/// `.data` system affinity mask written by `GetProcessAffinityMask`.
+pub const AFFINITY_SYSTEM_RVA: u32 = 0x3008;
+
+/// Synthetic program that checks an unlock of an unknown global handle, a
+/// fixed local allocation, and the fixed one-processor affinity masks.
+pub fn guest_program_affinity() -> Vec<u8> {
+    build_guest("KERNEL32.dll", AFFINITY_NAMES, &affinity_code(), &[], &[])
+}
+
+fn affinity_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| AFFINITY_IAT + index * 8;
+
+    // GlobalUnlock(0) returns 0 for an unknown handle.
+    a.bytes(&[0x33, 0xC9]);
+    a.call_iat(slot(0));
+    a.fail_if_rax_nonzero(&mut fail);
+
+    // LocalAlloc(LMEM_ZEROINIT, 32) returns the first fixed local pointer.
+    a.mov_imm32(false, 1, LMEM_ZEROINIT);
+    a.mov_imm32(false, 2, 32);
+    a.call_iat(slot(1));
+    a.cmp_rax_u64(LOCAL_PTR_BASE, &mut fail);
+
+    // GetProcessAffinityMask writes 1 and 1 for the current process.
+    a.mov_rcx_u64(CURRENT_PROCESS);
+    a.lea(0x15, AFFINITY_PROCESS_RVA);
+    a.lea_rex(0x4C, 0x05, AFFINITY_SYSTEM_RVA);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_rax_rip(AFFINITY_PROCESS_RVA);
+    a.cmp_rax_u64(AFFINITY_SYSTEM_MASK, &mut fail);
+    a.mov_rax_rip(AFFINITY_SYSTEM_RVA);
+    a.cmp_rax_u64(AFFINITY_SYSTEM_MASK, &mut fail);
+
+    // SetProcessAffinityMask(current process, 1) returns 1.
+    a.mov_rcx_u64(CURRENT_PROCESS);
+    a.mov_imm32(false, 2, AFFINITY_SYSTEM_MASK as u32);
+    a.call_iat(slot(3));
+    a.cmp_rax_i8(1, &mut fail);
+
+    a.ret_42(fail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16342,6 +16652,146 @@ mod tests {
         assert!(c.contains("host_verify_version_info_w(g)"));
         assert!(c.contains("host_global_alloc(g->gpr[1], g->gpr[2])"));
         assert!(c.contains("host_global_lock(g->gpr[1])"));
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn affinity_thunks_unlock_globals_allocate_locally_and_fix_masks() {
+        let _reset = ResetLastError;
+        let file = guest_program_affinity();
+        assert!(affinity_code().len() <= 0x400, "code {}", affinity_code().len());
+        assert_eq!(import_names(&file), AFFINITY_NAMES);
+        let img = pe64::parse(&file).unwrap();
+        let report = parse_import_report(&img, &file);
+        assert_eq!(report.imports.dlls[0].iat_rva, AFFINITY_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let unlock = |handle: u64| GuestArgs { rcx: handle, ..GuestArgs::default() };
+        let alloc = |flags: u32, size: u64| GuestArgs {
+            rcx: u64::from(flags),
+            rdx: size,
+            ..GuestArgs::default()
+        };
+
+        // Unknown handles return 0 with ERROR_INVALID_HANDLE.
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(AFFINITY_IAT, unlock(0), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+
+        // A moveable block locked twice unlocks to 1, then 0, then not locked.
+        table.globals.push(GlobalBlock { handle: GLOBAL_HANDLE_BASE, ptr: GLOBAL_PTR_BASE, size: 64, locks: 2 });
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(AFFINITY_IAT, unlock(GLOBAL_HANDLE_BASE), base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(AFFINITY_IAT, unlock(GLOBAL_HANDLE_BASE), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(AFFINITY_IAT, unlock(GLOBAL_HANDLE_BASE), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_NOT_LOCKED);
+
+        // A fixed block returns 0 once unlocked and preserves last error.
+        let fixed_ptr = GLOBAL_PTR_BASE + 64;
+        table.globals.push(GlobalBlock { handle: fixed_ptr, ptr: fixed_ptr, size: 32, locks: 1 });
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(AFFINITY_IAT, unlock(fixed_ptr), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.globals[1].locks, 0);
+
+        // LocalAlloc records aligned blocks and preserves last error.
+        teb::set_last_error(7);
+        assert_eq!(
+            table.invoke(AFFINITY_IAT + 8, alloc(LMEM_ZEROINIT, 32), base, &mut mem),
+            LOCAL_PTR_BASE
+        );
+        assert_eq!(teb::get_last_error(), 7);
+        teb::set_last_error(7);
+        assert_eq!(
+            table.invoke(AFFINITY_IAT + 8, alloc(LMEM_MOVEABLE | LMEM_ZEROINIT, 17), base, &mut mem),
+            LOCAL_HANDLE_BASE + 1
+        );
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.locals.len(), 2);
+        assert_eq!(table.locals[1].ptr, LOCAL_PTR_BASE + 32);
+        assert_eq!(table.locals[1].size, 32);
+        for (flags, size) in [(1u32, 8u64), (0x80, 8), (LMEM_ZEROINIT, 0)] {
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(AFFINITY_IAT + 8, alloc(flags, size), base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        }
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(AFFINITY_IAT + 8, alloc(LMEM_ZEROINIT, u64::MAX), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_NOT_ENOUGH_MEMORY);
+
+        // LocalFree releases a recorded local block and returns 0. Handles of
+        // freed moveable blocks are not reused.
+        teb::set_last_error(7);
+        let freed = table.local_free(LOCAL_HANDLE_BASE + 1);
+        assert_eq!(freed, 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.local_free(LOCAL_PTR_BASE), 0);
+        assert!(table.locals.is_empty());
+        assert_eq!(
+            table.invoke(AFFINITY_IAT + 8, alloc(LMEM_MOVEABLE, 8), base, &mut mem),
+            LOCAL_HANDLE_BASE + 2
+        );
+        teb::set_last_error(7);
+        assert_eq!(table.local_free(0x1234), 0x1234);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+
+        // The local table caps at LOCAL_CAP.
+        while table.locals.len() < LOCAL_CAP {
+            assert_ne!(table.invoke(AFFINITY_IAT + 8, alloc(LMEM_ZEROINIT, 1), base, &mut mem), 0);
+        }
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(AFFINITY_IAT + 8, alloc(LMEM_ZEROINIT, 1), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_NOT_ENOUGH_MEMORY);
+
+        // GetProcessAffinityMask writes the recorded process mask and the
+        // fixed system mask.
+        let process_mask = base + u64::from(AFFINITY_PROCESS_RVA);
+        let system_mask = base + u64::from(AFFINITY_SYSTEM_RVA);
+        let get = GuestArgs { rcx: CURRENT_PROCESS, rdx: process_mask, r8: system_mask, ..GuestArgs::default() };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(AFFINITY_IAT + 16, get, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u64(base, &mem, process_mask), Some(AFFINITY_SYSTEM_MASK));
+        assert_eq!(read_u64(base, &mem, system_mask), Some(AFFINITY_SYSTEM_MASK));
+        teb::set_last_error(7);
+        let wrong = GuestArgs { rcx: 0, ..get };
+        assert_eq!(table.invoke(AFFINITY_IAT + 16, wrong, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        for bad in [
+            GuestArgs { rdx: 0, ..get },
+            GuestArgs { r8: 0, ..get },
+            GuestArgs { rdx: base + 0x3FFC, ..get },
+            GuestArgs { r8: base + 0x3FFC, ..get },
+        ] {
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(AFFINITY_IAT + 16, bad, base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        }
+
+        // SetProcessAffinityMask accepts a non-empty subset of the system mask.
+        let set = |process: u64, mask: u64| GuestArgs { rcx: process, rdx: mask, ..GuestArgs::default() };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(AFFINITY_IAT + 24, set(CURRENT_PROCESS, 1), base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        for mask in [0u64, 2, 3, u64::MAX] {
+            teb::set_last_error(7);
+            assert_eq!(table.invoke(AFFINITY_IAT + 24, set(CURRENT_PROCESS, mask), base, &mut mem), 0);
+            assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        }
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(AFFINITY_IAT + 24, set(0, 1), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+
+        let c = table.emit_host_import();
+        assert!(c.contains("host_global_unlock(g->gpr[1])"));
+        assert!(c.contains("host_local_alloc(g->gpr[1], g->gpr[2])"));
+        assert!(c.contains("host_get_process_affinity_mask(g)"));
+        assert!(c.contains("host_set_process_affinity_mask(g->gpr[1], g->gpr[2])"));
         assert!(table.log().is_empty());
     }
 }
