@@ -191,6 +191,10 @@ const LOCAL_CAP: usize = 32;
 pub const GLOBAL_HANDLE_BASE: u64 = 0x0000_0001_0000_0100;
 /// First non-fixed `LocalAlloc` handle. Later slots add their index.
 pub const LOCAL_ALLOC_BASE: u64 = 0x0000_0001_0000_0200;
+/// How many fiber pointers `DeleteFiber` records. The pointers are not run.
+const FIBER_CAP: usize = 4;
+/// Fiber pointer the synthetic guest passes to `DeleteFiber`.
+pub const FIBER_SAMPLE: u64 = 0x11;
 /// First synthetic global allocation pointer.
 pub const GLOBAL_PTR_BASE: u64 = 0x0000_0004_0000_0000;
 /// First `CreateTimerQueue` handle. Later queues add their slot index.
@@ -1057,6 +1061,8 @@ enum HostFn {
     LocalAlloc,
     GetProcessAffinityMask,
     SetProcessAffinityMask,
+    DeleteFiber,
+    ConvertFiberToThread,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1225,6 +1231,8 @@ pub struct ThunkTable {
     global_ptr_next: u64,
     locals: Vec<GlobalBlock>,
     affinity_mask: u64,
+    deleted_fibers: Vec<u64>,
+    fiber_attached: bool,
 }
 
 impl ThunkTable {
@@ -1286,6 +1294,8 @@ impl ThunkTable {
             global_ptr_next: GLOBAL_PTR_BASE,
             locals: Vec::new(),
             affinity_mask: SYSTEM_INFO_PROCESSOR_MASK,
+            deleted_fibers: Vec::new(),
+            fiber_attached: true,
         })
     }
 
@@ -1468,6 +1478,8 @@ impl ThunkTable {
                 HostFn::LocalAlloc => Action::LocalAlloc,
                 HostFn::GetProcessAffinityMask => Action::GetProcessAffinityMask,
                 HostFn::SetProcessAffinityMask => Action::SetProcessAffinityMask,
+                HostFn::DeleteFiber => Action::DeleteFiber,
+                HostFn::ConvertFiberToThread => Action::ConvertFiberToThread,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1676,6 +1688,8 @@ impl ThunkTable {
             Action::LocalAlloc => self.local_alloc(args),
             Action::GetProcessAffinityMask => self.get_process_affinity_mask(args, mem_base, mem),
             Action::SetProcessAffinityMask => self.set_process_affinity_mask(args),
+            Action::DeleteFiber => self.delete_fiber(args.rcx),
+            Action::ConvertFiberToThread => self.convert_fiber_to_thread(),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -2169,6 +2183,12 @@ impl ThunkTable {
                 ),
                 HostFn::SetProcessAffinityMask => out.push_str(
                     "      g->gpr[0] = host_set_process_affinity_mask(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::DeleteFiber => out.push_str(
+                    "      g->gpr[0] = host_delete_fiber(g->gpr[1]);\n      if (host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::ConvertFiberToThread => out.push_str(
+                    "      g->gpr[0] = host_convert_fiber_to_thread();\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -2913,6 +2933,35 @@ impl ThunkTable {
             return 0;
         }
         self.affinity_mask = args.rdx;
+        1
+    }
+
+    /// Records a fiber pointer and returns 0. The pointer is not executed, and
+    /// the host thread keeps running. A null pointer or a pointer already
+    /// recorded sets `ERROR_INVALID_PARAMETER`. A full table sets
+    /// `ERROR_NOT_ENOUGH_MEMORY`. Success preserves last error.
+    fn delete_fiber(&mut self, fiber: u64) -> u64 {
+        if fiber == 0 || self.deleted_fibers.contains(&fiber) {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if self.deleted_fibers.len() >= FIBER_CAP {
+            teb::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        self.deleted_fibers.push(fiber);
+        0
+    }
+
+    /// Clears the synthetic fiber state and returns 1 while preserving last
+    /// error. A second call sets `ERROR_INVALID_PARAMETER` and returns 0. No
+    /// host thread is created or destroyed.
+    fn convert_fiber_to_thread(&mut self) -> u64 {
+        if !self.fiber_attached {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        self.fiber_attached = false;
         1
     }
 
@@ -4663,6 +4712,8 @@ enum Action {
     LocalAlloc,
     GetProcessAffinityMask,
     SetProcessAffinityMask,
+    DeleteFiber,
+    ConvertFiberToThread,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -5164,6 +5215,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_slist_support());
     out.push_str(&emit_cleanup_support());
     out.push_str(&emit_ver_global_support());
+    out.push_str(&emit_fiber_support());
     out
 }
 
@@ -7794,6 +7846,34 @@ static uint64_t host_set_process_affinity_mask(Guest* g) {{
     )
 }
 
+fn emit_fiber_support() -> String {
+    format!(
+        r#"static uint64_t host_deleted_fibers[{cap}];
+static int host_deleted_fiber_n;
+static int host_fiber_attached = 1;
+static uint64_t host_delete_fiber(uint64_t fiber) {{
+  host_io_error = 0;
+  if (fiber == 0) {{ host_io_error = {bad}; return 0; }}
+  for (int i = 0; i < host_deleted_fiber_n; ++i) {{
+    if (host_deleted_fibers[i] == fiber) {{ host_io_error = {bad}; return 0; }}
+  }}
+  if (host_deleted_fiber_n >= {cap}) {{ host_io_error = {oom}; return 0; }}
+  host_deleted_fibers[host_deleted_fiber_n++] = fiber;
+  return 0;
+}}
+static uint64_t host_convert_fiber_to_thread(void) {{
+  host_io_error = 0;
+  if (!host_fiber_attached) {{ host_io_error = {bad}; return 0; }}
+  host_fiber_attached = 0;
+  return 1;
+}}
+"#,
+        cap = FIBER_CAP,
+        bad = ERROR_INVALID_PARAMETER,
+        oom = ERROR_NOT_ENOUGH_MEMORY,
+    )
+}
+
 fn encode_pointer(value: u64) -> u64 {
     value ^ POINTER_COOKIE
 }
@@ -7977,6 +8057,8 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "LocalAlloc") => HostFn::LocalAlloc,
         ("kernel32" | "kernelbase", "GetProcessAffinityMask") => HostFn::GetProcessAffinityMask,
         ("kernel32" | "kernelbase", "SetProcessAffinityMask") => HostFn::SetProcessAffinityMask,
+        ("kernel32" | "kernelbase", "DeleteFiber") => HostFn::DeleteFiber,
+        ("kernel32" | "kernelbase", "ConvertFiberToThread") => HostFn::ConvertFiberToThread,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -12353,6 +12435,34 @@ fn local_affinity_code() -> Vec<u8> {
     a.bytes(&[0x33, 0xD2]);
     a.call_iat(slot(3));
     a.fail_if_rax_nonzero(&mut fail);
+
+    a.ret_42(fail)
+}
+
+/// IAT base of [`guest_program_fiber`].
+pub const FIBER_IAT: u32 = 0x2040;
+/// KERNEL32 names imported by [`guest_program_fiber`], in call order.
+pub const FIBER_NAMES: &[&str] = &["DeleteFiber", "ConvertFiberToThread"];
+
+/// Synthetic program that records one fiber pointer and clears fiber state.
+/// No host thread is created or destroyed.
+pub fn guest_program_fiber() -> Vec<u8> {
+    build_guest("KERNEL32.dll", FIBER_NAMES, &fiber_code(), &[], &[])
+}
+
+fn fiber_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+
+    // DeleteFiber(0x11) records the pointer and returns 0.
+    a.mov_imm32(false, 1, FIBER_SAMPLE as u32);
+    a.call_iat(FIBER_IAT);
+    a.fail_if_rax_nonzero(&mut fail);
+
+    // ConvertFiberToThread() clears fiber state and returns 1.
+    a.bytes(&[0x33, 0xC9]);
+    a.call_iat(FIBER_IAT + 8);
+    a.fail_if_rax_zero(&mut fail);
 
     a.ret_42(fail)
 }
@@ -16751,6 +16861,67 @@ mod tests {
         assert!(c.contains("host_local_alloc(g->gpr[1], g->gpr[2])"));
         assert!(c.contains("host_get_process_affinity_mask(g)"));
         assert!(c.contains("host_set_process_affinity_mask(g)"));
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn fiber_thunks_record_a_pointer_and_clear_fiber_state() {
+        let _guard = ResetLastError;
+        let file = guest_program_fiber();
+        assert!(fiber_code().len() <= 0x400, "code {}", fiber_code().len());
+        let img = pe64::parse(&file).unwrap();
+        assert!(img.warnings.is_empty(), "{:?}", img.warnings);
+        let report = parse_import_report(&img, &file);
+        assert!(report.imports.warnings.is_empty(), "{:?}", report.imports.warnings);
+        assert_eq!(import_names(&file), FIBER_NAMES);
+        assert_eq!(report.imports.dlls[0].iat_rva, FIBER_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        assert!(table.fiber_attached);
+
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(FIBER_IAT, GuestArgs::default(), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(table.deleted_fibers.is_empty());
+
+        teb::set_last_error(7);
+        let sample = GuestArgs { rcx: FIBER_SAMPLE, ..GuestArgs::default() };
+        assert_eq!(table.invoke(FIBER_IAT, sample, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.deleted_fibers, vec![FIBER_SAMPLE]);
+
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(FIBER_IAT, sample, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.deleted_fibers.len(), 1);
+
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(FIBER_IAT, GuestArgs { rcx: 0x22, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), 7);
+        for index in 2..FIBER_CAP {
+            let ptr = 0x30 + index as u64;
+            assert_eq!(
+                table.invoke(FIBER_IAT, GuestArgs { rcx: ptr, ..GuestArgs::default() }, base, &mut mem),
+                0
+            );
+        }
+        assert_eq!(table.deleted_fibers.len(), FIBER_CAP);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(FIBER_IAT, GuestArgs { rcx: 0x99, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_NOT_ENOUGH_MEMORY);
+        assert_eq!(table.deleted_fibers.len(), FIBER_CAP);
+
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(FIBER_IAT + 8, GuestArgs::default(), base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert!(!table.fiber_attached);
+        assert_eq!(table.invoke(FIBER_IAT + 8, GuestArgs::default(), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        let c = table.emit_host_import();
+        assert!(c.contains("host_delete_fiber(g->gpr[1])"));
+        assert!(c.contains("host_convert_fiber_to_thread()"));
         assert!(table.log().is_empty());
     }
 }

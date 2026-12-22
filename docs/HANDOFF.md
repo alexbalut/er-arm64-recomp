@@ -2,7 +2,7 @@
 
 Clean-room static recompiler: Windows x86-64 / D3D12 Elden Ring to macOS Apple Silicon ARM64 / Metal. Offline single-player only. Repository: <https://github.com/alexbalut/er-arm64-recomp>. Workspace root: `/Users/alexanderbalut/games/er-arm64-recomp`. The parent `games/` directory has no `Cargo.toml`.
 
-HEAD on `origin/main` when this file was written: `cc7ec3b` (`Add pointer cookie and error mode thunks.`). Forty-one synthetic programs recompile and run. Phase 3 is in progress. The game image is unlifted. Phase 4 is unchecked. There is no title screen and no D3D12 device.
+HEAD when this file was last revised: the fiber slice (`DeleteFiber`, `ConvertFiberToThread`). Forty-nine synthetic programs recompile and run. Phase 3 is in progress. The game image is unlifted. Phase 4 is unchecked. There is no title screen and no D3D12 device. The "Other kernel32 imports" census list through `ConvertFiberToThread` is implemented. Re-read `docs/ROADMAP.md` for the live count.
 
 Read `docs/ROADMAP.md` with this file. Leave `docs/ARCHITECTURE.md` as it is.
 
@@ -10,20 +10,18 @@ Read `docs/ROADMAP.md` with this file. Leave `docs/ARCHITECTURE.md` as it is.
 
 One synthetic program, four kernel32 names, in this order:
 
-1. `CreateTimerQueueTimer`
-2. `GetLogicalProcessorInformation`
-3. `CreateTimerQueue`
-4. `InitializeSListHead`
+1. `HeapSize`
+2. `HeapQueryInformation`
+3. `HeapLock`
+4. `HeapWalk`
 
-That is the open startup line in `docs/ROADMAP.md`. After it lands, take the next small group from [Other kernel32 imports](#other-kernel32-imports) in the same order. Re-read the census before naming any group this file does not already list.
+`HeapUnlock` follows with the rest of the earlier role groups. Re-read the census before naming any group this file does not already list. Timer queues, processor info, waits, SList entries, APCs, version checks, global and local allocation, affinity masks, and fiber cleanup are already implemented. `DeleteFiber` records a pointer and does not exit the host thread. `ConvertFiberToThread` succeeds once.
 
 Narrow behavior, matching earlier thunks:
 
-- Record timer queues and timers. Do not spawn a host thread, do not arm a host timer, and do not call the guest callback. `CreateThread` already works this way.
-- `GetLogicalProcessorInformation` returns one fixed synthetic processor record, identical on the Rust side and the clang side. Do not ask the Mac for topology. Confirm the x64 struct size before writing the guest. A short buffer sets `ERROR_INSUFFICIENT_BUFFER` (122) and writes the required byte count. A bad pointer sets `ERROR_INVALID_PARAMETER` (87).
-- `InitializeSListHead` is a void API. On success, zero a writable x64 `SLIST_HEADER` (confirm the 16-byte size) and return 0 in `rax` without changing last error. A short pointer sets 87 and returns 0.
 - Success paths must not clobber last error. When success returns 0, use the `host_io_error` pattern and copy it only when it is non-zero.
-- Pick handle bases that do not collide with values already in `crates/runtime/src/imports.rs` (heap `0x10`, window `0x30`, events `0x60`, std handles `0x70`–`0x72`, console `0x80`, duplicates `0xB0`–`0xB3`, vectored handlers `0xC0`).
+- Pick handle bases that do not collide with values already in `crates/runtime/src/imports.rs` (heap `0x10`, window `0x30`, events `0x60`, std handles `0x70`–`0x72`, threads `0x90`, pipes `0xA0`, duplicates `0xB0`, vectored handlers `0xC0`, timer queues `0xD0`, timers `0xE0`, waits `0xF0`, global handles `0x100`, local handles `0x200`).
+- Do not spawn a host thread and do not call a guest callback.
 
 ## Hard rules
 
@@ -125,40 +123,11 @@ cargo check -p runtime --offline
 
 ### Other kernel32 imports
 
-Do these after the next slice, in this order, about four related names per program:
-
-- `IsProcessorFeaturePresent`
-- `ChangeTimerQueueTimer`
-- `GetNativeSystemInfo`
-- `GetNumaHighestNodeNumber`
-- `RegisterWaitForSingleObject`
-- `DeleteTimerQueueTimer`
-- `UnregisterWait`
-- `GetVersionExW`
-- `InterlockedPopEntrySList`
-- `InterlockedPushEntrySList`
-- `InterlockedFlushSList`
-- `QueryDepthSList`
-- `UnregisterWaitEx`
-- `LocalFree`
-- `GetSystemInfo`
-- `QueueUserAPC`
-- `VerSetConditionMask`
-- `VerifyVersionInfoW`
-- `GlobalAlloc`
-- `GlobalLock`
-- `GlobalUnlock`
-- `LocalAlloc`
-- `GetProcessAffinityMask`
-- `SetProcessAffinityMask`
-- `DeleteFiber`
-- `ConvertFiberToThread`
-
-Keep the same narrow style: record waits, do not run APCs, do not create fibers, and use a fixed processor and version record so Rust and clang match.
+Implemented through `ConvertFiberToThread`. `DeleteFiber` records a pointer and does not exit the host thread. `ConvertFiberToThread` succeeds once.
 
 ### Earlier role groups, still open
 
-These were skipped while the startup tail moved forward. Fill them after the list above, still one small program per commit.
+Fill these next, one small program per commit. Start with `HeapSize`, `HeapQueryInformation`, `HeapLock`, and `HeapWalk`.
 
 Heap (5): `HeapSize`, `HeapQueryInformation`, `HeapLock`, `HeapWalk`, `HeapUnlock`.
 
