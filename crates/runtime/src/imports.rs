@@ -272,6 +272,9 @@ const FILE_END: u32 = 2;
 const FILE_READ_CAP: usize = 4096;
 const NAME_CAP: usize = 259;
 const HEAP_ALIGN: u64 = 16;
+const HEAP_ENTRY_CB: u64 = 40;
+const PROCESS_HEAP_ENTRY_BUSY: u16 = 4;
+const ERROR_NO_MORE_ITEMS: u32 = 259;
 const CS_SIZE: u64 = 40;
 const STARTUPINFO_CB: u32 = 104;
 const WNDCLASSEX_CB: u32 = 80;
@@ -1063,6 +1066,10 @@ enum HostFn {
     SetProcessAffinityMask,
     DeleteFiber,
     ConvertFiberToThread,
+    HeapSize,
+    HeapQueryInformation,
+    HeapLock,
+    HeapWalk,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -1079,16 +1086,19 @@ enum HostFn {
 struct HeapState {
     next: u64,
     blocks: Vec<HeapBlock>,
+    locks: u32,
+    walk: usize,
 }
 
 impl HeapState {
     fn fresh() -> Self {
-        Self { next: HEAP_BASE, blocks: Vec::new() }
+        Self { next: HEAP_BASE, blocks: Vec::new(), locks: 0, walk: 0 }
     }
 }
 
 struct HeapBlock {
     ptr: u64,
+    size: u64,
     live: bool,
 }
 
@@ -1480,6 +1490,10 @@ impl ThunkTable {
                 HostFn::SetProcessAffinityMask => Action::SetProcessAffinityMask,
                 HostFn::DeleteFiber => Action::DeleteFiber,
                 HostFn::ConvertFiberToThread => Action::ConvertFiberToThread,
+                HostFn::HeapSize => Action::HeapSize,
+                HostFn::HeapQueryInformation => Action::HeapQueryInformation,
+                HostFn::HeapLock => Action::HeapLock,
+                HostFn::HeapWalk => Action::HeapWalk,
                 HostFn::RegisterClassExW => Action::RegisterClassExW,
                 HostFn::CreateWindowExW => Action::CreateWindowExW,
                 HostFn::PeekMessageW => Action::PeekMessageW,
@@ -1690,6 +1704,10 @@ impl ThunkTable {
             Action::SetProcessAffinityMask => self.set_process_affinity_mask(args),
             Action::DeleteFiber => self.delete_fiber(args.rcx),
             Action::ConvertFiberToThread => self.convert_fiber_to_thread(),
+            Action::HeapSize => self.heap_size(args),
+            Action::HeapQueryInformation => self.heap_query_information(args, mem_base, mem),
+            Action::HeapLock => self.heap_lock(args),
+            Action::HeapWalk => self.heap_walk(args, mem_base, mem),
             Action::RegisterClassExW => self.register_class(args, mem_base, mem),
             Action::CreateWindowExW => self.create_window(args, mem_base, mem),
             Action::PeekMessageW => peek_message(mem_base, mem, args.rcx),
@@ -2189,6 +2207,18 @@ impl ThunkTable {
                 ),
                 HostFn::ConvertFiberToThread => out.push_str(
                     "      g->gpr[0] = host_convert_fiber_to_thread();\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::HeapSize => out.push_str(
+                    "      g->gpr[0] = host_heap_size(g->gpr[1], (uint32_t)g->gpr[2], g->gpr[8]);\n      if (g->gpr[0] == ~0ull) host_last_error = host_io_error;\n",
+                ),
+                HostFn::HeapQueryInformation => out.push_str(
+                    "      g->gpr[0] = host_heap_query(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::HeapLock => out.push_str(
+                    "      g->gpr[0] = host_heap_lock(g->gpr[1]);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
+                ),
+                HostFn::HeapWalk => out.push_str(
+                    "      g->gpr[0] = host_heap_walk(g);\n      if (g->gpr[0] == 0 && host_io_error != 0) host_last_error = host_io_error;\n",
                 ),
                 HostFn::RegisterClassExW => out.push_str(&format!(
                     "      g->gpr[0] = host_register_class(g, g->gpr[1]) ? {CLASS_ATOM}ull : 0;\n      if (g->gpr[0] == 0) host_last_error = {ERROR_INVALID_PARAMETER};\n"
@@ -2965,6 +2995,111 @@ impl ThunkTable {
         1
     }
 
+    /// Returns the aligned size of a live process-heap block. A heap other than
+    /// the process heap sets `ERROR_INVALID_HANDLE` and returns `u64::MAX`. A
+    /// non-zero flag or an unknown pointer sets `ERROR_INVALID_PARAMETER` and
+    /// returns `u64::MAX`. Success preserves last error.
+    fn heap_size(&mut self, args: GuestArgs) -> u64 {
+        if args.rcx != HEAP_HANDLE {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return u64::MAX;
+        }
+        if args.rdx as u32 != 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return u64::MAX;
+        }
+        match self.heap.blocks.iter().find(|block| block.live && block.ptr == args.r8) {
+            Some(block) => block.size,
+            None => {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                u64::MAX
+            }
+        }
+    }
+
+    /// Writes a standard-heap compatibility value of 0. Class 0 is the only
+    /// class. A short buffer sets `ERROR_INSUFFICIENT_BUFFER` and, when the
+    /// return-length pointer is present, writes 4. A bad heap sets
+    /// `ERROR_INVALID_HANDLE`. Any other bad argument sets
+    /// `ERROR_INVALID_PARAMETER` and writes nothing. Success preserves last error.
+    fn heap_query_information(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if args.rcx != HEAP_HANDLE {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if args.rdx as u32 != 0 {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let Some(retlen) = read_u64(mem_base, mem, args.rsp.wrapping_add(0x20)) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let short = args.r8 == 0 || args.r9 < 4;
+        if short {
+            if retlen != 0 && write_u64(mem_base, mem, retlen, 4).is_none() {
+                teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            teb::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        if guest_off(mem_base, mem.len(), args.r8, 4).is_none()
+            || (retlen != 0 && guest_off(mem_base, mem.len(), retlen, 8).is_none())
+        {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let _ = write_u32(mem_base, mem, args.r8, 0);
+        if retlen != 0 {
+            let _ = write_u64(mem_base, mem, retlen, 4);
+        }
+        1
+    }
+
+    /// Records one process-heap lock and returns 1 while preserving last error.
+    /// No host lock is taken. A different heap sets `ERROR_INVALID_HANDLE`.
+    fn heap_lock(&mut self, args: GuestArgs) -> u64 {
+        if args.rcx != HEAP_HANDLE {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        self.heap.locks = self.heap.locks.saturating_add(1);
+        1
+    }
+
+    /// Writes the next live process-heap block into a 40-byte
+    /// `PROCESS_HEAP_ENTRY` and returns 1. A zero `lpData` restarts the walk.
+    /// Dead blocks are skipped. The end of the walk sets `ERROR_NO_MORE_ITEMS`
+    /// and leaves the entry unchanged. A bad heap sets `ERROR_INVALID_HANDLE`.
+    /// A short entry sets `ERROR_INVALID_PARAMETER`.
+    fn heap_walk(&mut self, args: GuestArgs, mem_base: u64, mem: &mut [u8]) -> u64 {
+        if args.rcx != HEAP_HANDLE {
+            teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let Some(off) = guest_off(mem_base, mem.len(), args.rdx, HEAP_ENTRY_CB) else {
+            teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let data = u64::from_le_bytes(mem[off..off + 8].try_into().unwrap());
+        if data == 0 {
+            self.heap.walk = 0;
+        }
+        let Some(index) = (self.heap.walk..self.heap.blocks.len()).find(|index| self.heap.blocks[*index].live) else {
+            teb::set_last_error(ERROR_NO_MORE_ITEMS);
+            return 0;
+        };
+        let ptr = self.heap.blocks[index].ptr;
+        let size = self.heap.blocks[index].size as u32;
+        mem[off..off + HEAP_ENTRY_CB as usize].fill(0);
+        mem[off..off + 8].copy_from_slice(&ptr.to_le_bytes());
+        mem[off + 8..off + 12].copy_from_slice(&size.to_le_bytes());
+        mem[off + 14..off + 16].copy_from_slice(&PROCESS_HEAP_ENTRY_BUSY.to_le_bytes());
+        self.heap.walk = index + 1;
+        1
+    }
+
     fn virtual_alloc(&mut self, args: GuestArgs) -> u64 {
         let flags = args.r8;
         if args.rdx == 0 || (flags & (MEM_COMMIT | MEM_RESERVE)) == 0 {
@@ -3017,7 +3152,7 @@ impl ThunkTable {
             return 0;
         };
         self.heap.next = next;
-        self.heap.blocks.push(HeapBlock { ptr, live: true });
+        self.heap.blocks.push(HeapBlock { ptr, size: bytes, live: true });
         ptr
     }
 
@@ -4714,6 +4849,10 @@ enum Action {
     SetProcessAffinityMask,
     DeleteFiber,
     ConvertFiberToThread,
+    HeapSize,
+    HeapQueryInformation,
+    HeapLock,
+    HeapWalk,
     RegisterClassExW,
     CreateWindowExW,
     PeekMessageW,
@@ -5216,6 +5355,7 @@ static uint64_t host_module_file_name(Guest* g, uint64_t module, uint64_t buf, u
     out.push_str(&emit_cleanup_support());
     out.push_str(&emit_ver_global_support());
     out.push_str(&emit_fiber_support());
+    out.push_str(&emit_heap_info_support());
     out
 }
 
@@ -7874,6 +8014,80 @@ static uint64_t host_convert_fiber_to_thread(void) {{
     )
 }
 
+fn emit_heap_info_support() -> String {
+    format!(
+        r#"static int host_heap_locks;
+static int host_heap_walk_pos;
+static uint64_t host_heap_size(uint64_t heap, uint32_t flags, uint64_t ptr) {{
+  host_io_error = 0;
+  if (heap != {heap}ull) {{ host_io_error = {bad_handle}; return ~0ull; }}
+  if (flags != 0) {{ host_io_error = {bad}; return ~0ull; }}
+  int i = host_heap_find(ptr);
+  if (i < 0) {{ host_io_error = {bad}; return ~0ull; }}
+  return host_heap_blocks[i].size;
+}}
+static uint64_t host_heap_query(Guest* g) {{
+  host_io_error = 0;
+  if (g->gpr[1] != {heap}ull) {{ host_io_error = {bad_handle}; return 0; }}
+  if ((uint32_t)g->gpr[2] != 0) {{ host_io_error = {bad}; return 0; }}
+  uint64_t retlen = 0;
+  if (!host_read_u64(g, g->gpr[4] + 0x20ull, &retlen)) {{ host_io_error = {bad}; return 0; }}
+  int short_buf = g->gpr[8] == 0 || g->gpr[9] < 4ull;
+  if (short_buf) {{
+    if (retlen != 0 && !host_write_u64(g, retlen, 4)) {{ host_io_error = {bad}; return 0; }}
+    host_io_error = {short_buf};
+    return 0;
+  }}
+  uint64_t off = 0, ignore = 0;
+  if (!host_range(g, g->gpr[8], 4, &off) || (retlen != 0 && !host_range(g, retlen, 8, &ignore))) {{
+    host_io_error = {bad};
+    return 0;
+  }}
+  uint32_t zero = 0;
+  memcpy(g->mem + off, &zero, 4);
+  if (retlen != 0 && !host_write_u64(g, retlen, 4)) {{ host_io_error = {bad}; return 0; }}
+  return 1;
+}}
+static uint64_t host_heap_lock(uint64_t heap) {{
+  host_io_error = 0;
+  if (heap != {heap}ull) {{ host_io_error = {bad_handle}; return 0; }}
+  host_heap_locks++;
+  return 1;
+}}
+static uint64_t host_heap_walk(Guest* g) {{
+  host_io_error = 0;
+  if (g->gpr[1] != {heap}ull) {{ host_io_error = {bad_handle}; return 0; }}
+  uint64_t off = 0;
+  if (!host_range(g, g->gpr[2], {entry}ull, &off)) {{ host_io_error = {bad}; return 0; }}
+  uint64_t data = 0;
+  memcpy(&data, g->mem + off, 8);
+  if (data == 0) host_heap_walk_pos = 0;
+  for (int i = host_heap_walk_pos; i < host_heap_n; i++) {{
+    if (!host_heap_blocks[i].live) continue;
+    uint64_t ptr = host_heap_blocks[i].ptr;
+    uint32_t cb = (uint32_t)host_heap_blocks[i].size;
+    uint16_t flags = {busy};
+    memset(g->mem + off, 0, {entry}u);
+    memcpy(g->mem + off, &ptr, 8);
+    memcpy(g->mem + off + 8, &cb, 4);
+    memcpy(g->mem + off + 14, &flags, 2);
+    host_heap_walk_pos = i + 1;
+    return 1;
+  }}
+  host_io_error = {done};
+  return 0;
+}}
+"#,
+        heap = HEAP_HANDLE,
+        bad = ERROR_INVALID_PARAMETER,
+        bad_handle = ERROR_INVALID_HANDLE,
+        short_buf = ERROR_INSUFFICIENT_BUFFER,
+        entry = HEAP_ENTRY_CB,
+        busy = PROCESS_HEAP_ENTRY_BUSY,
+        done = ERROR_NO_MORE_ITEMS,
+    )
+}
+
 fn encode_pointer(value: u64) -> u64 {
     value ^ POINTER_COOKIE
 }
@@ -8059,6 +8273,10 @@ fn host_fn(dll: &str, symbol: &ImportSymbol) -> HostFn {
         ("kernel32" | "kernelbase", "SetProcessAffinityMask") => HostFn::SetProcessAffinityMask,
         ("kernel32" | "kernelbase", "DeleteFiber") => HostFn::DeleteFiber,
         ("kernel32" | "kernelbase", "ConvertFiberToThread") => HostFn::ConvertFiberToThread,
+        ("kernel32" | "kernelbase", "HeapSize") => HostFn::HeapSize,
+        ("kernel32" | "kernelbase", "HeapQueryInformation") => HostFn::HeapQueryInformation,
+        ("kernel32" | "kernelbase", "HeapLock") => HostFn::HeapLock,
+        ("kernel32" | "kernelbase", "HeapWalk") => HostFn::HeapWalk,
         ("user32", "RegisterClassExW") => HostFn::RegisterClassExW,
         ("user32", "CreateWindowExW") => HostFn::CreateWindowExW,
         ("user32", "PeekMessageW") => HostFn::PeekMessageW,
@@ -12463,6 +12681,90 @@ fn fiber_code() -> Vec<u8> {
     a.bytes(&[0x33, 0xC9]);
     a.call_iat(FIBER_IAT + 8);
     a.fail_if_rax_zero(&mut fail);
+
+    a.ret_42(fail)
+}
+
+/// IAT base of [`guest_program_heap_info`].
+pub const HEAP_INFO_IAT: u32 = 0x2058;
+/// KERNEL32 names imported by [`guest_program_heap_info`], in call order.
+pub const HEAP_INFO_NAMES: &[&str] = &[
+    "HeapAlloc",
+    "HeapSize",
+    "HeapQueryInformation",
+    "HeapLock",
+    "HeapWalk",
+];
+/// `.data` `PROCESS_HEAP_ENTRY` filled by `HeapWalk`.
+pub const HEAP_INFO_ENTRY_RVA: u32 = 0x3000;
+/// `.data` compatibility dword written by `HeapQueryInformation`.
+pub const HEAP_INFO_CLASS_RVA: u32 = 0x3030;
+
+/// Synthetic program that sizes one heap block, reads a standard heap class,
+/// locks the process heap, and walks that one block.
+pub fn guest_program_heap_info() -> Vec<u8> {
+    let entry = [0u8; HEAP_ENTRY_CB as usize];
+    let class = [0xFFu8; 4];
+    build_guest(
+        "KERNEL32.dll",
+        HEAP_INFO_NAMES,
+        &heap_info_code(),
+        &[],
+        &[
+            (HEAP_INFO_ENTRY_RVA, entry.as_slice()),
+            (HEAP_INFO_CLASS_RVA, class.as_slice()),
+        ],
+    )
+}
+
+fn heap_info_code() -> Vec<u8> {
+    let mut a = Asm { code: Vec::new() };
+    let mut fail = Vec::new();
+    let slot = |index: u32| HEAP_INFO_IAT + index * 8;
+
+    // HeapAlloc(process heap, 0, 16) returns the first aligned pointer.
+    a.mov_rcx_u64(HEAP_HANDLE);
+    a.bytes(&[0x33, 0xD2]);
+    a.mov_imm32(true, 0, 16);
+    a.call_iat(slot(0));
+    a.cmp_rax_u64(HEAP_BASE, &mut fail);
+    a.bytes(&[0x48, 0x89, 0xC3]);
+
+    // HeapSize(process heap, 0, ptr) returns the 16-byte aligned size.
+    a.mov_rcx_u64(HEAP_HANDLE);
+    a.bytes(&[0x33, 0xD2]);
+    a.bytes(&[0x49, 0x89, 0xD8]);
+    a.call_iat(slot(1));
+    a.cmp_rax_u64(16, &mut fail);
+
+    // HeapQueryInformation writes compatibility 0 and returns 1.
+    a.mov_rcx_u64(HEAP_HANDLE);
+    a.bytes(&[0x33, 0xD2]);
+    a.lea_rex(0x4C, 0x05, HEAP_INFO_CLASS_RVA);
+    a.mov_imm32(true, 1, 4);
+    a.bytes(&[0x33, 0xC0]);
+    a.store_rsp_rax(0x20);
+    a.call_iat(slot(2));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_eax_rip(HEAP_INFO_CLASS_RVA);
+    a.fail_if_rax_nonzero(&mut fail);
+
+    // HeapLock records one lock and returns 1.
+    a.mov_rcx_u64(HEAP_HANDLE);
+    a.call_iat(slot(3));
+    a.cmp_rax_i8(1, &mut fail);
+
+    // HeapWalk returns the live block, then reports no more entries.
+    a.mov_rcx_u64(HEAP_HANDLE);
+    a.lea(0x15, HEAP_INFO_ENTRY_RVA);
+    a.call_iat(slot(4));
+    a.cmp_rax_i8(1, &mut fail);
+    a.mov_rax_rip(HEAP_INFO_ENTRY_RVA);
+    a.cmp_rax_u64(HEAP_BASE, &mut fail);
+    a.mov_rcx_u64(HEAP_HANDLE);
+    a.lea(0x15, HEAP_INFO_ENTRY_RVA);
+    a.call_iat(slot(4));
+    a.fail_if_rax_nonzero(&mut fail);
 
     a.ret_42(fail)
 }
@@ -16922,6 +17224,155 @@ mod tests {
         let c = table.emit_host_import();
         assert!(c.contains("host_delete_fiber(g->gpr[1])"));
         assert!(c.contains("host_convert_fiber_to_thread()"));
+        assert!(table.log().is_empty());
+    }
+
+    #[test]
+    fn heap_info_thunks_size_query_lock_and_walk_the_process_heap() {
+        let _guard = ResetLastError;
+        let file = guest_program_heap_info();
+        assert!(heap_info_code().len() <= 0x400, "code {}", heap_info_code().len());
+        let img = pe64::parse(&file).unwrap();
+        assert!(img.warnings.is_empty(), "{:?}", img.warnings);
+        let report = parse_import_report(&img, &file);
+        assert!(report.imports.warnings.is_empty(), "{:?}", report.imports.warnings);
+        assert_eq!(import_names(&file), HEAP_INFO_NAMES);
+        assert_eq!(report.imports.dlls[0].iat_rva, HEAP_INFO_IAT);
+        let mut table = ThunkTable::from_pe(&file).unwrap();
+        let base = GUEST_IMAGE_BASE;
+        let mut mem = flat_guest(&file);
+        let rsp = base + 0x3E00;
+        let ret_slot = rsp + 0x20;
+        let class = base + u64::from(HEAP_INFO_CLASS_RVA);
+        let entry = base + u64::from(HEAP_INFO_ENTRY_RVA);
+        let class_off = HEAP_INFO_CLASS_RVA as usize;
+
+        let alloc = |size: u64| GuestArgs { rcx: HEAP_HANDLE, rdx: 0, r8: size, ..GuestArgs::default() };
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HEAP_INFO_IAT, alloc(16), base, &mut mem), HEAP_BASE);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.heap.blocks[0].size, 16);
+
+        teb::set_last_error(7);
+        let size_of = |ptr: u64, flags: u64| GuestArgs {
+            rcx: HEAP_HANDLE,
+            rdx: flags,
+            r8: ptr,
+            ..GuestArgs::default()
+        };
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 8, size_of(HEAP_BASE, 0), base, &mut mem), 16);
+        assert_eq!(teb::get_last_error(), 7);
+        let tiny = table.invoke(HEAP_INFO_IAT, alloc(1), base, &mut mem);
+        assert_eq!(tiny, HEAP_BASE + 16);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 8, size_of(tiny, 0), base, &mut mem), 16);
+
+        teb::set_last_error(7);
+        let bad_heap = GuestArgs { rcx: 0, rdx: 0, r8: HEAP_BASE, ..GuestArgs::default() };
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 8, bad_heap, base, &mut mem), u64::MAX);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 8, size_of(HEAP_BASE, 1), base, &mut mem), u64::MAX);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(table.heap_free_raw(HEAP_HANDLE, tiny), 1);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 8, size_of(tiny, 0), base, &mut mem), u64::MAX);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 8, size_of(0x1234, 0), base, &mut mem), u64::MAX);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        let query = |class_id: u64, buf: u64, len: u64| GuestArgs {
+            rcx: HEAP_HANDLE,
+            rdx: class_id,
+            r8: buf,
+            r9: len,
+            rsp,
+        };
+        write_u64(base, &mut mem, ret_slot, 0).unwrap();
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 16, GuestArgs { rcx: 0, ..query(0, class, 4) }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert!(mem[class_off..class_off + 4].iter().all(|byte| *byte == 0xFF));
+
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 16, query(1, class, 4), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(mem[class_off..class_off + 4].iter().all(|byte| *byte == 0xFF));
+
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 16, GuestArgs { rsp: 0, ..query(0, class, 4) }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        let ret_buf = base + 0x3100;
+        write_u64(base, &mut mem, ret_slot, ret_buf).unwrap();
+        mem[0x3100..0x3108].fill(0xFF);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 16, query(0, 0, 4), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!(read_u64(base, &mem, ret_buf), Some(4));
+        assert!(mem[class_off..class_off + 4].iter().all(|byte| *byte == 0xFF));
+
+        mem[0x3100..0x3108].fill(0xFF);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 16, query(0, class, 2), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!(read_u64(base, &mem, ret_buf), Some(4));
+        assert!(mem[class_off..class_off + 4].iter().all(|byte| *byte == 0xFF));
+
+        write_u64(base, &mut mem, ret_slot, base + 0x3FFC).unwrap();
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 16, query(0, class, 4), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+        assert!(mem[class_off..class_off + 4].iter().all(|byte| *byte == 0xFF));
+
+        write_u64(base, &mut mem, ret_slot, 0).unwrap();
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 16, query(0, class, 4), base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u32(base, &mem, class), Some(0));
+
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 24, GuestArgs { rcx: HEAP_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(table.heap.locks, 1);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 24, GuestArgs { rcx: HEAP_HANDLE, ..GuestArgs::default() }, base, &mut mem), 1);
+        assert_eq!(table.heap.locks, 2);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 24, GuestArgs::default(), base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(table.heap.locks, 2);
+
+        mem[HEAP_INFO_ENTRY_RVA as usize..HEAP_INFO_ENTRY_RVA as usize + 40].fill(0);
+        table.heap.walk = 9;
+        teb::set_last_error(7);
+        let walk = GuestArgs { rcx: HEAP_HANDLE, rdx: entry, ..GuestArgs::default() };
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 32, walk, base, &mut mem), 1);
+        assert_eq!(teb::get_last_error(), 7);
+        assert_eq!(read_u64(base, &mem, entry), Some(HEAP_BASE));
+        assert_eq!(read_u32(base, &mem, entry + 8), Some(16));
+        assert_eq!(u16::from_le_bytes(mem[HEAP_INFO_ENTRY_RVA as usize + 14..HEAP_INFO_ENTRY_RVA as usize + 16].try_into().unwrap()), PROCESS_HEAP_ENTRY_BUSY);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 32, walk, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_NO_MORE_ITEMS);
+        assert_eq!(read_u64(base, &mem, entry), Some(HEAP_BASE));
+
+        mem[HEAP_INFO_ENTRY_RVA as usize..HEAP_INFO_ENTRY_RVA as usize + 8].fill(0);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 32, walk, base, &mut mem), 1);
+        assert_eq!(read_u64(base, &mem, entry), Some(HEAP_BASE));
+
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 32, GuestArgs { rcx: 0, rdx: entry, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_HANDLE);
+        teb::set_last_error(7);
+        assert_eq!(table.invoke(HEAP_INFO_IAT + 32, GuestArgs { rcx: HEAP_HANDLE, rdx: base + 0x3FF0, ..GuestArgs::default() }, base, &mut mem), 0);
+        assert_eq!(teb::get_last_error(), ERROR_INVALID_PARAMETER);
+
+        let c = table.emit_host_import();
+        assert!(c.contains("host_heap_size(g->gpr[1], (uint32_t)g->gpr[2], g->gpr[8])"));
+        assert!(c.contains("host_heap_query(g)"));
+        assert!(c.contains("host_heap_lock(g->gpr[1])"));
+        assert!(c.contains("host_heap_walk(g)"));
         assert!(table.log().is_empty());
     }
 }

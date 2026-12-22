@@ -82,7 +82,7 @@ Exit criteria: met for the synthetic suite (`cargo test -p lifter` and
 
 ## Phase 3 - Win32 / CRT runtime bring-up
 
-Status: started. A window can open. Forty-nine synthetic programs recompile and run. Game startup is not done.
+Status: started. A window can open. Fifty synthetic programs recompile and run. Game startup is not done.
 
 - [x] Image loader: map sections, apply DIR64 and HIGHLOW relocations, copy the
       TLS template, and record TLS callback addresses. Callback bytes are not executed.
@@ -135,7 +135,8 @@ Status: started. A window can open. Forty-nine synthetic programs recompile and 
       LocalFree, GetSystemInfo, QueueUserAPC,
       VerSetConditionMask, VerifyVersionInfoW, GlobalAlloc, GlobalLock,
       GlobalUnlock, LocalAlloc, GetProcessAffinityMask,
-      SetProcessAffinityMask, DeleteFiber, ConvertFiberToThread, GetTickCount,
+      SetProcessAffinityMask, DeleteFiber, ConvertFiberToThread, HeapSize,
+      HeapQueryInformation, HeapLock, HeapWalk, GetTickCount,
       SteamAPI_Init, and
       SteamAPI_RestartAppIfNecessary.
 - [x] Core kernel32 subset: virtual memory tracked at 4 KB guest pages, 64 KB
@@ -199,7 +200,8 @@ Status: started. A window can open. Forty-nine synthetic programs recompile and 
       `VerifyVersionInfoW`, `GlobalAlloc`, `GlobalLock`), and global unlock,
       local allocation, and process affinity masks (`GlobalUnlock`, `LocalAlloc`,
       `GetProcessAffinityMask`, `SetProcessAffinityMask`), and fiber cleanup
-      (`DeleteFiber`, `ConvertFiberToThread`).
+      (`DeleteFiber`, `ConvertFiberToThread`), and heap queries (`HeapSize`,
+      `HeapQueryInformation`, `HeapLock`, `HeapWalk`).
 - [x] A guest thread with its own TEB, and an auto-reset event.
 - [x] CRT startup hook that records TLS callbacks and calls a host main.
       Exception support is a RVA-range dispatcher, not .xdata unwind or C++ exceptions.
@@ -211,8 +213,9 @@ Status: started. A window can open. Forty-nine synthetic programs recompile and 
 - [x] Milestone: a small synthetic Windows x64 program recompiled and running
       on Apple Silicon.
 - [ ] Gradually more of the game's startup path, using the user's local install.
-      Game bytes stay out of the repo. Still open: heap queries (`HeapSize`,
-      `HeapQueryInformation`, `HeapLock`, `HeapWalk`) and the remaining
+      Game bytes stay out of the repo. Still open: `HeapUnlock` and waits
+      (`InitializeCriticalSectionAndSpinCount`, `WaitForSingleObjectEx`,
+      `WaitForMultipleObjects`, `WaitForMultipleObjectsEx`) plus the remaining
       kernel32 role groups. The
       synthetic startup thunks above are not the game image. Do not lift the game image
       or start Phase 4. Static d3d12 imports are `D3D12SerializeRootSignature`

@@ -22,6 +22,7 @@ use runtime::imports::{
     guest_program_ver_global, VER_GLOBAL_IAT, VER_GLOBAL_NAMES,
     guest_program_local_affinity, LOCAL_AFFINITY_IAT, LOCAL_AFFINITY_NAMES,
     guest_program_fiber, FIBER_IAT, FIBER_NAMES,
+    guest_program_heap_info, HEAP_INFO_IAT, HEAP_INFO_NAMES,
     DIR_NAMES, ENV_IAT, ENV_NAMES, EVENT_IAT, EVENT_NAMES, FILE_IAT,
     FILE_NAMES, GUEST_ENTRY_RVA,
     GUEST_IAT_DOES_NOT_EXIST, GUEST_IAT_GET_LAST_ERROR, GUEST_IAT_SET_LAST_ERROR, MSG_IAT, MSG_NAMES, OS_FREQ_RVA,
@@ -574,4 +575,11 @@ fn local_affinity_guest_recompiles_and_tracks_memory_and_masks() {
 #[test]
 fn fiber_guest_recompiles_and_records_a_fiber() {
     recomp_returns_42("fiber", guest_program_fiber(), &slots(FIBER_IAT, FIBER_NAMES));
+}
+
+#[test]
+fn heap_info_guest_recompiles_and_walks_one_block() {
+    let names = slots(HEAP_INFO_IAT, HEAP_INFO_NAMES);
+    let imports = [names[0], names[1], names[2], names[3], names[4], names[4]];
+    recomp_returns_42("heap_info", guest_program_heap_info(), &imports);
 }

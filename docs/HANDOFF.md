@@ -2,20 +2,20 @@
 
 Clean-room static recompiler: Windows x86-64 / D3D12 Elden Ring to macOS Apple Silicon ARM64 / Metal. Offline single-player only. Repository: <https://github.com/alexbalut/er-arm64-recomp>. Workspace root: `/Users/alexanderbalut/games/er-arm64-recomp`. The parent `games/` directory has no `Cargo.toml`.
 
-HEAD when this file was last revised: the fiber slice (`DeleteFiber`, `ConvertFiberToThread`). Forty-nine synthetic programs recompile and run. Phase 3 is in progress. The game image is unlifted. Phase 4 is unchecked. There is no title screen and no D3D12 device. The "Other kernel32 imports" census list through `ConvertFiberToThread` is implemented. Re-read `docs/ROADMAP.md` for the live count.
+HEAD when this file was last revised: the heap query slice (`HeapSize`, `HeapQueryInformation`, `HeapLock`, `HeapWalk`). Fifty synthetic programs recompile and run. Phase 3 is in progress. The game image is unlifted. Phase 4 is unchecked. There is no title screen and no D3D12 device. The "Other kernel32 imports" census list through `ConvertFiberToThread` is implemented. Re-read `docs/ROADMAP.md` for the live count.
 
 Read `docs/ROADMAP.md` with this file. Leave `docs/ARCHITECTURE.md` as it is.
 
 ## Next slice
 
-One synthetic program, four kernel32 names, in this order:
+One synthetic program. `HeapUnlock` first, then the wait group in this order:
 
-1. `HeapSize`
-2. `HeapQueryInformation`
-3. `HeapLock`
-4. `HeapWalk`
+1. `HeapUnlock`
+2. `InitializeCriticalSectionAndSpinCount`
+3. `WaitForSingleObjectEx`
+4. `WaitForMultipleObjects`
 
-`HeapUnlock` follows with the rest of the earlier role groups. Re-read the census before naming any group this file does not already list. Timer queues, processor info, waits, SList entries, APCs, version checks, global and local allocation, affinity masks, and fiber cleanup are already implemented. `DeleteFiber` records a pointer and does not exit the host thread. `ConvertFiberToThread` succeeds once.
+`WaitForMultipleObjectsEx`, `SignalObjectAndWait`, `SleepEx`, and `SwitchToThread` follow. Re-read the census before naming any group this file does not already list. Heap queries record the aligned block size, write compatibility class 0, count lock calls, and walk live blocks. No host lock is taken.
 
 Narrow behavior, matching earlier thunks:
 
@@ -119,7 +119,7 @@ cargo check -p runtime --offline
 
 ## Kernel32 still open
 
-78 of the 214 static kernel32 names are unimplemented. The role sections in the census mix done and open names. These are the open ones.
+The census "Other kernel32 imports" list is implemented. The open names are the earlier role groups below.
 
 ### Other kernel32 imports
 
@@ -127,9 +127,9 @@ Implemented through `ConvertFiberToThread`. `DeleteFiber` records a pointer and 
 
 ### Earlier role groups, still open
 
-Fill these next, one small program per commit. Start with `HeapSize`, `HeapQueryInformation`, `HeapLock`, and `HeapWalk`.
+Fill these next, one small program per commit. Start with `HeapUnlock` and the wait group.
 
-Heap (5): `HeapSize`, `HeapQueryInformation`, `HeapLock`, `HeapWalk`, `HeapUnlock`.
+Heap: `HeapSize`, `HeapQueryInformation`, `HeapLock`, and `HeapWalk` are implemented. `HeapUnlock` is still open.
 
 Waits (7): `InitializeCriticalSectionAndSpinCount`, `WaitForSingleObjectEx`, `WaitForMultipleObjects`, `WaitForMultipleObjectsEx`, `SignalObjectAndWait`, `SleepEx`, `SwitchToThread`.
 
